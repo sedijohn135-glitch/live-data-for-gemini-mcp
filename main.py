@@ -1,6 +1,7 @@
 """ICT Live Data: an MCP server for the Gemini app (live IC Markets cTrader prices for the
 analyze-ict-xau-btc skill) plus a watcher that sends a Telegram alert when a PRIT setup fires."""
 import asyncio
+import functools
 import hashlib
 import json
 import logging
@@ -15,11 +16,12 @@ from zoneinfo import ZoneInfo
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.responses import JSONResponse
 
-from ctrader import PERIOD_MIN, CTrader
+from ctrader import PERIOD_MIN, CTrader, CTraderError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
@@ -207,7 +209,21 @@ READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
 
 
-@mcp.tool(annotations=READ, structured_output=False)
+def tool(annotations):
+    """mcp.tool that tells Gemini WHY a call failed (MCP v2 hides the text of any exception but ToolError),
+    so it can fix its arguments or report e.g. 'cTrader not connected'."""
+    def register(fn):
+        @functools.wraps(fn)
+        async def run(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except (ValueError, CTraderError) as e:
+                raise ToolError(str(e)) from e
+        return mcp.tool(annotations=annotations, structured_output=False)(run)
+    return register
+
+
+@tool(READ)
 async def get_market_data(
     symbol: Annotated[str, Field(description="XAUUSD or BTCUSD (any symbol of the account works)")],
     timeframes: Annotated[str, Field(description="Comma list from D1,H4,H1,M15,M5,M1")] = "D1,H4,H1,M15,M5,M1",
@@ -218,7 +234,7 @@ async def get_market_data(
     return await market_data(symbol, timeframes, bars)
 
 
-@mcp.tool(annotations=WRITE, structured_output=False)
+@tool(WRITE)
 async def register_setup(
     symbol: Annotated[str, Field(description="XAUUSD or BTCUSD")],
     trigger_side: Annotated[Literal["below", "above"], Field(description="PRIT line: the candle must CLOSE below/above trigger_level")],
@@ -262,14 +278,14 @@ async def register_setup(
             f"on Telegram at the first event." + (f" It replaced setup #{replaced[0]['id']}." if replaced else ""))
 
 
-@mcp.tool(annotations=READ, structured_output=False)
+@tool(READ)
 async def list_setups() -> str:
     """Active and recent PRIT setups with what happened (PRIT, ANULOHET or deadline) and the closing price.
     Call it when the user says the Telegram alert came ("rifresko", "u aktivizua")."""
     return "\n\n".join(describe(s) for s in sorted(state["setups"], key=lambda s: s["id"])[-6:]) or "No setups yet."
 
 
-@mcp.tool(annotations=WRITE, structured_output=False)
+@tool(WRITE)
 async def cancel_setup(setup_id: int) -> str:
     """Stop watching an active setup (no more alerts for it)."""
     for s in state["setups"]:

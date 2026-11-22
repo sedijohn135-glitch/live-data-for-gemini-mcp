@@ -15,6 +15,7 @@ from mcp import Client  # noqa: E402
 
 import main  # noqa: E402
 from ctrader import CTraderError, decode  # noqa: E402
+from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 
 sent = []
 
@@ -88,13 +89,13 @@ async def check_flow():
 
     good = dict(symbol="XAUUSD", trigger_side="below", trigger_level=99.0, cancel_side="above", cancel_level=101.0,
                 sheet="XAUUSD — PRIT, NUK KA SETUP TANI")
-    for bad, exc in ((dict(cancel_side="below"), ValueError), (dict(trigger_level=102.0), ValueError),
-                     (dict(deadline_tirana="9"), ValueError), (dict(symbol="EURXYZ"), CTraderError)):
+    for bad, why in ((dict(cancel_side="below"), "opposite sides"), (dict(trigger_level=102.0), "contradict"),
+                     (dict(deadline_tirana="9"), "HH:MM"), (dict(symbol="EURXYZ"), "SYMBOL_NOT_FOUND")):
         try:
             await main.register_setup(**{**good, **bad})
             raise AssertionError(bad)
-        except exc:
-            pass
+        except ToolError as e:  # the reason reaches Gemini so it can fix the call
+            assert why in str(e), e
     assert main.state["setups"] == [] and sent == []
 
     await main.register_setup(**good)
@@ -127,7 +128,7 @@ async def check_flow():
     try:
         await main.cancel_setup(4)
         raise AssertionError("cancelled a closed setup")
-    except ValueError:
+    except ToolError:
         pass
     assert json.loads(main.STATE_FILE.read_text())["next_id"] == 5
 
@@ -149,6 +150,8 @@ async def check_http():
             assert tools["get_market_data"].annotations.read_only_hint is True
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
             assert "## M15 — 3 candles" in result.content[0].text
+            result = await client.call_tool("get_market_data", {"symbol": "EURXYZ"})
+            assert result.is_error and "SYMBOL_NOT_FOUND" in result.content[0].text, result.content[0].text
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
