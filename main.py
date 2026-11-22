@@ -36,6 +36,7 @@ def env(key, default=None):
 NY, TIRANA = ZoneInfo("America/New_York"), ZoneInfo("Europe/Tirane")
 DEFAULT_BARS = {"D1": 40, "H4": 60, "H1": 72, "M15": 96, "M5": 144, "M1": 90}
 SIDE_AL = {"below": "nën", "above": "mbi"}
+CANCEL_TF = "M15"  # ANULOHET is judged on M15 closes: they filter the sweeps and news wicks an M5 close would not
 DATA = Path(env("DATA_DIR", "data"))
 STATE_FILE = DATA / "state.json"
 LAST_FETCH = {}  # symbol -> ms of the last get_market_data call (the snapshot Gemini analysed)
@@ -193,8 +194,8 @@ def parse_deadline(text, now):
 
 def describe(s):
     (ts, tl), (cs, cl) = s["trigger"], s["cancel"]
-    text = (f"#{s['id']} {s['symbol']} {s['status'].upper()} — {s['tf']} PRIT: close {ts} {tl} · "
-            f"ANULOHET: close {cs} {cl} · deadline {at(s['deadline'])} Tiranë · saved {at(s['created'], TIRANA, '%m-%d %H:%M')} Tiranë")
+    text = (f"#{s['id']} {s['symbol']} {s['status'].upper()} — PRIT: {rule_tf(s, 'trigger')} close {ts} {tl} · "
+            f"ANULOHET: {rule_tf(s, 'cancel')} close {cs} {cl} · deadline {at(s['deadline'])} Tiranë · saved {at(s['created'], TIRANA, '%m-%d %H:%M')} Tiranë")
     if s.get("event"):
         text += f"\nWhat happened: {s['event']}"
     return text + (f"\nSheet:\n{s['sheet']}" if s.get("sheet") else "")
@@ -244,11 +245,12 @@ async def register_setup(
     cancel_level: Annotated[float, Field(description="ANULOHET price")],
     deadline_tirana: Annotated[str, Field(description="DËRGO time in Tirana time, HH:MM (e.g. 17:51); empty = 60 minutes from now")] = "",
     sheet: Annotated[str, Field(description="The whole PRIT sheet exactly as shown to the user")] = "",
-    timeframe: Annotated[Literal["M15", "M5", "M1", "H1"], Field(description="Candle whose close counts; the skill always uses M15")] = "M15",
+    trigger_timeframe: Annotated[Literal["M15", "M5"], Field(description="Candle of the PRIT line, as chosen by the skill: M15 (safer, filters fake breaks) or M5 (earlier confirmation)")] = "M15",
 ) -> str:
     """Save a PRIT (wait) setup. The bot checks every candle close on the live cTrader feed and sends the user ONE
-    Telegram alert at the first of: PRIT close, ANULOHET close, or the DËRGO deadline. Then the user comes back to this
-    chat for a new analysis. A new setup replaces the active one of the same symbol."""
+    Telegram alert at the first of: PRIT close (on trigger_timeframe), ANULOHET close (always M15), or the DËRGO
+    deadline. Then the user comes back to this chat for a new analysis. A new setup replaces the active one of the
+    same symbol."""
     if trigger_side == cancel_side:
         raise ValueError("PRIT and ANULOHET must be on opposite sides (e.g. PRIT below X, ANULOHET above Y)")
     if (trigger_level >= cancel_level) if trigger_side == "below" else (trigger_level <= cancel_level):
@@ -256,27 +258,28 @@ async def register_setup(
     now, sym = now_ms(), norm(symbol)
     deadline = parse_deadline(deadline_tirana, now)
     await ct.symbol(sym)  # rejects unknown symbols
-    period = PERIOD_MIN[timeframe] * 60_000
     snapshot = LAST_FETCH.get(sym, 0)
     since = snapshot if now - snapshot < 30 * 60_000 else now  # candles closing after the analysed data count
     replaced = [s for s in state["setups"] if s["status"] == "active" and s["symbol"] == sym]
     for s in replaced:
         s.update(status="replaced", closed=now)
-    setup = {"id": state["next_id"], "symbol": sym, "tf": timeframe, "trigger": [trigger_side, trigger_level],
-             "cancel": [cancel_side, cancel_level], "deadline": deadline, "sheet": sheet.strip(), "created": now,
-             "status": "active", "checked": since // period * period - period}
+    setup = {"id": state["next_id"], "symbol": sym, "tf": trigger_timeframe, "cancel_tf": CANCEL_TF,
+             "trigger": [trigger_side, trigger_level], "cancel": [cancel_side, cancel_level], "deadline": deadline,
+             "sheet": sheet.strip(), "created": now, "status": "active",
+             "checked_trigger": closed_candle(since, trigger_timeframe), "checked_cancel": closed_candle(since, CANCEL_TF)}
     state["next_id"] += 1
     active = [s for s in state["setups"] if s["status"] == "active"]
     state["setups"] = [s for s in state["setups"] if s["status"] != "active"][-30:] + active + [setup]
     save()
     note = f"\n(zëvendëson #{replaced[0]['id']})" if replaced else ""
     await telegram(f"📝 #{setup['id']} {sym} në pritje{note}\n"
-                   f"PRIT: {timeframe} mbyllet {SIDE_AL[trigger_side]} {trigger_level}\n"
-                   f"ANULOHET: {timeframe} mbyllet {SIDE_AL[cancel_side]} {cancel_level}\n"
+                   f"PRIT: {trigger_timeframe} mbyllet {SIDE_AL[trigger_side]} {trigger_level}\n"
+                   f"ANULOHET: {CANCEL_TF} mbyllet {SIDE_AL[cancel_side]} {cancel_level}\n"
                    f"Afati: {at(deadline)} Tiranë" + (f"\n\n{setup['sheet']}" if setup["sheet"] else ""))
-    return (f"Setup #{setup['id']} saved. The bot now watches {sym} {timeframe} closes on the live feed — PRIT {trigger_side} "
-            f"{trigger_level}, ANULOHET {cancel_side} {cancel_level}, deadline {at(deadline)} Tiranë — and alerts the user "
-            f"on Telegram at the first event." + (f" It replaced setup #{replaced[0]['id']}." if replaced else ""))
+    return (f"Setup #{setup['id']} saved. The bot now watches {sym} on the live feed — PRIT: {trigger_timeframe} close "
+            f"{trigger_side} {trigger_level}, ANULOHET: {CANCEL_TF} close {cancel_side} {cancel_level}, deadline "
+            f"{at(deadline)} Tiranë — and alerts the user on Telegram at the first event."
+            + (f" It replaced setup #{replaced[0]['id']}." if replaced else ""))
 
 
 @tool(READ)
@@ -308,12 +311,12 @@ async def fire(s, kind, start=None, close=None):
     if s["status"] != "active":  # replaced or removed while its candles were being fetched
         return
     s.update(status={"trigger": "triggered", "cancel": "cancelled", "deadline": "expired"}[kind], closed=now_ms())
-    sym, tf = s["symbol"], s["tf"]
+    sym, tf_t, tf_c = s["symbol"], rule_tf(s, "trigger"), rule_tf(s, "cancel")
     if kind == "deadline":
-        s["event"] = f"deadline {at(s['deadline'])} Tiranë passed with no {tf} close beyond PRIT or ANULOHET"
-        head = f"⏰ #{s['id']} {sym} — ora {at(s['deadline'])}: asnjë mbyllje {tf} në PRIT ose ANULOHET"
+        s["event"] = f"deadline {at(s['deadline'])} Tiranë passed with no PRIT ({tf_t}) or ANULOHET ({tf_c}) close"
+        head = f"⏰ #{s['id']} {sym} — ora {at(s['deadline'])}: as PRIT ({tf_t}), as ANULOHET ({tf_c}) nuk u mbyllën"
     else:
-        side, level = s[kind]
+        (side, level), tf = s[kind], rule_tf(s, kind)
         span = f"{at(start)}–{at(start + PERIOD_MIN[tf] * 60_000)}"
         s["event"] = f"{'PRIT' if kind == 'trigger' else 'ANULOHET'}: the {tf} candle {span} Tiranë closed at {close} ({side} {level})"
         head = (f"{'✅ PRIT u aktivizua' if kind == 'trigger' else '❌ ANULOHET — ideja ra'} · #{s['id']} {sym}\n"
@@ -323,19 +326,42 @@ async def fire(s, kind, start=None, close=None):
                    "(Gemini i merr vetë M15/M5/M1 live — pa screenshot.)")
 
 
+def closed_candle(ms, tf):
+    """Start of the newest tf candle that had already closed at moment ms."""
+    period = PERIOD_MIN[tf] * 60_000
+    return ms // period * period - period
+
+
+def rule_tf(s, kind):
+    return s["tf"] if kind == "trigger" else s.get("cancel_tf", s["tf"])  # older setups used one timeframe
+
+
+async def crossed(s, kind, now):
+    """First candle of this rule's timeframe that closed beyond its level since the last check:
+    (end_ms, start_ms, close), or None after moving the rule's checked marker forward."""
+    (side, level), tf = s[kind], rule_tf(s, kind)
+    period, key = PERIOD_MIN[tf] * 60_000, f"checked_{kind}"
+    checked = s.get(key, s.get("checked"))
+    last_closed = closed_candle(now - 3000, tf)  # 3 s grace for the last ticks
+    if last_closed <= checked:
+        return None
+    count = min(500, (last_closed - checked) // period + 2)  # also catches up after a restart
+    for t, _, _, _, c in await ct.bars(s["symbol"], tf, count):
+        if checked < t <= last_closed and ((c < level) if side == "below" else (c > level)):
+            return t + period, t, c
+    s[key] = last_closed
+    save()
+    return None
+
+
 async def check(s, now):
-    period = PERIOD_MIN[s["tf"]] * 60_000
-    last_closed = (now - 3000) // period * period - period  # newest candle that has closed (3 s grace)
-    if last_closed > s["checked"]:
-        count = min(500, (last_closed - s["checked"]) // period + 2)  # also catches up after a restart
-        for t, _, _, _, c in await ct.bars(s["symbol"], s["tf"], count):
-            if s["checked"] < t <= last_closed:
-                for kind in ("trigger", "cancel"):
-                    side, level = s[kind]
-                    if (c < level) if side == "below" else (c > level):
-                        return await fire(s, kind, t, c)
-        s["checked"] = last_closed
-        save()
+    hits = []
+    for kind in ("trigger", "cancel"):
+        if hit := await crossed(s, kind, now):
+            hits.append((hit, kind))
+    if hits and min(hits)[0][0] <= s["deadline"]:  # PRIT (M5/M15) and ANULOHET (M15): the earliest close wins
+        (_, start, close), kind = min(hits)
+        return await fire(s, kind, start, close)
     if now >= s["deadline"]:
         await fire(s, "deadline")
 

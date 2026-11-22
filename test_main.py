@@ -100,7 +100,8 @@ async def check_flow():
 
     await main.register_setup(**good)
     s = main.state["setups"][-1]
-    assert s["status"] == "active" and s["checked"] == base - P15 and sent[-1].startswith("📝 #1 XAUUSD")
+    assert s["checked_trigger"] == s["checked_cancel"] == base - P15  # the candle open during the analysis counts
+    assert s["status"] == "active" and sent[-1].startswith("📝 #1 XAUUSD")
     await main.check(s, now)  # nothing has closed since the analysis
     assert s["status"] == "active" and len(sent) == 1
     # the candle that was open during the analysis closes below PRIT -> one alert
@@ -131,6 +132,28 @@ async def check_flow():
     except ToolError:
         pass
     assert json.loads(main.STATE_FILE.read_text())["next_id"] == 5
+
+    # PRIT on M5 (skill's choice), ANULOHET on M15: the earliest close wins, the deadline beats later closes
+    P5, t0 = 300_000, (now // P15 + 10) * P15
+
+    async def m5_case(m5, m15, at_ms, deadline=None):
+        await main.register_setup(**{**good, "symbol": "BTCUSD", "trigger_timeframe": "M5"})
+        s = main.state["setups"][-1]
+        s.update(checked_trigger=t0 - P5, checked_cancel=t0 - P15, deadline=deadline or t0 + 2 * H)
+        fake.data.update(M5=m5, M15=m15)
+        await main.check(s, at_ms)
+        return s["status"]
+
+    up, down = (t0, 100, 102, 99.5, 101.5), lambda t: (t, 100, 100.5, 98, 98.9)
+    assert await m5_case([down(t0)], [up], t0 + P15 + 4000) == "triggered"  # M5 closed at +5 min, M15 at +15
+    assert "PRIT: M5 mbyllet nën 99.0" in sent[-2] and "M5 " in sent[-1] and "✅" in sent[-1], sent[-2:]
+    assert await m5_case([(t0, 100, 100, 100, 100), down(t0 + 3 * P5)], [up], t0 + 4 * P5 + 4000) == "cancelled"
+    assert await m5_case([down(t0 + 2 * P5)], [], t0 + 3 * P5 + 4000, deadline=t0 + 2 * P5) == "expired"
+    old = {"id": 99, "symbol": "XAUUSD", "tf": "M15", "trigger": ["below", 99.0], "cancel": ["above", 101.0],
+           "deadline": t0 + H, "sheet": "", "created": now, "status": "active", "checked": t0 - P15}  # setup #1's format
+    fake.data["M15"] = [down(t0)]
+    await main.check(old, t0 + P15 + 4000)
+    assert old["status"] == "triggered"
 
 
 async def check_http():

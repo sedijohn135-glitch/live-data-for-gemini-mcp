@@ -2,11 +2,11 @@
 
 Ky server (në Railway) i jep Gemini-t çmimet live të llogarisë tënde IC Markets në cTrader, si *connector* (MCP).
 Skill-i `analyze-ict-xau-btc` e bën analizën pa screenshot. Kur përgjigja është **PRIT**, Gemini e regjistron
-setup-in, boti kontrollon çdo mbyllje M15 dhe të njofton në Telegram.
+setup-in, boti kontrollon mbylljet (PRIT në M15 ose M5 sipas zgjedhjes së skill-it, ANULOHET në M15) dhe të njofton në Telegram.
 
 ```
 Ti: @analyze-ict-xau-btc XAUUSD ─▶ Gemini ─get_market_data─▶ Railway ─▶ cTrader (IC Markets)
-Gemini: PRIT ─register_setup─▶ Railway kontrollon çdo mbyllje M15
+Gemini: PRIT ─register_setup─▶ Railway kontrollon mbylljet M5/M15
 Telegram: ✅ PRIT u aktivizua / ❌ ANULOHET / ⏰ afati DËRGO
 Ti, te i njëjti chat: @analyze-ict-xau-btc XAUUSD rifresko ─▶ Gemini merr vetë M15/M5/M1 live ─▶ fletë e re
 ```
