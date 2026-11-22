@@ -23,7 +23,12 @@ from ctrader import PERIOD_MIN, CTrader
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
-env = os.environ.get
+
+
+def env(key, default=None):
+    """Env var without the stray spaces, line breaks or quotes a phone copy-paste adds."""
+    return os.environ.get(key, "").strip().strip("\"'").strip() or default
+
 
 NY, TIRANA = ZoneInfo("America/New_York"), ZoneInfo("Europe/Tirane")
 DEFAULT_BARS = {"D1": 40, "H4": 60, "H1": 72, "M15": 96, "M5": 144, "M1": 90}
@@ -62,7 +67,8 @@ def store_tokens(tokens):  # cTrader invalidates the old refresh token, so the n
     save()
 
 
-ct = CTrader(env("CTRADER_CLIENT_ID"), env("CTRADER_CLIENT_SECRET"), ctrader_tokens(), env("CTRADER_ACCOUNT"), store_tokens)
+ct = CTrader(env("CTRADER_CLIENT_ID"), env("CTRADER_CLIENT_SECRET"), ctrader_tokens(),
+             env("CTRADER_ACCOUNT_ID") or env("CTRADER_ACCOUNT"), store_tokens)
 
 
 async def telegram(text):
@@ -343,6 +349,9 @@ async def main():
                 "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
     if missing := [k for k in required if not env(k)]:
         raise SystemExit("Missing environment variables: " + ", ".join(missing))
+    cid = env("CTRADER_CLIENT_ID")  # not a secret (it appears in OAuth links); the shape explains auth failures
+    log.info("cTrader client id %s…%s, %d chars, %s", cid[:6], cid[-3:], len(cid),
+             "format ok" if re.fullmatch(r"\d+_[A-Za-z0-9]+", cid) else "UNEXPECTED format (expected 12345_abc…)")
     # The secret is part of the connector URL. Default: stable and unguessable, derived from two secrets the
     # user already set, so there is nothing to invent on a phone; the full URL is sent to Telegram below.
     seed = f"mcp:{env('CTRADER_CLIENT_SECRET')}:{env('TELEGRAM_BOT_TOKEN')}".encode()

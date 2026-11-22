@@ -40,7 +40,7 @@ Gemini nuk mund të zgjohet nga jashtë, prandaj "rifresko" e shkruan ti. Screen
    | `TELEGRAM_BOT_TOKEN` | token-i nga BotFather |
    | `TELEGRAM_CHAT_ID` | ID-ja nga userinfobot |
    | `DATA_DIR` | `/data` |
-   | `CTRADER_ACCOUNT` | opsionale: numri i llogarisë në cTrader; bosh = llogaria e parë **live** |
+   | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë në cTrader; bosh = llogaria e parë **live** |
 
 3. Kliko me të djathtën shërbimin → **Attach Volume** → mount path `/data`. Aty ruhen setup-et dhe token-i i
    rinovuar; pa volume humbasin pas çdo deploy.
