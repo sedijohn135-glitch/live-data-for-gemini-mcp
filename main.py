@@ -24,6 +24,7 @@ from starlette.responses import JSONResponse
 from ctrader import PERIOD_MIN, CTrader, CTraderError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)  # one "Terminating session" line per request
 log = logging.getLogger("bot")
 
 
