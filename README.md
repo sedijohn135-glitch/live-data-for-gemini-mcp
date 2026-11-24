@@ -22,21 +22,25 @@ Nuk regjistron, nuk ruan dhe nuk dërgon asgjë: vetëm jep çmime.
   `@IC Markets Live Data analizo BTCUSD në W1, D1 dhe H4 sipas …`.
 - Nëse Gemini kërkon prapë screenshot, shto në mesazh: "merr qirinjtë me get_market_data".
 
-## Përjashtim: GEM 1 (mapper) + GEM 2 (executor)
-Vetëm për këto dy skill-e (folderi `skill/gem-*`, secili me një shtojcë "LIVE DATA CONNECTOR ADDENDUM"):
+## Master skill: `ict-master` (folderi `skill/ict-master`)
+Një skill i vetëm në vend të analyze-ict-xau-btc, GEM 1, GEM 2, ILOS, master-v6, V13 dhe V11. Në një run bën
+hartën e likuiditetit (LPS), kurthin, collection gate-in dhe ekzekutimin, dhe kthen një fletë shqip: hyrje,
+PRIT ose menaxhim. Mban vetëm chain-et që çmimi i arrin në këtë sesion (REACH, nga ADR, H1 dhe ora e mbetur e
+kill zone-it). Zonat e largëta mbeten vetëm kontekst HTF.
 
-| Tool | Kush e thërret | Çfarë bën |
-|---|---|---|
-| `gem1_save_map` | GEM 1 pas daljes | Ruan JSON-in dhe monitoron çdo nivel të `htf_liquidity_alerts[]` dhe `alarms[]` |
-| `gem1_get_map` | GEM 2 në fillim | Merr JSON-in e fundit (pa copy-paste) + nivelet e prekura që atëherë |
-| `gem2_watch_wait` | GEM 2 kur del WAIT | Monitoron "body close ABOVE/BELOW X" në H4/H1/M15/M5/M1 |
+## Alarmet (vetëm kur skill-i i kërkon: ict-master, GEM 1/2)
+| Tool | Çfarë bën |
+|---|---|
+| `save_map` | Ruan hartën dhe monitoron çdo nivel të `htf_liquidity_alerts[]` dhe `alarms[]` |
+| `get_map` | Merr hartën e fundit (pa copy-paste) + nivelet e prekura që atëherë + PRIT-in e fundit |
+| `watch_wait` | Monitoron PRIT-in (mbyllje M15/M5/…), ANULOHET-in (M15) dhe afatin DËRGO |
 
 Alarmet në Telegram (kërkojnë `TELEGRAM_BOT_TOKEN` dhe `TELEGRAM_CHAT_ID`):
 - 🔔 kur çmimi prek një nivel të hartës (`CROSS_UP`/`CROSS_DOWN`, si alarmet e MT5, me çdo tik);
-- ✅ kur mbyllet qiriu i WAIT-it (H4 sipas blloqeve të MT5).
+- ✅ PRIT u plotësua / ❌ ANULOHET / ⏰ afati: njëri prej tyre, ai që vjen i pari (H4 sipas blloqeve të MT5).
 
-Rrjedha: `@gem-1-mapper XAUUSD` → 🔔 → `@gem-2-execution XAUUSD` → (WAIT) → ✅ → `@gem-2-execution XAUUSD`.
-Harta e re zëvendëson të vjetrën dhe fshin WAIT-in e saj.
+Rrjedha: `@ict-master XAUUSD` → 🔔 ose ✅/❌/⏰ në Telegram → `@ict-master XAUUSD rifresko`.
+Harta e re zëvendëson të vjetrën dhe fshin PRIT-in e saj.
 
 ## Instalimi
 ### 1. cTrader Open API (një herë)

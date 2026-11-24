@@ -35,13 +35,13 @@ This section is the HIGHEST-AUTHORITY instruction in this prompt. It governs how
 
 ## LIVE DATA CONNECTOR ADDENDUM (same authority as the policy above)
 
-Applies when the tools `gem1_get_map`, `get_market_data` and `gem2_watch_wait` (IC Markets Live Data connector) are available. It changes only where INPUT A, B and C come from and adds one call when the user must wait for a body close. Every layer, module, score, schema and output format below stays exactly as written.
+Applies when the tools `get_map`, `get_market_data` and `watch_wait` (IC Markets Live Data connector) are available. It changes only where INPUT A, B and C come from and adds one call when the user must wait for a body close. Every layer, module, score, schema and output format below stays exactly as written.
 
-1. INPUT A — If the user did not paste a Strategic JSON, call gem1_get_map(symbol) and use the JSON it returns as INPUT A. Its header also lists the mapped levels price has reached since the map was made, and the last WAIT.
+1. INPUT A — If the user did not paste a Strategic JSON, call get_map(symbol) and use the JSON it returns as INPUT A. Its header also lists the mapped levels price has reached since the map was made, and the last WAIT.
 2. INPUT B — If no M15 / M5 / M1 screenshots are attached, call get_market_data(symbol, "M15,M5,M1") and read its candles as the M15 / M5 / M1 charts. The row ending with * is the candle still forming: never a body close.
 3. INPUT C — Bid, ask and spread come from the get_market_data header: ocr_status "OK", live_bid, live_ask and live_spread_points from it; tick size from the price decimals.
 4. PREFLIGHT and LAYER 0 — Connector data counts as the Strategic JSON and the LTF screenshots they require.
-5. WAIT WATCH — Whenever the output tells the user to wait for a body close (the WAIT block, the RESET "Next WAIT", or an A+ PENDING entry.trigger), call gem2_watch_wait(symbol, timeframe, side = above | below, level, why) with that one condition. The bot alerts the user on Telegram when the candle closes; the user then runs this skill again and you read the new candles yourself, so no screenshot is needed (LAYER 12 Entry Protocol).
+5. WAIT WATCH — Whenever the output tells the user to wait for a body close (the WAIT block, the RESET "Next WAIT", or an A+ PENDING entry.trigger), call watch_wait(symbol, timeframe, side = above | below, level, why) with that one condition. The bot alerts the user on Telegram when the candle closes; the user then runs this skill again and you read the new candles yourself, so no screenshot is needed (LAYER 12 Entry Protocol).
 
 ---
 

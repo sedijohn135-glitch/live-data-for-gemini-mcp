@@ -59,7 +59,7 @@ PRE-OUTPUT SELF-CHECK
 
 ## LIVE DATA CONNECTOR ADDENDUM (same authority as the policy above)
 
-Applies when the tools `get_market_data` and `gem1_save_map` (IC Markets Live Data connector) are
+Applies when the tools `get_market_data` and `save_map` (IC Markets Live Data connector) are
 available. It changes only where the candles come from and adds one call after the output. Every
 layer, step, score, schema and output format below stays exactly as written.
 
@@ -70,7 +70,7 @@ layer, step, score, schema and output format below stays exactly as written.
    connector. Prices read from its rows are exact: never mark them "approx.".
 2. SMT — DXY and ETH are not on the connector: use "NO SMT VISIBLE" unless the user attached them.
 3. HAND-OFF — After emitting the JSON and the LIQUIDITY INTELLIGENCE BRIEF, call
-   gem1_save_map(symbol, map_json = the JSON block exactly as emitted). The bot keeps the map for
+   save_map(symbol, map_json = the JSON block exactly as emitted). The bot keeps the map for
    GEM 2 and alerts the user on Telegram when price reaches any htf_liquidity_alerts[] or alarms[]
    level. The output itself does not change.
 

@@ -1,7 +1,7 @@
 """Universal live prices: an MCP server that gives Gemini (or any MCP client, with any trading skill or prompt)
 the exact IC Markets quotes and candles of XAUUSD and BTCUSD, read live from the user's cTrader account.
-One exception, for the GEM 1 mapper / GEM 2 executor skills only: the mapper's map is kept for the executor,
-and Telegram alerts fire when a mapped level is reached or the executor's WAIT candle closes."""
+One exception, only for skills that ask for it (ict-master, GEM 1/2): an analysis map is kept for the next run,
+and Telegram alerts fire when a mapped level is reached or a PRIT/WAIT candle closes."""
 import asyncio
 import functools
 import json
@@ -53,8 +53,8 @@ def load_state():
 
 
 state = load_state()
-state.setdefault("maps", {})   # symbol -> latest GEM 1 map and the state of its price alerts
-state.setdefault("waits", {})  # symbol -> latest GEM 2 WAIT condition
+state.setdefault("maps", {})   # symbol -> latest saved map and the state of its price alerts
+state.setdefault("waits", {})  # symbol -> latest PRIT/WAIT condition
 LAST_FETCH = {}  # symbol -> ms of the last get_market_data call (the data an analysis was built on)
 
 
@@ -222,8 +222,8 @@ mcp = MCPServer(
     instructions="Exact live market data of XAUUSD (gold) and BTCUSD (bitcoin) from the user's IC Markets account, "
                  "for any trading skill or prompt. get_prices gives the current quotes; get_market_data gives candles "
                  "from MN1 down to M1. They are the same candles as the user's IC Markets MT5 charts, so when a skill "
-                 "asks for chart screenshots of these two symbols, call get_market_data instead. The gem1_/gem2_ "
-                 "tools belong only to the GEM 1 mapper and GEM 2 executor skills.",
+                 "asks for chart screenshots of these two symbols, call get_market_data instead. Use save_map, get_map "
+                 "and watch_wait only when the active skill says so (ict-master, GEM 1/2).",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -271,7 +271,7 @@ def parse_price(value):
 
 
 def map_levels(data):
-    """Price alerts of a GEM 1 map: htf_liquidity_alerts[] (sweep levels) and alarms[] (chain entry levels)."""
+    """Price alerts of a map: htf_liquidity_alerts[] (liquidity levels) and alarms[] (chain / entry levels)."""
     items = lambda key: [a for a in data.get(key) or [] if isinstance(a, dict)]  # noqa: E731
     raw = [(a.get("alert_price") or a.get("price_level"), a.get("alert_trigger"),
             a.get("label") or f"{a.get('timeframe', '')} {a.get('type', '')}", a.get("importance") or "")
@@ -301,20 +301,50 @@ def closed_candle(ms, tf):
     return ms // period * period - period
 
 
+def parse_deadline(text, now):
+    """'17:51' (Tirana) -> the next such moment in ms; empty -> None."""
+    if not text.strip():
+        return None
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", text)
+    if not m or int(m[1]) > 23 or int(m[2]) > 59:
+        raise ValueError("deadline_tirana must be HH:MM in Tirana time, e.g. 17:51")
+    d = datetime.fromtimestamp(now / 1000, TIRANA).replace(hour=int(m[1]), minute=int(m[2]), second=0, microsecond=0)
+    if d.timestamp() * 1000 <= now:
+        d += timedelta(days=1)
+    return int(d.timestamp() * 1000)
+
+
+def next_step(symbol):
+    return f"\n\n👉 Në Gemini shkruaj: @ict-master {symbol} rifresko"
+
+
+def describe_wait(w):
+    rules = " · ".join(f"{'PRIT' if r['kind'] == 'trigger' else 'ANULOHET'}: {r['tf']} close {r['side']} {r['level']}"
+                       for r in w["rules"])
+    status, met = w["status"].upper(), w.get("met") or {}
+    if met:
+        status += f" at {at(met['at'], TIRANA, '%m-%d %H:%M')} Tirana" + (f", close {met['close']}" if "close" in met else "")
+    deadline = f" · deadline {at(w['deadline'])} Tirana" if w.get("deadline") else ""
+    return f"Last WAIT: {rules}{deadline} — {status}"
+
+
+SYMBOL = Annotated[Literal["XAUUSD", "BTCUSD"], Field(description="The asset")]
+
+
 @tool(annotations=WRITE)
-async def gem1_save_map(
-    symbol: Annotated[Literal["XAUUSD", "BTCUSD"], Field(description="The asset this map is for")],
-    map_json: Annotated[str, Field(description="The whole Strategic JSON block, exactly as emitted")],
+async def save_map(
+    symbol: SYMBOL,
+    map_json: Annotated[str, Field(description="The map JSON (with htf_liquidity_alerts[] and alarms[]), exactly as built")],
 ) -> str:
-    """GEM 1 mapper only: save the Strategic JSON so GEM 2 loads it with gem1_get_map (no copy-paste), and watch
-    every htf_liquidity_alerts[] and alarms[] level: the user gets a Telegram alert when price reaches one.
-    A new map replaces the symbol's previous map and its GEM 2 WAIT."""
+    """Only when the active skill says so (ict-master, GEM 1): save the analysis map, so the next run loads it with
+    get_map (no copy-paste), and watch every htf_liquidity_alerts[] and alarms[] level in it: the user gets a Telegram
+    alert when price reaches one. A new map replaces the symbol's previous map and its WAIT."""
     try:
         data = json.loads(map_json[map_json.index("{"):map_json.rindex("}") + 1])
     except ValueError as e:
-        raise ValueError(f"map_json must hold the Strategic JSON object ({e})") from None
+        raise ValueError(f"map_json must hold the map JSON object ({e})") from None
     if not isinstance(data, dict):
-        raise ValueError("map_json must hold the Strategic JSON object")
+        raise ValueError("map_json must hold the map JSON object")
     levels = map_levels(data)
     _, bid, _ = await quote(symbol)
     ct.extremes.pop(ct.symbols.get(symbol), None)  # ticks from before the map do not count
@@ -325,54 +355,67 @@ async def gem1_save_map(
     state["waits"].pop(symbol, None)  # a WAIT belongs to the thesis of the old map
     save()
     beyond = [lv for lv in levels if not lv["armed"]]
-    await telegram(f"🗺 GEM1 · {symbol} — harta u ruajt, {len(levels)} nivele në monitorim\n"
-                   + "\n".join(level_line(lv) + ("" if lv["armed"] else " · çmimi është tashmë përtej") for lv in levels)
-                   + f"\n\nGEM 2 e merr vetë hartën: @gem-2-execution {symbol}")
+    await telegram(f"🗺 {symbol} — harta u ruajt, {len(levels)} nivele në monitorim\n"
+                   + "\n".join(level_line(lv) + ("" if lv["armed"] else " · çmimi është tashmë përtej") for lv in levels))
     return (f"Map saved for {symbol}: {len(levels)} levels watched; the user gets a Telegram alert when price reaches "
-            f"one. GEM 2 loads the map with gem1_get_map." + (
+            f"one. The next run loads it with get_map." + (
                 f" Already beyond the price (alert only after price comes back): {', '.join(str(lv['price']) for lv in beyond)}."
                 if beyond else ""))
 
 
 @tool
-async def gem1_get_map(symbol: Annotated[Literal["XAUUSD", "BTCUSD"], Field(description="The asset")]) -> str:
-    """GEM 2 executor only: the latest GEM 1 Strategic JSON of the symbol — use it as INPUT A instead of asking the
-    user to paste it — with the mapped levels price has reached since, and the last WAIT."""
+async def get_map(symbol: SYMBOL) -> str:
+    """The latest saved map of the symbol (ict-master; GEM 2 uses it as INPUT A instead of asking the user to paste
+    the mapper JSON), with the mapped levels price has reached since and the last WAIT."""
     m = state["maps"].get(symbol)
     if not m:
-        raise ValueError(f"No GEM 1 map saved for {symbol} yet: run the mapper first (@gem-1-mapper {symbol}).")
+        raise ValueError(f"No map saved for {symbol} yet.")
     hours = (now_ms() - m["saved"]) / 3_600_000
-    lines = [f"GEM 1 map of {symbol}, saved {at(m['saved'], TIRANA, '%Y-%m-%d %H:%M')} Tirana ({hours:.1f} h ago)."]
+    lines = [f"Map of {symbol}, saved {at(m['saved'], TIRANA, '%Y-%m-%d %H:%M')} Tirana ({hours:.1f} h ago)."]
     lines += [f"Reached since: {lv['label']} @ {lv['price']} ({lv['trigger']}) at "
               f"{at(lv['hit']['at'], TIRANA, '%m-%d %H:%M')} Tirana, bid {lv['hit']['bid']}"
               for lv in m["levels"] if lv["hit"]] or ["No mapped level reached yet."]
     if w := state["waits"].get(symbol):
-        lines.append(f"Last WAIT: {w['tf']} body close {w['side']} {w['level']} — " + (
-            f"MET at {at(w['met']['at'], TIRANA, '%m-%d %H:%M')} Tirana, close {w['met']['close']}"
-            if w["status"] == "met" else "still waiting"))
-    return "\n".join(lines + ["", "Strategic JSON (INPUT A):", json.dumps(m["map"], ensure_ascii=False)])
+        lines.append(describe_wait(w))
+    return "\n".join(lines + ["", "Map JSON:", json.dumps(m["map"], ensure_ascii=False)])
 
 
 @tool(annotations=WRITE)
-async def gem2_watch_wait(
-    symbol: Annotated[Literal["XAUUSD", "BTCUSD"], Field(description="The asset")],
-    timeframe: Annotated[Literal["H4", "H1", "M15", "M5", "M1"], Field(description="Timeframe of the WAIT candle")],
-    side: Annotated[Literal["above", "below"], Field(description="Body close ABOVE or BELOW the level")],
-    level: Annotated[float, Field(description="The WAIT price")],
-    why: Annotated[str, Field(description="The WAIT 'Why' line")] = "",
+async def watch_wait(
+    symbol: SYMBOL,
+    timeframe: Annotated[Literal["H4", "H1", "M15", "M5", "M1"], Field(description="Timeframe of the wait (PRIT) candle")],
+    side: Annotated[Literal["above", "below"], Field(description="The wait candle must CLOSE above or below level")],
+    level: Annotated[float, Field(description="The wait (PRIT) price")],
+    cancel_side: Annotated[Literal["", "above", "below"], Field(description="ANULOHET: an M15 close above/below cancel_level kills the idea; empty = none")] = "",
+    cancel_level: Annotated[float, Field(description="ANULOHET price (with cancel_side)")] = 0.0,
+    deadline_tirana: Annotated[str, Field(description="DËRGO / re-check time in Tirana, HH:MM; empty = none")] = "",
+    why: Annotated[str, Field(description="One line: why this wait")] = "",
 ) -> str:
-    """GEM 2 executor only: watch the single WAIT condition — a body close above/below a price on one timeframe —
-    and send the user a Telegram alert when that candle closes. Replaces the symbol's previous WAIT."""
+    """Only when the active skill says so (ict-master PRIT, GEM 2 WAIT): watch the wait condition (a body close
+    above/below level on one timeframe), plus the optional ANULOHET level (M15 closes) and deadline. The user gets ONE
+    Telegram alert at the first of them. Replaces the symbol's previous WAIT."""
+    if cancel_side:
+        if cancel_side == side:
+            raise ValueError("ANULOHET must be on the opposite side of the wait level")
+        if (level >= cancel_level) if side == "below" else (level <= cancel_level):
+            raise ValueError(f"wait close {side} {level} and ANULOHET {cancel_side} {cancel_level} contradict each other")
     await ct.symbol(symbol)
     now = now_ms()
     fetched = LAST_FETCH.get(symbol, 0)
     since = fetched if now - fetched < 30 * 60_000 else now  # candles closing after the analysed data count
-    state["waits"][symbol] = {"tf": timeframe, "side": side, "level": level, "why": why.strip(), "created": now,
-                              "status": "active", "checked": closed_candle(since, base_tf(timeframe))}
+    rules = [{"kind": "trigger", "tf": timeframe, "side": side, "level": level}]
+    if cancel_side:
+        rules.append({"kind": "cancel", "tf": "M15", "side": cancel_side, "level": cancel_level})
+    for r in rules:
+        r["checked"] = closed_candle(since, base_tf(r["tf"]))
+    w = {"rules": rules, "deadline": parse_deadline(deadline_tirana, now), "why": why.strip(), "created": now,
+         "status": "active"}
+    state["waits"][symbol] = w
     save()
-    await telegram(f"⏳ GEM2 · {symbol} — WAIT: {timeframe} body close {SIDE_AL[side]} {level}"
-                   + (f"\n{why.strip()}" if why.strip() else ""))
-    return f"WAIT saved: the user gets a Telegram alert when a {timeframe} candle body closes {side} {level}."
+    await telegram(f"⏳ {symbol} — PRIT\n" + "\n".join(
+        f"{'PRIT' if r['kind'] == 'trigger' else 'ANULOHET'}: {r['tf']} mbyllet {SIDE_AL[r['side']]} {r['level']}" for r in rules)
+        + (f"\nAfati: {at(w['deadline'])} Tiranë" if w["deadline"] else "") + (f"\n{w['why']}" if w["why"] else ""))
+    return f"Saved: the user gets one Telegram alert at the first close beyond a level or at the deadline. {describe_wait(w)}"
 
 
 async def check_levels(symbol, m, now):
@@ -390,31 +433,51 @@ async def check_levels(symbol, m, now):
         if lv["armed"] and ((hi >= lv["price"]) if up else (lo <= lv["price"])) and state["maps"].get(symbol) is m:
             lv["hit"] = {"at": now, "bid": hi if up else lo}
             save()
-            await telegram(f"🔔 GEM1 · {symbol} — niveli u prek\n{level_line(lv)}\nbid {lv['hit']['bid']} · {at(now)} Tiranë"
-                           f"\n\n👉 Në Gemini shkruaj: @gem-2-execution {symbol}")
+            await telegram(f"🔔 {symbol} — niveli u prek\n{level_line(lv)}\nbid {lv['hit']['bid']} · {at(now)} Tiranë"
+                           + next_step(symbol))
+
+
+async def first_close(symbol, rule, now):
+    """Earliest newly closed candle of the rule's timeframe that closed beyond its level: (end_ms, close),
+    or None after moving the rule's marker forward."""
+    tf = base_tf(rule["tf"])
+    period = PERIOD_MIN[tf] * 60_000
+    last = closed_candle(now - 3000, tf)  # 3 s grace for the last ticks
+    if last <= rule["checked"]:
+        return None
+    count = min(500, (last - rule["checked"]) // period + 2)  # also catches up after a restart
+    for t, _, _, _, close, _ in await ct.bars(symbol, tf, count):
+        block_end = rule["tf"] != "H4" or server_time(t).hour % 4 == 3
+        beyond = (close > rule["level"]) if rule["side"] == "above" else (close < rule["level"])
+        if rule["checked"] < t <= last and block_end and beyond:
+            return t + period, close
+    rule["checked"] = last
+    return None
 
 
 async def check_wait(symbol, w, now):
-    tf = base_tf(w["tf"])
-    last = closed_candle(now - 3000, tf)  # 3 s grace for the last ticks
-    if last <= w["checked"]:
+    marks = [r["checked"] for r in w["rules"]]
+    hits = [(hit, r) for r in w["rules"] if (hit := await first_close(symbol, r, now))]
+    if state["waits"].get(symbol) is not w:  # replaced while the candles were being fetched
         return
-    count = min(500, (last - w["checked"]) // (PERIOD_MIN[tf] * 60_000) + 2)  # also catches up after a restart
-    for t, _, _, _, close, _ in await ct.bars(symbol, tf, count):
-        block_end = w["tf"] != "H4" or server_time(t).hour % 4 == 3
-        crossed = (close > w["level"]) if w["side"] == "above" else (close < w["level"])
-        if w["checked"] < t <= last and block_end and crossed and state["waits"].get(symbol) is w:
-            w.update(status="met", met={"at": now, "close": close})
-            save()
-            return await telegram(f"✅ GEM2 · {symbol} — WAIT u plotësua\n{w['tf']} u mbyll {SIDE_AL[w['side']]} {w['level']}: "
-                                  f"close {close} · {at(t + PERIOD_MIN[tf] * 60_000)} Tiranë"
-                                  f"\n\n👉 Në Gemini shkruaj: @gem-2-execution {symbol}")
-    w["checked"] = last
-    save()
+    deadline = w.get("deadline")
+    if hits and (deadline is None or min(h[0][0] for h in hits) <= deadline):  # the earliest close wins
+        (end, close), r = min(hits, key=lambda h: h[0][0])
+        w.update(status="met" if r["kind"] == "trigger" else "cancelled", met={"at": now, "close": close})
+        save()
+        head = "✅ PRIT u plotësua" if r["kind"] == "trigger" else "❌ ANULOHET — ideja ra"
+        return await telegram(f"{head} · {symbol}\n{r['tf']} u mbyll {SIDE_AL[r['side']]} {r['level']}: close {close} · "
+                              f"{at(end)} Tiranë" + next_step(symbol))
+    if deadline and now >= deadline:
+        w.update(status="expired", met={"at": now})
+        save()
+        return await telegram(f"⏰ {symbol} — ora {at(deadline)}: asnjë mbyllje në PRIT ose ANULOHET" + next_step(symbol))
+    if marks != [r["checked"] for r in w["rules"]]:
+        save()
 
 
 async def watch():
-    """GEM exception: mapped levels every 2 s (with every tick in between), WAIT closes once per candle."""
+    """Mapped levels every 2 s (with every tick in between); wait closes once per candle."""
     while True:
         await asyncio.sleep(2)
         if not ct.ready.is_set():
