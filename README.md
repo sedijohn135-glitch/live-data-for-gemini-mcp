@@ -32,14 +32,18 @@ të tjera ose ditë mbeten kontekst HTF.
 |---|---|---|
 | `save_map` | GEM 1 pas daljes | Ruan JSON-in dhe monitoron çdo nivel të `htf_liquidity_alerts[]` dhe `alarms[]` |
 | `get_map` | GEM 2 në fillim | Merr JSON-in e fundit (pa copy-paste) + nivelet e prekura që atëherë + WAIT-in e fundit |
-| `watch_wait` | GEM 2 kur del WAIT | Monitoron "body close ABOVE/BELOW X" në H4/H1/M15/M5/M1 (+ ANULOHET dhe afat, opsionale) |
+| `watch_order` | GEM 2 me çdo SNIPER SETUP | Ndjek urdhrin limit si brokeri: SELL mbushet me Bid dhe mbyllet me Ask, BUY anasjelltas |
+| `watch_wait` | GEM 2 kur del NO TRADE | Monitoron "body close ABOVE/BELOW X" në H4/H1/M15/M5/M1 (+ ANULOHET dhe afat, opsionale) |
 
 Alarmet në Telegram (kërkojnë `TELEGRAM_BOT_TOKEN` dhe `TELEGRAM_CHAT_ID`):
 - 🔔 kur çmimi prek një nivel të hartës (`CROSS_UP`/`CROSS_DOWN`, si alarmet e MT5, me çdo tik);
+- 📌 urdhri sniper u regjistrua → ✅ limit-i u mbush, trade aktiv → 🎯 TP1, 🎯 TP2, 🏁 TP3 ose 🛑 SL;
+- ❌ TP1 u prek para hyrjes ose ⏰ dritarja e sesionit mbaroi pa u mbushur: **anulo urdhrin**;
 - ✅ kur mbyllet qiriu i WAIT-it (H4 sipas blloqeve të MT5); ❌ ANULOHET / ⏰ afati, kur janë dhënë.
 
-Rrjedha: `@gem-1-mapper XAUUSD` → 🔔 → `@gem-2-execution XAUUSD` → (WAIT) → ✅ → `@gem-2-execution XAUUSD`.
-Harta e re zëvendëson të vjetrën dhe fshin WAIT-in e saj.
+Rrjedha: `@gem-1-mapper XAUUSD` → 🔔 → `@gem-2-execution XAUUSD` → 📌 → ✅ → 🎯/🏁/🛑
+(ose ❌/⏰ → `@gem-2-execution XAUUSD`). Harta e re zëvendëson të vjetrën dhe fshin WAIT-in e saj. Një urdhër i ri
+zëvendëson urdhrin e simbolit që s'është mbushur ende; trade-i aktiv vazhdon të ndiqet.
 
 ## Instalimi
 ### 1. cTrader Open API (një herë)

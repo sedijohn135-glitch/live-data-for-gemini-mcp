@@ -1,7 +1,8 @@
 """Universal live prices: an MCP server that gives Gemini (or any MCP client, with any trading skill or prompt)
 the exact IC Markets quotes and candles of XAUUSD and BTCUSD, read live from the user's cTrader account.
 One exception, only for the GEM 1 mapper / GEM 2 executor skills: the mapper's map is kept for the executor,
-and Telegram alerts fire when a mapped level is reached or the executor's WAIT candle closes."""
+and Telegram alerts fire when a mapped level is reached, the executor's WAIT candle closes, or its sniper order
+fills / should be cancelled / reaches SL or a TP."""
 import asyncio
 import functools
 import json
@@ -55,6 +56,7 @@ def load_state():
 state = load_state()
 state.setdefault("maps", {})   # symbol -> latest saved map and the state of its price alerts
 state.setdefault("waits", {})  # symbol -> latest PRIT/WAIT condition
+state.setdefault("orders", [])  # GEM 2 sniper orders still pending or active
 LAST_FETCH = {}  # symbol -> ms of the last get_market_data call (the data an analysis was built on)
 
 
@@ -222,8 +224,8 @@ mcp = MCPServer(
     instructions="Exact live market data of XAUUSD (gold) and BTCUSD (bitcoin) from the user's IC Markets account, "
                  "for any trading skill or prompt. get_prices gives the current quotes; get_market_data gives candles "
                  "from MN1 down to M1. They are the same candles as the user's IC Markets MT5 charts, so when a skill "
-                 "asks for chart screenshots of these two symbols, call get_market_data instead. Use save_map, get_map "
-                 "and watch_wait only when the active skill says so (the GEM 1 mapper / GEM 2 executor).",
+                 "asks for chart screenshots of these two symbols, call get_market_data instead. Use save_map, get_map, "
+                 "watch_wait and watch_order only when the active skill says so (the GEM 1 mapper / GEM 2 executor).",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -328,6 +330,19 @@ def describe_wait(w):
     return f"Last WAIT: {rules}{deadline} — {status}"
 
 
+def px(o, x):
+    return f"{x:.{o['digits']}f}"
+
+
+def order_line(o):
+    tps = " / ".join(px(o, t) for t in o["tps"])
+    if o["status"] == "pending":
+        now = "PENDING (not filled)" + (f", cancel at {at(o['expires'])} Tirana" if o["expires"] else "")
+    else:
+        now = f"ACTIVE since {at(o['filled'], TIRANA, '%m-%d %H:%M')} Tirana" + (f", TP{o['hit']} reached" if o["hit"] else "")
+    return f"Sniper order: {o['side'].upper()} {px(o, o['entry'])} · SL {px(o, o['sl'])} · TP {tps} — {now}"
+
+
 SYMBOL = Annotated[Literal["XAUUSD", "BTCUSD"], Field(description="The asset")]
 
 
@@ -347,7 +362,7 @@ async def save_map(
         raise ValueError("map_json must hold the map JSON object")
     levels = map_levels(data)
     _, bid, _ = await quote(symbol)
-    ct.extremes.pop(ct.symbols.get(symbol), None)  # ticks from before the map do not count
+    await check_ticks(symbol, now_ms())  # ticks from before the map belong to the old map (and the orders)
     for lv in levels:  # like an MT5 cross alert: armed while price is on the near side of the level
         lv["armed"] = bid is not None and ((bid < lv["price"]) if lv["trigger"] == "CROSS_UP" else (bid > lv["price"]))
         lv["hit"] = None
@@ -366,7 +381,7 @@ async def save_map(
 @tool
 async def get_map(symbol: SYMBOL) -> str:
     """The latest saved GEM 1 map of the symbol (GEM 2 uses it as INPUT A instead of asking the user to paste the
-    mapper JSON), with the mapped levels price has reached since and the last WAIT."""
+    mapper JSON), with the mapped levels price has reached since, the last WAIT and the open sniper orders."""
     m = state["maps"].get(symbol)
     if not m:
         raise ValueError(f"No map saved for {symbol} yet.")
@@ -377,6 +392,7 @@ async def get_map(symbol: SYMBOL) -> str:
               for lv in m["levels"] if lv["hit"]] or ["No mapped level reached yet."]
     if w := state["waits"].get(symbol):
         lines.append(describe_wait(w))
+    lines += [order_line(o) for o in state["orders"] if o["symbol"] == symbol]
     return "\n".join(lines + ["", "Map JSON:", json.dumps(m["map"], ensure_ascii=False)])
 
 
@@ -418,23 +434,124 @@ async def watch_wait(
     return f"Saved: the user gets one Telegram alert at the first close beyond a level or at the deadline. {describe_wait(w)}"
 
 
-async def check_levels(symbol, m, now):
-    pending = [lv for lv in m["levels"] if not lv["hit"]]
-    if not pending:
-        return
-    sid, _ = await ct.symbol(symbol)
-    bid = ct.prices.get(sid, {}).get("bid")
-    lo, hi = ct.extremes.pop(sid, (bid, bid))  # every tick since the last check
-    if lo is None:
-        return
-    for lv in pending:
+@tool(annotations=WRITE)
+async def watch_order(
+    symbol: SYMBOL,
+    side: Annotated[Literal["sell", "buy"], Field(description="SELL or BUY of the SNIPER SETUP")],
+    entry: Annotated[float, Field(gt=0, description="SNIPER 0 FLOAT ENTRY PRICE: the limit price")],
+    stop_loss: Annotated[float, Field(gt=0, description="STOP LOSS")],
+    tp1: Annotated[float, Field(gt=0, description="TP1")],
+    tp2: Annotated[float, Field(ge=0, description="TP2; 0 = none")] = 0.0,
+    tp3: Annotated[float, Field(ge=0, description="TP3; 0 = none")] = 0.0,
+    cancel_tirana: Annotated[str, Field(description="End of the session window, HH:MM Tirana time: an order still unfilled then must be cancelled; empty = none")] = "",
+) -> str:
+    """Only when the active skill says so (GEM 2 SNIPER SETUP): track the order tick by tick as the broker fills it
+    (a SELL limit at the Bid, a BUY limit at the Ask) and alert the user on Telegram: limit filled (trade active), TP1
+    reached before the fill or cancel_tirana passed unfilled (cancel the order), then SL, TP1, TP2, TP3. Replaces the
+    symbol's pending order (an active trade stays tracked) and its WAIT."""
+    sell = side == "sell"
+    tps = [tp1] + [t for t in (tp2, tp3) if t]
+    chain = [stop_loss, entry, *tps]
+    if not all(a > b if sell else a < b for a, b in zip(chain, chain[1:])):
+        raise ValueError(f"a {side.upper()} needs " + (" > " if sell else " < ").join(["stop_loss", "entry", "tp1", "tp2", "tp3"]))
+    now = now_ms()
+    expires = parse_deadline(cancel_tirana, now)
+    digits, bid, ask = await quote(symbol)
+    if not (bid and ask):
+        raise ValueError(f"No live {symbol} quote yet (market closed?)")
+    if bid <= tp1 if sell else bid >= tp1:
+        raise ValueError(f"Bid {bid} is already beyond TP1 {tp1}: the setup is stale, analyse again")
+    if ask >= stop_loss if sell else bid <= stop_loss:
+        raise ValueError(f"Price is already beyond the stop loss {stop_loss}: analyse again")
+    await check_ticks(symbol, now)  # ticks from before the order belong to what was already watched
+    old = [o for o in state["orders"] if o["symbol"] == symbol and o["status"] == "pending"]
+    state["orders"] = [o for o in state["orders"] if o not in old]
+    filled = bid >= entry if sell else ask <= entry  # price is already there: filled at once
+    o = {"symbol": symbol, "side": side, "entry": entry, "sl": stop_loss, "tps": tps, "digits": digits, "hit": 0,
+         "status": "active" if filled else "pending", "filled": now if filled else None,
+         "expires": None if filled else expires, "created": now}
+    state["orders"].append(o)
+    state["waits"].pop(symbol, None)  # the latest GEM 2 verdict is this trade, not the old wait
+    save()
+    name = f"{side.upper()} {px(o, entry)}"
+    await telegram("\n".join(
+        [f"📌 {symbol} — {name}: çmimi është te hyrja, trade aktiv" if filled else
+         f"📌 {symbol} — {side.upper()} LIMIT {px(o, entry)} në ndjekje",
+         f"SL {px(o, stop_loss)} · " + " · ".join(f"TP{i} {px(o, t)}" for i, t in enumerate(tps, 1))]
+        + ([f"Anulohet nëse nuk mbushet deri në {at(expires)} Tiranë"] if o["expires"] else [])
+        + [f"♻️ Zëvendëson urdhrin në pritje {x['side'].upper()} LIMIT {px(x, x['entry'])}" for x in old]))
+    return (f"Tracking {order_line(o)}. The user gets a Telegram alert when the limit fills, when TP1 comes before "
+            "the fill or the cancel time passes (cancel the order), and at SL, TP1, TP2, TP3.")
+
+
+def check_levels(symbol, m, window, now):
+    """Mapped price alerts against the bids of one tick window -> Telegram texts."""
+    lo, hi, out = window[0], window[1], []
+    for lv in m["levels"]:
+        if lv["hit"]:
+            continue
         up = lv["trigger"] == "CROSS_UP"
         lv["armed"] = lv["armed"] or ((lo < lv["price"]) if up else (hi > lv["price"]))
-        if lv["armed"] and ((hi >= lv["price"]) if up else (lo <= lv["price"])) and state["maps"].get(symbol) is m:
+        if lv["armed"] and ((hi >= lv["price"]) if up else (lo <= lv["price"])):
             lv["hit"] = {"at": now, "bid": hi if up else lo}
-            save()
-            await telegram(f"🔔 {symbol} — niveli u prek\n{level_line(lv)}\nbid {lv['hit']['bid']} · {at(now)} Tiranë"
-                           + next_step(symbol))
+            out.append(f"🔔 {symbol} — niveli u prek\n{level_line(lv)}\nbid {lv['hit']['bid']} · {at(now)} Tiranë"
+                       + next_step(symbol))
+    return out
+
+
+def check_order(o, window, now):
+    """A sniper order against one tick window, as the broker sees it: a SELL limit fills at the Bid and closes
+    (SL / TP) at the Ask, a BUY the other way round. TP1 before the fill is read on the chart (Bid). -> Telegram texts."""
+    lo_b, hi_b, lo_a, hi_a = window
+    sell, s, tps, e = o["side"] == "sell", o["symbol"], o["tps"], o["entry"]
+    name, out = f"{o['side'].upper()} {px(o, e)}", []
+    if o["status"] == "pending":
+        if hi_b >= e if sell else lo_a <= e:
+            o.update(status="active", filled=now)
+            out.append(f"✅ {s} — LIMIT-i u mbush: {name}, trade aktiv\n"
+                       f"SL {px(o, o['sl'])} · TP1 {px(o, tps[0])} · {at(now)} Tiranë")
+        elif lo_b <= tps[0] if sell else hi_b >= tps[0]:
+            o["status"] = "cancelled"
+            return [f"❌ {s} — TP1 {px(o, tps[0])} u prek para hyrjes: ANULO urdhrin {o['side'].upper()} LIMIT "
+                    f"{px(o, e)}\n{at(now)} Tiranë" + next_step(s)]
+        elif o["expires"] and now >= o["expires"]:
+            o["status"] = "expired"
+            return [f"⏰ {s} — {at(o['expires'])} Tiranë: {o['side'].upper()} LIMIT {px(o, e)} nuk u mbush në sesion: "
+                    "ANULOJE" + next_step(s)]
+        else:
+            return []
+    if hi_a >= o["sl"] if sell else lo_b <= o["sl"]:  # on the fill side: a spike through both fills and stops it
+        o["status"] = "stopped"
+        after = f" (pas TP{o['hit']})" if o["hit"] else ""
+        return out + [f"🛑 {s} — SL {px(o, o['sl'])} u prek: {name} u mbyll{after}\n{at(now)} Tiranë" + next_step(s)]
+    if out:  # just filled: a TP in the same window may have come before the fill, so the next window decides
+        return out
+    while o["hit"] < len(tps) and (lo_a <= tps[o["hit"]] if sell else hi_b >= tps[o["hit"]]):
+        tp, o["hit"] = tps[o["hit"]], o["hit"] + 1
+        last = o["hit"] == len(tps)
+        if last:
+            o["status"] = "done"
+        nxt = "trade mbaroi" if last else f"tjetri TP{o['hit'] + 1} {px(o, tps[o['hit']])}"
+        out.append(f"{'🏁' if last else '🎯'} {s} — TP{o['hit']} {px(o, tp)} u kap: +{px(o, abs(tp - e))} "
+                   f"({abs(tp - e) / abs(o['sl'] - e):.1f}R)\n{name} · {nxt} · {at(now)} Tiranë" + (next_step(s) if last else ""))
+    return out
+
+
+async def check_ticks(symbol, now):
+    """Every tick since the last call against the symbol's mapped levels and sniper orders. The state is updated
+    and saved before any alert is sent, so a call running meanwhile never sees it half done."""
+    sid, _ = await ct.symbol(symbol)
+    p = ct.prices.get(sid, {})
+    if "bid" not in p or "ask" not in p:
+        return
+    window = ct.extremes.pop(sid, (p["bid"], p["bid"], p["ask"], p["ask"]))
+    texts = check_levels(symbol, m, window, now) if (m := state["maps"].get(symbol)) else []
+    texts += [t for o in state["orders"] if o["symbol"] == symbol for t in check_order(o, window, now)]
+    if texts:
+        state["orders"] = [o for o in state["orders"] if o["status"] in ("pending", "active")]
+        save()
+    for text in texts:
+        await telegram(text)
 
 
 async def first_close(symbol, rule, now):
@@ -477,19 +594,19 @@ async def check_wait(symbol, w, now):
 
 
 async def watch():
-    """Mapped levels every 2 s (with every tick in between); wait closes once per candle."""
+    """Every 2 s: every tick since the last check against the mapped levels and orders; WAIT closes once per candle."""
     while True:
         await asyncio.sleep(2)
         if not ct.ready.is_set():
             continue
         now = now_ms()
-        jobs = [(check_levels, s, m) for s, m in state["maps"].items()]
-        jobs += [(check_wait, s, w) for s, w in state["waits"].items() if w["status"] == "active"]
-        for check, symbol, item in jobs:
+        for symbol in SYMBOLS:
             try:
-                await check(symbol, item, now)
+                await check_ticks(symbol, now)
+                if (w := state["waits"].get(symbol)) and w["status"] == "active":
+                    await check_wait(symbol, w, now)
             except Exception as e:
-                log.warning("%s %s failed: %s", check.__name__, symbol, e)
+                log.warning("watch %s failed: %s", symbol, e)
 
 
 async def warm_up():
