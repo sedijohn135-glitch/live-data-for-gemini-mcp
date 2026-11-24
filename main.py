@@ -208,6 +208,16 @@ async def get_market_data(
     return await market_data(symbol, timeframes, bars)
 
 
+async def warm_up():
+    """Subscribe both assets once connected, so the first answer already has the forming candles."""
+    await ct.ready.wait()
+    for s in SYMBOLS:
+        try:
+            await ct.symbol(s)
+        except Exception as e:
+            log.warning("warm-up %s: %s", s, e)
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request):
     return JSONResponse({"ctrader": "connected" if ct.ready.is_set() else "disconnected"})
@@ -227,11 +237,12 @@ async def main():
                                   host="0.0.0.0")
     # access_log off: every request line would print the secret URL into the logs
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT", "8080")), access_log=False))
-    connection = asyncio.create_task(ct.run())
+    tasks = [asyncio.create_task(ct.run()), asyncio.create_task(warm_up())]
     try:
         await server.serve()
     finally:
-        connection.cancel()
+        for t in tasks:
+            t.cancel()
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ import uvicorn  # noqa: E402
 from mcp import Client  # noqa: E402
 
 import main  # noqa: E402
-from ctrader import CTraderError, decode  # noqa: E402
+from ctrader import CTrader, CTraderError, decode  # noqa: E402
 
 P15, H = 15 * 60_000, 3_600_000
 
@@ -55,6 +55,36 @@ def check_pure():
     h1 = [(ny(2026, 11, 18, 10) + i * H, 100 + i, 101 + i, 99 + i, 100.5 + i) for i in range(27)]  # Wed 10:00 → Thu 12:00
     assert main.aggregate(h1, "D1") == [("11-19 Thu", 107, 127, 106, 126.5)]  # partial Wednesday dropped
     assert [k for k, *_ in main.aggregate(h1, "H4")][:2] == ["11-18 13:00", "11-18 17:00"]
+
+
+async def check_live_candles():
+    """History holds only closed candles; the forming one comes from spot events and is appended once."""
+    c = CTrader("id", "secret", {"access": "a", "refresh": "r"})
+
+    class WS:  # spot event with live M15 (period sent back as a number) and M1 (as a name) candles
+        def __aiter__(self):
+            async def gen():
+                yield json.dumps({"payloadType": 2131, "payload": {"symbolId": "41", "bid": "265020000", "trendbar": [
+                    {"period": 7, "low": "265000000", "deltaOpen": "1000", "deltaHigh": "5000", "utcTimestampInMinutes": 45},
+                    {"period": "M1", "low": "265010000", "utcTimestampInMinutes": 59}]}})
+            return gen()
+
+    await c._read(WS())
+    assert c.prices[41] == {"bid": 2650.2} and c.live_bars[(41, "M15")] == (45 * 60_000, 2650.01, 2650.05, 2650.0, 2650.0)
+    assert (41, "M1") in c.live_bars
+    closed = [{"utcTimestampInMinutes": m, "low": "265000000"} for m in (15, 30)]
+
+    async def symbol(name):
+        return 41, 2
+
+    async def history(payload):
+        got = [b for b in closed if b["utcTimestampInMinutes"] * 60_000 <= payload["toTimestamp"]]
+        return {"trendbar": got[-payload["count"]:]}
+
+    c.symbol, c._history = symbol, history
+    assert [b[0] // 60_000 for b in await c.bars("XAUUSD", "M15", 3)] == [15, 30, 45]  # forming candle appended
+    c.live_bars[(41, "M15")] = (30 * 60_000, 1, 1, 1, 1)  # a live candle that has since closed: not doubled
+    assert [b[0] // 60_000 for b in await c.bars("XAUUSD", "M15", 3)] == [15, 30]
 
 
 async def check_tools():
@@ -115,6 +145,7 @@ async def check_http():
 
 if __name__ == "__main__":
     check_pure()
+    asyncio.run(check_live_candles())
     asyncio.run(check_tools())
     asyncio.run(check_http())
     print("all checks passed")

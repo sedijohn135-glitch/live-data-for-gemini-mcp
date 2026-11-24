@@ -19,9 +19,11 @@ PERIOD_MIN = {"M1": 1, "M5": 5, "M15": 15, "H1": 60}
 SPAN_MIN = {"M1": 1440, "M5": 5 * 1440, "M15": 10 * 1440, "H1": 30 * 1440}
 
 APP_AUTH, ACCOUNT_AUTH, SYMBOLS, SYMBOL_BY_ID = 2100, 2102, 2114, 2116
-SUBSCRIBE_SPOTS, SPOT_EVENT, TRENDBARS, ACCOUNTS = 2127, 2131, 2137, 2149
+SUBSCRIBE_SPOTS, SPOT_EVENT, SUBSCRIBE_LIVE_TRENDBAR, TRENDBARS, ACCOUNTS = 2127, 2131, 2135, 2137, 2149
 REFRESH_TOKEN, TOKEN_INVALIDATED, CLIENT_DISCONNECT, ACCOUNT_DISCONNECT = 2173, 2147, 2148, 2164
 ERROR, OA_ERROR, HEARTBEAT = 50, 2142, 51
+# trendbar period as it may come back in JSON: enum name or ProtoOATrendbarPeriod number
+PERIOD_OF = {**{k: k for k in PERIOD_MIN}, "1": "M1", "5": "M5", "7": "M15", "9": "H1"}
 
 
 class CTraderError(Exception):
@@ -57,6 +59,7 @@ class CTrader:
         self.symbols = {}                 # NAME -> symbolId
         self.digits = {}                  # symbolId -> price digits
         self.prices = {}                  # symbolId -> {"bid": float, "ask": float}
+        self.live_bars = {}               # (symbolId, tf) -> the candle still forming, from spot events
         self.subscribed = set()
         self.hist_lock = asyncio.Lock()
         self.last_hist = 0.0
@@ -108,10 +111,15 @@ class CTrader:
                     else:
                         fut.set_result(payload)
                 elif kind == SPOT_EVENT:
-                    price = self.prices.setdefault(int(payload["symbolId"]), {})
+                    sid = int(payload["symbolId"])
+                    price = self.prices.setdefault(sid, {})
                     for side in ("bid", "ask"):
                         if side in payload:
                             price[side] = int(payload[side]) / 1e5
+                    for bar in payload.get("trendbar", []):  # live candles: no close yet, the caller uses the bid
+                        tf = PERIOD_OF.get(str(bar.get("period")))
+                        if tf and "utcTimestampInMinutes" in bar:
+                            self.live_bars[(sid, tf)] = decode(bar)
                 elif kind in (TOKEN_INVALIDATED, CLIENT_DISCONNECT, ACCOUNT_DISCONNECT):
                     log.warning("cTrader event %s: %s", kind, payload)
                     self.need_refresh |= kind == TOKEN_INVALIDATED
@@ -164,6 +172,8 @@ class CTrader:
         self.symbols = {s["symbolName"].upper(): int(s["symbolId"]) for s in res.get("symbol", []) if s.get("symbolName")}
         if self.subscribed:
             await self._call(SUBSCRIBE_SPOTS, {"ctidTraderAccountId": self.account_id, "symbolId": sorted(self.subscribed)})
+            for sid in self.subscribed:
+                await self._subscribe_bars(sid)
 
     def _pick(self, accounts):
         if not accounts:
@@ -207,11 +217,20 @@ class CTrader:
                 if e.code != "ALREADY_SUBSCRIBED":
                     self.subscribed.discard(sid)
                     raise
+            await self._subscribe_bars(sid)
         return sid, self.digits[sid]
+
+    async def _subscribe_bars(self, sid):
+        """History only holds closed candles; the forming one of each timeframe comes with the spot events."""
+        for tf in PERIOD_MIN:
+            try:
+                await self._call(SUBSCRIBE_LIVE_TRENDBAR, {"ctidTraderAccountId": self.account_id, "symbolId": sid, "period": tf})
+            except CTraderError as e:
+                log.warning("live %s candles for symbol %s: %s", tf, sid, e)
 
     async def bars(self, name, tf, count):
         """Last `count` bars of M1/M5/M15/H1, oldest first: (start_ms, open, high, low, close).
-        The newest one is the live candle while the bar is still open."""
+        The newest one is the candle still forming, when the live subscription has delivered it."""
         sid, _ = await self.symbol(name)
         period, span = PERIOD_MIN[tf] * 60_000, SPAN_MIN[tf] * 60_000
         to, out = int(time.time() * 1000), []
@@ -229,6 +248,9 @@ class CTrader:
             if len(out) >= count:
                 break
             to = (got[0][0] if got else to - span) - 1
+        live = self.live_bars.get((sid, tf))
+        if live and (not out or live[0] > out[-1][0]):
+            out.append(live)  # the candle still forming; its close is set from the bid by the caller
         return out[-count:]
 
     async def _history(self, payload):
