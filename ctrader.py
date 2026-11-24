@@ -13,17 +13,17 @@ import websockets
 log = logging.getLogger("ctrader")
 
 HOSTS = {True: "live.ctraderapi.com", False: "demo.ctraderapi.com"}
-PERIOD_MIN = {"M1": 1, "M5": 5, "M15": 15, "H1": 60}
+PERIOD_MIN = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60}
 # Window per history request. The server rejects too-wide windows (INCORRECT_BOUNDARIES) but does not
 # document the limit, so windows stay small and bars() walks back page by page.
-SPAN_MIN = {"M1": 1440, "M5": 5 * 1440, "M15": 10 * 1440, "H1": 30 * 1440}
+SPAN_MIN = {"M1": 1440, "M5": 5 * 1440, "M15": 10 * 1440, "M30": 20 * 1440, "H1": 30 * 1440}
 
 APP_AUTH, ACCOUNT_AUTH, SYMBOLS, SYMBOL_BY_ID = 2100, 2102, 2114, 2116
 SUBSCRIBE_SPOTS, SPOT_EVENT, SUBSCRIBE_LIVE_TRENDBAR, TRENDBARS, ACCOUNTS = 2127, 2131, 2135, 2137, 2149
 REFRESH_TOKEN, TOKEN_INVALIDATED, CLIENT_DISCONNECT, ACCOUNT_DISCONNECT = 2173, 2147, 2148, 2164
 ERROR, OA_ERROR, HEARTBEAT = 50, 2142, 51
 # trendbar period as it may come back in JSON: enum name or ProtoOATrendbarPeriod number
-PERIOD_OF = {**{k: k for k in PERIOD_MIN}, "1": "M1", "5": "M5", "7": "M15", "9": "H1"}
+PERIOD_OF = {**{k: k for k in PERIOD_MIN}, "1": "M1", "5": "M5", "7": "M15", "8": "M30", "9": "H1"}
 
 
 class CTraderError(Exception):
@@ -33,13 +33,14 @@ class CTraderError(Exception):
 
 
 def decode(bar):
-    """ProtoOATrendbar -> (start_ms, open, high, low, close). Prices are sent in 1/100000 of a unit."""
+    """ProtoOATrendbar -> (start_ms, open, high, low, close, tick volume). Prices come in 1/100000 of a unit."""
     low = int(bar.get("low", 0))
     return (int(bar["utcTimestampInMinutes"]) * 60_000,
             (low + int(bar.get("deltaOpen", 0))) / 1e5,
             (low + int(bar.get("deltaHigh", 0))) / 1e5,
             low / 1e5,
-            (low + int(bar.get("deltaClose", 0))) / 1e5)
+            (low + int(bar.get("deltaClose", 0))) / 1e5,
+            int(bar.get("volume", 0)))
 
 
 class CTrader:
@@ -229,12 +230,12 @@ class CTrader:
                 log.warning("live %s candles for symbol %s: %s", tf, sid, e)
 
     async def bars(self, name, tf, count):
-        """Last `count` bars of M1/M5/M15/H1, oldest first: (start_ms, open, high, low, close).
+        """Last `count` bars of a PERIOD_MIN timeframe, oldest first: (start_ms, open, high, low, close, volume).
         The newest one is the candle still forming, when the live subscription has delivered it."""
         sid, _ = await self.symbol(name)
         period, span = PERIOD_MIN[tf] * 60_000, SPAN_MIN[tf] * 60_000
-        to, out = int(time.time() * 1000), []
-        for _ in range(8):  # walks back over weekends and daily breaks
+        to, out, empty = int(time.time() * 1000), [], 0
+        for _ in range(40):  # walks back page by page, over weekends and daily breaks
             try:
                 res = await self._history({"period": tf, "symbolId": sid, "fromTimestamp": to - span,
                                            "toTimestamp": to, "count": count - len(out)})
@@ -245,7 +246,8 @@ class CTrader:
                 raise
             got = sorted(decode(b) for b in res.get("trendbar", []))
             out = got + out
-            if len(out) >= count:
+            empty = 0 if got else empty + 1
+            if len(out) >= count or empty == 5:  # five empty windows in a row: the history ends here
                 break
             to = (got[0][0] if got else to - span) - 1
         live = self.live_bars.get((sid, tf))

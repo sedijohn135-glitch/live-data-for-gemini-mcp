@@ -1,25 +1,36 @@
-# ICT Live Data — çmime live për XAUUSD dhe BTCUSD
+# IC Markets Live Data — çmime live universale për XAUUSD dhe BTCUSD
 
 Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në cTrader dhe ia jep Gemini-t si
-*connector* (MCP). E përdor çdo skill ose prompt analize. Nuk regjistron, nuk ruan dhe nuk dërgon asgjë: vetëm
-jep çmime.
+*connector* (MCP). Është **universal**: e përdor çdo skill tregtimi ose çdo prompt, pa ndryshuar asgjë te skill-i.
+Nuk regjistron, nuk ruan dhe nuk dërgon asgjë: vetëm jep çmime.
 
 | Tool | Çfarë kthen |
 |---|---|
 | `get_prices` | Bid, Ask dhe spread tani për XAUUSD dhe BTCUSD, me orën UTC, Tiranë, New York dhe MT5 |
-| `get_market_data` | Qirinjtë OHLC (Bid) të XAUUSD ose BTCUSD për D1, H4, H1, M15, M5, M1 + çmimi tani |
+| `get_market_data` | Qirinjtë (Bid OHLC + volum tik-esh) të XAUUSD ose BTCUSD + çmimi tani |
 
-D1 dhe H4 ndjekin ditët me mbyllje në New York (D1 hapet 17:00 NY), pra janë të njëjtët qirinj si në grafikët
-MT5 të IC Markets. Rreshti që mbaron me `*` është qiriu që po formohet ende.
+`get_market_data`:
+- **Timeframe-t:** MN1, W1, D1, H4, H1, M30, M15, M5, M1 (default: D1, H4, H1, M15, M5, M1).
+- **Ora e qirinjve:** `new_york` (default), `mt5_server` (boshti kohor i grafikëve MT5), `utc`, `tirana`.
+- **Qirinjtë:** janë të njëjtët si në grafikët MT5 të IC Markets. Dita hapet 17:00 New York, java të dielën 17:00
+  New York. Qiriu i fundit i çdo timeframe është ai që po formohet, i shënuar me `*`.
+- **Screenshot:** Gemini-t i thuhet të thërrasë këtë tool në vend që të kërkojë screenshot për këto dy simbole.
 
-## 1. cTrader Open API (një herë)
+## Përdorimi në Gemini
+- Me çdo skill: `@emri-i-skill-it @IC Markets Live Data XAUUSD`.
+- Me çdo prompt: `@IC Markets Live Data sa është ari tani?` ose
+  `@IC Markets Live Data analizo BTCUSD në W1, D1 dhe H4 sipas …`.
+- Nëse Gemini kërkon prapë screenshot, shto në mesazh: "merr qirinjtë me get_market_data".
+
+## Instalimi
+### 1. cTrader Open API (një herë)
 1. Hyr te <https://openapi.ctrader.com> me cTrader ID-në e IC Markets → **Applications → Add new app**.
    Prit derisa aplikacioni të aprovohet.
 2. **Credentials** → kopjo **Client ID** dhe **Secret**.
 3. **Playground** → scope **Account info** (vetëm lexim) → **Get token** → kopjo **Access token** dhe
    **Refresh token**.
 
-## 2. Railway
+### 2. Railway
 1. **Deploy from GitHub repo** → `live-data-for-gemini-mcp`, dega `claude/wizardly-keller-kal05c`.
 2. **Variables**:
 
@@ -40,15 +51,11 @@ MT5 të IC Markets. Rreshti që mbaron me `*` është qiriu që po formohet ende
 Linku për Gemini: `https://<domain>/mcp/<MCP_SECRET>`. Mos e ndaj: kushdo me të lexon çmimet (tregtim nuk bëhet
 dot).
 
-## 3. Gemini
+### 3. Gemini
 Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an MCP server** → ngjit linkun → **Next** →
 **Connect**. Pastaj punon edhe në telefon. Google kërkon që **History/Activity** të jetë ON.
 
-## 4. Përdorimi
-- Me skill: `@analyze-ict-xau-btc XAUUSD`. Skill-i merr vetë qirinjtë live; për rifreskim: `rifresko`.
-- Me çdo prompt tjetër: `@ICT Live Data sa është ari tani?` ose
-  `@ICT Live Data analizo BTCUSD në H1 dhe M15 sipas strategjisë sime ...`.
-- Kontroll i shpejtë i serverit: `https://<domain>/health`.
+Kontroll i shpejtë i serverit: `https://<domain>/health`.
 
 ## Test
 `pip install -r requirements.txt && python test_main.py` (pa llogari cTrader).
