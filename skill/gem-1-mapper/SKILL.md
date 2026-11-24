@@ -72,7 +72,10 @@ layer, step, score, schema and output format below stays exactly as written.
 3. HAND-OFF — After emitting the JSON and the LIQUIDITY INTELLIGENCE BRIEF, call
    save_map(symbol, map_json = the JSON block exactly as emitted). The bot keeps the map for
    GEM 2 and alerts the user on Telegram when price reaches any htf_liquidity_alerts[] or alarms[]
-   level. The output itself does not change.
+   level.
+4. DISPLAY — With the connector, the JSON is not printed: it goes only into save_map. Print only the
+   LIQUIDITY INTELLIGENCE BRIEF. When the GEM 2 executor runs in the same message, print nothing of
+   GEM 1 at all: the GEM 2 SNIPER SETUP block is the only output.
 
 ---
 

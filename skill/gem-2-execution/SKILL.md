@@ -41,7 +41,45 @@ Applies when the tools `get_map`, `get_market_data` and `watch_wait` (IC Markets
 2. INPUT B — If no M15 / M5 / M1 screenshots are attached, call get_market_data(symbol, "M15,M5,M1") and read its candles as the M15 / M5 / M1 charts. The row ending with * is the candle still forming: never a body close.
 3. INPUT C — Bid, ask and spread come from the get_market_data header: ocr_status "OK", live_bid, live_ask and live_spread_points from it; tick size from the price decimals.
 4. PREFLIGHT and LAYER 0 — Connector data counts as the Strategic JSON and the LTF screenshots they require.
-5. WAIT WATCH — Whenever the output tells the user to wait for a body close (the WAIT block, the RESET "Next WAIT", or an A+ PENDING entry.trigger), call watch_wait(symbol, timeframe, side = above | below, level, why) with that one condition. The bot alerts the user on Telegram when the candle closes; the user then runs this skill again and you read the new candles yourself, so no screenshot is needed (LAYER 12 Entry Protocol).
+5. ALERTS — A sniper order needs no watch: the alerts of the GEM 1 map cover its levels. Only for NO TRADE, when RIFRESKO is a candle body close beyond a level, call watch_wait(symbol, timeframe, side = above | below, level, why) with that one condition.
+
+## SNIPER OUTPUT ADDENDUM — V13 ZERO FLOAT (same authority as the policy above)
+
+Overrides, for this skill: policy item 10 (output discipline), the P4 heading "No P4 = No trade" for pending orders, the WAIT and RESET outputs of Module 7, the 3R-at-TP1 gate, and the user-facing output of LAYER 11 and LAYER 12. Every module still runs in full in your thinking. Only the decision when P4 is not yet confirmed, and what the user sees, change: the user wants an executable sniper order in the session, never a WAIT.
+
+1. DEEP ANALYSIS — in thinking only, in this order, nothing of it shown:
+   a. The GEM 1 map (get_map, pasted, or the mapper run in this same message): thesis root, chains, session DOL, final_lrlr_objective. Recompute SESSION_REACH and DAY_LEFT from the live candles exactly as GEM 1 Step 1 does; use only chains within SESSION_REACH.
+   b. Trap engine: who is trapped, why, where their stops are, how (EQH breakout, EQL breakdown, false BOS, CHoCH confirmation, range early sellers, displacement as a lure), when, and which liquidity is taken next.
+   c. Kurthi (V13): "what will the market do FIRST to trap traders before the real move?" — the pool within SESSION_REACH it runs first, and the landing zone just beyond it.
+   d. Collection: sweep + displacement + MSS/CISD (grade A–D); shadow delta (a stop-hunt wick is at least 3 × its body).
+   e. Preflight, Module 5, P1–P4 scoring and Module 8 as written below.
+   f. Any other trading skill active in this conversation (V13, V11, ILOS, master-v6, analyze-ict-xau-btc): run its analysis as an extra confirmation layer and ignore its output format.
+2. DECISION
+   a. P1–P3 valid and P4 confirmed (body close and displacement printed) → CONFIRMED: entry at the retest of the anchor (FVG CE / CISD open), as Modules 6–7 define.
+   b. P1–P3 valid and P4 not yet confirmed (the old WAIT), or a RESET → SNIPER 0 FLOAT PENDING: a LIMIT order on the Kurthi landing zone, so the trap's own wick fills it.
+      - Fibo master zone (V13): the local range is the last LTF swing, wick to wick; the trap wick is expected to end between 5.0% and 16.8% of that range beyond the trap pool.
+      - ENTRY: the chain anchor (FVG CE / OB CISD open) when it lies inside 5.0–16.8; otherwise the 11.0 level. Never beyond 16.8.
+      - STOP LOSS: beyond the 16.8 level and beyond the chain's far edge, plus the spread buffer of LAYER 3C; never on or just beyond another pool.
+   c. Preflight failure, no chain within SESSION_REACH, or Module 8 Level 3 → NO TRADE.
+3. TARGETS from the GEM 1 map: TP1 = the chain's tp1 (within SESSION_REACH); TP2 = the session DOL (within DAY_LEFT); TP3 = final_lrlr_objective (HTF runner). RR to TP2 at least 1:2; otherwise take the next reachable chain, or NO TRADE.
+4. CONFIDENCE = P1 + P2 + P3 + P4 points as a percentage (P4 counts only once its body close has printed), minus 10 for each of: outside a kill zone, against the HTF bias, a high-impact release within 30 minutes.
+5. OUTPUT — exactly this block and nothing before or after it: no JSON, no module report, no score breakdown, no WAIT or RESET block, no verdict or probability line.
+
+🎯 SNIPER SETUP:
+[SELL/BUY] [SYMBOL] AT THIS PRICE:
+SNIPER 0 FLOAT ENTRY PRICE : [price]
+STOP LOSS : [price]
+TP1 : [price]
+TP2 : [price]
+TP3 : [price]
+CONFIDENCE : [x]%
+
+   Only for 2c:
+
+🎯 SNIPER SETUP:
+NO TRADE [SYMBOL]
+ARSYEJA : [one short line in Albanian]
+RIFRESKO : [the level, close or time that reopens the setup]
 
 ---
 
