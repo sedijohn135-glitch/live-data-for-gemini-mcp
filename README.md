@@ -22,6 +22,22 @@ Nuk regjistron, nuk ruan dhe nuk dërgon asgjë: vetëm jep çmime.
   `@IC Markets Live Data analizo BTCUSD në W1, D1 dhe H4 sipas …`.
 - Nëse Gemini kërkon prapë screenshot, shto në mesazh: "merr qirinjtë me get_market_data".
 
+## Përjashtim: GEM 1 (mapper) + GEM 2 (executor)
+Vetëm për këto dy skill-e (folderi `skill/gem-*`, secili me një shtojcë "LIVE DATA CONNECTOR ADDENDUM"):
+
+| Tool | Kush e thërret | Çfarë bën |
+|---|---|---|
+| `gem1_save_map` | GEM 1 pas daljes | Ruan JSON-in dhe monitoron çdo nivel të `htf_liquidity_alerts[]` dhe `alarms[]` |
+| `gem1_get_map` | GEM 2 në fillim | Merr JSON-in e fundit (pa copy-paste) + nivelet e prekura që atëherë |
+| `gem2_watch_wait` | GEM 2 kur del WAIT | Monitoron "body close ABOVE/BELOW X" në H4/H1/M15/M5/M1 |
+
+Alarmet në Telegram (kërkojnë `TELEGRAM_BOT_TOKEN` dhe `TELEGRAM_CHAT_ID`):
+- 🔔 kur çmimi prek një nivel të hartës (`CROSS_UP`/`CROSS_DOWN`, si alarmet e MT5, me çdo tik);
+- ✅ kur mbyllet qiriu i WAIT-it (H4 sipas blloqeve të MT5).
+
+Rrjedha: `@gem-1-mapper XAUUSD` → 🔔 → `@gem-2-execution XAUUSD` → (WAIT) → ✅ → `@gem-2-execution XAUUSD`.
+Harta e re zëvendëson të vjetrën dhe fshin WAIT-in e saj.
+
 ## Instalimi
 ### 1. cTrader Open API (një herë)
 1. Hyr te <https://openapi.ctrader.com> me cTrader ID-në e IC Markets → **Applications → Add new app**.
@@ -42,6 +58,7 @@ Nuk regjistron, nuk ruan dhe nuk dërgon asgjë: vetëm jep çmime.
    | `CTRADER_ACCESS_TOKEN` | Access token |
    | `CTRADER_REFRESH_TOKEN` | Refresh token |
    | `DATA_DIR` | `/data` |
+   | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | vetëm për alarmet e GEM: token-i nga @BotFather, ID-ja nga @userinfobot |
    | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë; bosh = llogaria e parë **live** |
 
 3. **Attach Volume** me mount path `/data`. Aty ruhet token-i i rinovuar: cTrader e ndryshon çdo ~30 ditë dhe

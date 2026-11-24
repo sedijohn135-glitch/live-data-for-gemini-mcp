@@ -14,8 +14,17 @@ from mcp import Client  # noqa: E402
 
 import main  # noqa: E402
 from ctrader import CTrader, CTraderError, decode  # noqa: E402
+from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 
 P15, H = 15 * 60_000, 3_600_000
+sent = []
+
+
+async def fake_telegram(text):
+    sent.append(text)
+
+
+main.telegram = fake_telegram
 
 
 class FakeCT:
@@ -26,7 +35,7 @@ class FakeCT:
         self.ready = asyncio.Event()
         self.ready.set()
         self.prices = {1: {"bid": 2650.12, "ask": 2650.47}, 2: {"bid": 60650.12, "ask": 60668.40}}
-        self.data = {}
+        self.data, self.extremes, self.symbols = {}, {}, dict(self.ids)
 
     async def symbol(self, name):
         if name not in self.ids:
@@ -115,6 +124,65 @@ async def check_tools():
     assert "## MN1 — " in text and "## W1 — " in text and "## M30 — 96 candles" in text and "MT5 server time" in text
 
 
+async def check_gem():
+    """GEM exception: the mapper's map reaches the executor; mapped levels and the WAIT close alert on Telegram."""
+    main.ct = fake = FakeCT()
+    fake.prices[1] = {"bid": 3614.0, "ask": 3614.1}
+    gem_map = {"active_causal_chain": {"root_liquidity_id": "LIQ_003"}, "htf_liquidity_alerts": [
+        {"alert_price": "3502.86", "alert_trigger": "CROSS_DOWN", "label": "D1 PWL", "importance": "CRITICAL"},
+        {"alert_price": "approx. 3,689.73", "alert_trigger": "CROSS_UP", "label": "D1 PDH", "importance": "HIGH"},
+        {"alert_price": "3650.00", "alert_trigger": "CROSS_DOWN", "label": "beyond", "importance": "LOW"},
+        {"alert_price": None, "alert_trigger": "CROSS_UP", "label": "no price"}],
+        "alarms": [{"trigger_price": "3648.05", "trigger_type": "CROSS_UP", "label": "CHAIN_C CE"},
+                   {"trigger_price": "3648.05", "trigger_type": "CROSS_UP", "label": "duplicate"}]}
+    try:
+        await main.gem1_save_map("XAUUSD", "no json here")
+        raise AssertionError("accepted a map without JSON")
+    except ToolError as e:
+        assert "Strategic JSON" in str(e)
+    reply = await main.gem1_save_map("XAUUSD", "```json\n" + json.dumps(gem_map) + "\n```\n🚨 LIQUIDITY INTELLIGENCE BRIEF")
+    m = main.state["maps"]["XAUUSD"]
+    levels = m["levels"]
+    assert [(lv["price"], lv["armed"]) for lv in levels] == [(3502.86, True), (3689.73, True), (3650.0, False), (3648.05, True)]
+    assert sent[-1].startswith("🗺 GEM1 · XAUUSD") and "4 nivele" in sent[-1] and "beyond" in reply and "3650.0" in reply
+    assert "No mapped level reached yet." in await main.gem1_get_map("XAUUSD")
+
+    async def window(lo, hi):  # the bids seen between two checks
+        fake.extremes[1] = (lo, hi)
+        await main.check_levels("XAUUSD", m, main.now_ms())
+        return [lv["price"] for lv in levels if lv["hit"]]
+
+    assert await window(3610.0, 3649.0) == [3648.05]  # a spike reaches only the CHAIN_C CE
+    assert "🔔 GEM1 · XAUUSD" in sent[-1] and "3648.05" in sent[-1] and "@gem-2-execution XAUUSD" in sent[-1]
+    assert await window(3500.0, 3612.0) == [3502.86, 3648.05]  # 3650 CROSS_DOWN was beyond: not armed yet
+    assert await window(3655.0, 3660.0) == [3502.86, 3648.05]  # price comes back above 3650: armed
+    assert await window(3640.0, 3641.0) == [3502.86, 3650.0, 3648.05]
+    text = await main.gem1_get_map("XAUUSD")
+    assert "Reached since: CHAIN_C CE @ 3648.05" in text and '"root_liquidity_id": "LIQ_003"' in text
+
+    P5 = 300_000
+    await main.gem2_watch_wait("XAUUSD", "M5", "below", 3600.0, "MSS confirmation")
+    w = main.state["waits"]["XAUUSD"]
+    assert sent[-1].startswith("⏳ GEM2 · XAUUSD — WAIT: M5 body close nën 3600.0")
+    t0 = w["checked"] + P5  # the candle that was open when the data was read
+    fake.data["M5"] = [(t0, 3605, 3606, 3598, 3599.5, 1)]
+    await main.check_wait("XAUUSD", w, t0 + P5 + 4000)
+    assert w["status"] == "met" and sent[-1].startswith("✅ GEM2 · XAUUSD") and "close 3599.5" in sent[-1]
+    assert "Last WAIT: M5 body close below 3600.0 — MET" in await main.gem1_get_map("XAUUSD")
+
+    await main.gem2_watch_wait("XAUUSD", "H4", "above", 3700.0)
+    w = main.state["waits"]["XAUUSD"]
+    s0 = w["checked"] + H
+    while main.server_time(s0).hour % 4:  # first H1 of an MT5 H4 block
+        s0 += H
+    w["checked"] = s0 - H
+    fake.data["H1"] = [(s0 + i * H, 3690, 3705, 3685, c, 1) for i, c in enumerate((3701, 3699, 3698, 3702))]
+    await main.check_wait("XAUUSD", w, s0 + 4 * H + 4000)
+    assert w["status"] == "met" and w["met"]["close"] == 3702  # only the block's last hour is the H4 close
+    await main.gem1_save_map("XAUUSD", json.dumps(gem_map))
+    assert "XAUUSD" not in main.state["waits"]  # a new map is a new thesis
+
+
 async def check_http():
     """The endpoint the Gemini connector calls: secret path, stateless JSON, any Host header (Railway domain)."""
     path = "/mcp/test-secret-0123456789"
@@ -128,8 +196,8 @@ async def check_http():
     try:
         async with Client(f"http://127.0.0.1:8765{path}") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data"}, set(tools)
-            assert all(t.annotations.read_only_hint for t in tools.values())
+            assert set(tools) == {"get_prices", "get_market_data", "gem1_save_map", "gem1_get_map", "gem2_watch_wait"}
+            assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data", "gem1_get_map"}
             assert tools["get_market_data"].input_schema["properties"]["symbol"]["enum"] == ["XAUUSD", "BTCUSD"]
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
             assert "## M15 — 3 candles" in result.content[0].text
@@ -164,5 +232,6 @@ if __name__ == "__main__":
     check_pure()
     asyncio.run(check_live_candles())
     asyncio.run(check_tools())
+    asyncio.run(check_gem())
     asyncio.run(check_http())
     print("all checks passed")
