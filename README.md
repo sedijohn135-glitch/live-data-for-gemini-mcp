@@ -1,72 +1,54 @@
-# ICT Live Data — çmime live për Gemini + njoftim në Telegram
+# ICT Live Data — çmime live për XAUUSD dhe BTCUSD
 
-Ky server (në Railway) i jep Gemini-t çmimet live të llogarisë tënde IC Markets në cTrader, si *connector* (MCP).
-Skill-i `analyze-ict-xau-btc` e bën analizën pa screenshot. Kur përgjigja është **PRIT**, Gemini e regjistron
-setup-in, boti kontrollon mbylljet (PRIT në M15 ose M5 sipas zgjedhjes së skill-it, ANULOHET në M15) dhe të njofton në Telegram.
+Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në cTrader dhe ia jep Gemini-t si
+*connector* (MCP). E përdor çdo skill ose prompt analize. Nuk regjistron, nuk ruan dhe nuk dërgon asgjë: vetëm
+jep çmime.
 
-```
-Ti: @analyze-ict-xau-btc XAUUSD ─▶ Gemini ─get_market_data─▶ Railway ─▶ cTrader (IC Markets)
-Gemini: PRIT ─register_setup─▶ Railway kontrollon mbylljet M5/M15
-Telegram: ✅ PRIT u aktivizua / ❌ ANULOHET / ⏰ afati DËRGO
-Ti, te i njëjti chat: @analyze-ict-xau-btc XAUUSD rifresko ─▶ Gemini merr vetë M15/M5/M1 live ─▶ fletë e re
-```
+| Tool | Çfarë kthen |
+|---|---|
+| `get_prices` | Bid, Ask dhe spread tani për XAUUSD dhe BTCUSD, me orën UTC, Tiranë, New York dhe MT5 |
+| `get_market_data` | Qirinjtë OHLC (Bid) të XAUUSD ose BTCUSD për D1, H4, H1, M15, M5, M1 + çmimi tani |
 
-Gemini nuk mund të zgjohet nga jashtë, prandaj "rifresko" e shkruan ti. Screenshot nuk duhen më.
+D1 dhe H4 ndjekin ditët me mbyllje në New York (D1 hapet 17:00 NY), pra janë të njëjtët qirinj si në grafikët
+MT5 të IC Markets. Rreshti që mbaron me `*` është qiriu që po formohet ende.
 
 ## 1. cTrader Open API (një herë)
 1. Hyr te <https://openapi.ctrader.com> me cTrader ID-në e IC Markets → **Applications → Add new app**.
-   Prit derisa aplikacioni të aprovohet (statusi bëhet aktiv).
+   Prit derisa aplikacioni të aprovohet.
 2. **Credentials** → kopjo **Client ID** dhe **Secret**.
-3. **Playground** → scope **Account info** (vetëm lexim, boti nuk tregton) → **Get token** → zgjidh llogaritë
-   IC Markets → kopjo **Access token** dhe **Refresh token**.
-   Nëse boti shkruan gabim lejeje për çmimet, merr token me scope **Trading**.
+3. **Playground** → scope **Account info** (vetëm lexim) → **Get token** → kopjo **Access token** dhe
+   **Refresh token**.
 
-## 2. Telegram
-1. Te **@BotFather**: `/newbot` → kopjo token-in.
-2. Hap botin tënd dhe shtyp **Start** (pa këtë boti s'të shkruan dot).
-3. Te **@userinfobot** merr **ID**-në tënde (numër).
-
-## 3. Railway
-1. **New Project → Deploy from GitHub repo** → `live-data-for-gemini-mcp`. Te **Settings → Source** zgjidh degën
-   `claude/wizardly-keller-kal05c`.
+## 2. Railway
+1. **Deploy from GitHub repo** → `live-data-for-gemini-mcp`, dega `claude/wizardly-keller-kal05c`.
 2. **Variables**:
 
    | Variabla | Vlera |
    |---|---|
+   | `MCP_SECRET` | 20+ shkronja/numra të rastësishëm; janë pjesë e linkut |
    | `CTRADER_CLIENT_ID` | Client ID |
    | `CTRADER_CLIENT_SECRET` | Secret |
    | `CTRADER_ACCESS_TOKEN` | Access token |
    | `CTRADER_REFRESH_TOKEN` | Refresh token |
-   | `TELEGRAM_BOT_TOKEN` | token-i nga BotFather |
-   | `TELEGRAM_CHAT_ID` | ID-ja nga userinfobot |
    | `DATA_DIR` | `/data` |
-   | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë në cTrader; bosh = llogaria e parë **live** |
+   | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë; bosh = llogaria e parë **live** |
 
-3. Kliko me të djathtën shërbimin → **Attach Volume** → mount path `/data`. Aty ruhen setup-et dhe token-i i
-   rinovuar; pa volume humbasin pas çdo deploy.
-4. **Settings → Networking → Generate Domain**, pastaj **Redeploy**.
-5. Boti të shkruan në Telegram: **✅ Boti ICT Live Data u nis** + linkun për Gemini. Linku është sekret, mos e ndaj.
+3. **Attach Volume** me mount path `/data`. Aty ruhet token-i i rinovuar: cTrader e ndryshon çdo ~30 ditë dhe
+   serveri e rinovon vetë.
+4. **Settings → Networking → Generate Domain**.
 
-## 4. Gemini
-1. Në **gemini.google.com** (në web, jo në app): **Settings → Connectors → Connect to an MCP server** → ngjit
-   linkun nga Telegram ashtu siç është (pa `/` në fund) → **Next** → **Connect**. Pastaj punon edhe në telefon.
-   Google kërkon që **History/Activity** të jetë ON.
-2. **Skills**: hiq `analyze-ict-xau-btc` e vjetër dhe ngarko zip-in e ri (folderi `skill/analyze-ict-xau-btc`).
+Linku për Gemini: `https://<domain>/mcp/<MCP_SECRET>`. Mos e ndaj: kushdo me të lexon çmimet (tregtim nuk bëhet
+dot).
 
-## 5. Përdorimi
-- `@analyze-ict-xau-btc XAUUSD` (ose `BTCUSD`). Nëse Gemini kërkon screenshot, shto edhe `@ICT Live Data`.
-- Setup → e vendos vetë urdhrin. **PRIT** → Gemini thërret `register_setup` (konfirmo kur pyet) → në Telegram
-  vjen `📝 #N në pritje`.
-- Kur vjen ✅ / ❌ / ⏰ → te i njëjti chat: `@analyze-ict-xau-btc XAUUSD rifresko`.
-- Setup i ri për të njëjtin simbol zëvendëson të vjetrin. "anulo setup-in #N" → Gemini e heq.
-- Kontroll i shpejtë: `https://<domain>/health`.
+## 3. Gemini
+Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an MCP server** → ngjit linkun → **Next** →
+**Connect**. Pastaj punon edhe në telefon. Google kërkon që **History/Activity** të jetë ON.
 
-## Kufizime
-- Boti ndjek vetëm mbylljet PRIT/ANULOHET dhe afatin DËRGO. Nuk vendos urdhra, nuk ndjek TP/SL.
-- Google thotë se custom apps janë vetëm në anglisht. Nëse Gemini s'i përdor tools, shkruaj komandën në anglisht
-  (`... XAUUSD refresh`); fleta del prapë shqip.
-- Token-i i cTrader zgjat ~30 ditë dhe boti e rinovon vetë. Nëse rinovimi dështon (p.sh. e riautorizove app-in),
-  vjen ⚠️ në Telegram: merr token të ri në Playground dhe ndrysho dy variablat e token-it.
+## 4. Përdorimi
+- Me skill: `@analyze-ict-xau-btc XAUUSD`. Skill-i merr vetë qirinjtë live; për rifreskim: `rifresko`.
+- Me çdo prompt tjetër: `@ICT Live Data sa është ari tani?` ose
+  `@ICT Live Data analizo BTCUSD në H1 dhe M15 sipas strategjisë sime ...`.
+- Kontroll i shpejtë i serverit: `https://<domain>/health`.
 
 ## Test
-`pip install -r requirements.txt && python test_main.py` (pa cTrader e pa Telegram).
+`pip install -r requirements.txt && python test_main.py` (pa llogari cTrader).
