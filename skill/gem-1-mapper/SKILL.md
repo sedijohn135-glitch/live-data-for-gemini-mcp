@@ -301,8 +301,24 @@ Determine (CET / Tirana timezone):
   current_session    → "Asia" | "London" | "New York"
   current_local_time → e.g., "09:32 CET (Tirana)"
 
-If session_ATR provided:
-  intraday_reachability_filter = 0.4 × session_ATR
+SESSION BUDGET (mandatory — computed before any pool, chain or alert is chosen):
+  session_ATR   = the user's value if given; otherwise the average high−low of
+                  the last 10 closed D1 candles (ADR).
+  DAY_LEFT      = max(session_ATR − today's range so far, 0.3 × session_ATR)
+  H1_RANGE      = average high−low of the last 24 closed H1 candles
+  WINDOW        = now → end of the current session window (London 02:00–05:00,
+                  NY AM 07:00–10:00, NY PM 13:30–16:00 NY); outside them, now →
+                  end of the next one. HOURS = its length in hours, 1 to 6.
+  SESSION_REACH = min(DAY_LEFT, H1_RANGE × HOURS)
+  intraday_reachability_filter = SESSION_REACH
+
+  SESSION_REACH is the distance price can realistically travel before the
+  window ends. Every pool and PDA gets its distance from current price and is
+  SESSION (≤ SESSION_REACH), TODAY (≤ DAY_LEFT) or HTF (beyond DAY_LEFT).
+  Only SESSION zones become chains (Step 7); only SESSION/TODAY pools become
+  the session DOL, alerts and tp levels (Steps 5–6); HTF levels are context
+  only (bias, final_lrlr_objective, htf_swing_keylevels[]). A zone that needs
+  hours beyond the window, or days, is never presented as this session's trade.
 
 Session ranges (NY local time — for execution reference):
   Asia      → 19:00–21:00 NY
@@ -420,12 +436,15 @@ Session Priority for DOL:
 ```
 DOL SELECTION VIA LIQUIDITY REGISTRY:
 
-Primary DOL = highest-LPS UNTOUCHED pool in the active strategic_bias direction.
+Primary DOL = highest-LPS UNTOUCHED pool in the active strategic_bias direction
+that lies within DAY_LEFT (Step 1). The highest-LPS pool beyond DAY_LEFT is the
+final_lrlr_objective (context only), never the session DOL.
 
 Selection rule:
   1. Filter liquidity_registry[] by:
      status = UNTOUCHED or BEING_TARGETED
      direction consistent with strategic_bias
+     distance from current price ≤ DAY_LEFT
   2. Sort by LPS descending.
   3. Select highest-LPS pool as primary DOL.
   4. Select second-highest as secondary DOL (backup target).
@@ -469,6 +488,7 @@ GENERATION RULE:
 For each pool in liquidity_registry[] where:
   status = UNTOUCHED or BEING_TARGETED
   AND lps ≥ 50
+  AND distance from current price ≤ DAY_LEFT (Step 1) — farther pools get no alert
 
 Generate one htf_liquidity_alert entry:
 
@@ -495,7 +515,7 @@ Generate one htf_liquidity_alert entry:
 
 SORTING: By LPS descending. BEING_TARGETED before UNTOUCHED at same LPS.
 MAXIMUM OUTPUT: 8 alerts (prevent alert fatigue).
-MANDATORY INCLUSION: All CRITICAL importance alerts, regardless of count.
+MANDATORY INCLUSION: All CRITICAL importance alerts within DAY_LEFT, regardless of count.
 
 PRECISION RULE: alert_price must be an exact price readable from the
 screenshot price axis. If not clearly readable, mark as "approx."
@@ -566,6 +586,16 @@ FILTER 2 — Anchoring Rules [unchanged]:
 
 1C. CHAIN ASSIGNMENT HIERARCHY (REPLACES old classification logic)
 
+  SESSION GATE (applied first, to every chain): the zone's near edge lies
+  within SESSION_REACH (Step 1) of current price and its expected_reach_window
+  falls inside the current or next session window. A zone that needs more than
+  the session — hours beyond the window, or days — is never CHAIN_A/B/C,
+  whatever its LPS or confidence: list it in htf_swing_keylevels[] as context.
+  A chain's tp1 lies within SESSION_REACH of its anchor and its tp2 within
+  DAY_LEFT. If no zone passes: key_zones = [], active_causal_chain.active_pda_id
+  = null and chain_assigned = null (no tradeable chain this window), and the
+  brief says when to map again.
+
   Required for CHAIN_A: Generating liquidity LPS ≥ 65 (mandatory gate).
   Required for CHAIN_B: Generating liquidity LPS ≥ 50.
   Required for CHAIN_C: Generating liquidity LPS ≥ 40.
@@ -583,8 +613,8 @@ FILTER 2 — Anchoring Rules [unchanged]:
   CHAIN_C only if a third zone is structurally justified.
 
   Classification:
-    time_horizon = "INTRADAY" (≤ 0.4 × session_ATR from price)
-                 | "SWING_HTF" (> 0.4 × session_ATR, or validation_score ≥ 80)
+    time_horizon = "INTRADAY" (≤ SESSION_REACH from price) — the only chains
+                 | "SWING_HTF" (beyond SESSION_REACH) — htf_swing_keylevels[] only
 
 1D. CAUSAL CHAIN DATA STRUCTURE
 
@@ -626,7 +656,9 @@ Before generating output, verify internal consistency:
   ✓ po3_phase consistent with session and D1 candle narrative
   ✓ key_zones[] align with strategic_bias and target_liquidity
   ✓ anchor_types are correct per zone_type
-  ✓ tp1/tp2 within reach (reference session_ATR if available)
+  ✓ every key_zones[] chain lies within SESSION_REACH (Step 1); its tp1 within
+    SESSION_REACH of its anchor and its tp2 within DAY_LEFT
+  ✓ every htf_liquidity_alert lies within DAY_LEFT
   ✓ final_lrlr_objective is the dominant HTF DOL (D1/Weekly ERL or SD level)
   ✓ No key_zone chain entry is UNLINKED
   ✓ htf_liquidity_alerts[] has at least one CRITICAL or HIGH entry
@@ -678,8 +710,8 @@ NO MARKDOWN DECORATION INSIDE JSON VALUES
   "session_context": {
     "current_session": "Asia | London | New York",
     "current_local_time": "string",
-    "session_atr": "numeric string or null",
-    "intraday_reachability_filter": "0.4 × session_ATR or null"
+    "session_atr": "numeric string (ADR of the last 10 D1 candles when not given)",
+    "intraday_reachability_filter": "SESSION_REACH (price distance, Step 1)"
   },
   "smt_analysis": {
     "status": "SMT CONFIRMED | NO SMT VISIBLE",
@@ -819,6 +851,9 @@ Output ONLY this block after the JSON. Nothing else.
 
 🏗️ Context: Bias [buy/sell] derived from [highest-LPS delivery direction]
    PO3: [phase] | DOL: [primary draw description] | Cycle: [IRL/ERL]
+⏳ Session: REACH [SESSION_REACH] until [window end, NY] | DAY_LEFT [value]
+   HTF objective: [final_lrlr_objective] (context, ~[distance ÷ H1_RANGE] h)
+   [If key_zones is empty: "📍 No chain within SESSION_REACH this window — map again at [next window start, Tirana]."]
 
 📍 CHAIN A — [zone_label]
    Root Liquidity: [generating pool type] @ [price] (LPS [score])

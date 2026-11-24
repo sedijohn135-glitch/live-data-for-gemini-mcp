@@ -1,7 +1,7 @@
 """Universal live prices: an MCP server that gives Gemini (or any MCP client, with any trading skill or prompt)
 the exact IC Markets quotes and candles of XAUUSD and BTCUSD, read live from the user's cTrader account.
-One exception, only for skills that ask for it (ict-master, GEM 1/2): an analysis map is kept for the next run,
-and Telegram alerts fire when a mapped level is reached or a PRIT/WAIT candle closes."""
+One exception, only for the GEM 1 mapper / GEM 2 executor skills: the mapper's map is kept for the executor,
+and Telegram alerts fire when a mapped level is reached or the executor's WAIT candle closes."""
 import asyncio
 import functools
 import json
@@ -223,7 +223,7 @@ mcp = MCPServer(
                  "for any trading skill or prompt. get_prices gives the current quotes; get_market_data gives candles "
                  "from MN1 down to M1. They are the same candles as the user's IC Markets MT5 charts, so when a skill "
                  "asks for chart screenshots of these two symbols, call get_market_data instead. Use save_map, get_map "
-                 "and watch_wait only when the active skill says so (ict-master, GEM 1/2).",
+                 "and watch_wait only when the active skill says so (the GEM 1 mapper / GEM 2 executor).",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -315,7 +315,7 @@ def parse_deadline(text, now):
 
 
 def next_step(symbol):
-    return f"\n\n👉 Në Gemini shkruaj: @ict-master {symbol} rifresko"
+    return f"\n\n👉 Në Gemini shkruaj: @gem-2-execution {symbol}"
 
 
 def describe_wait(w):
@@ -336,7 +336,7 @@ async def save_map(
     symbol: SYMBOL,
     map_json: Annotated[str, Field(description="The map JSON (with htf_liquidity_alerts[] and alarms[]), exactly as built")],
 ) -> str:
-    """Only when the active skill says so (ict-master, GEM 1): save the analysis map, so the next run loads it with
+    """Only when the active skill says so (GEM 1 mapper): save the map, so the GEM 2 executor loads it with
     get_map (no copy-paste), and watch every htf_liquidity_alerts[] and alarms[] level in it: the user gets a Telegram
     alert when price reaches one. A new map replaces the symbol's previous map and its WAIT."""
     try:
@@ -365,8 +365,8 @@ async def save_map(
 
 @tool
 async def get_map(symbol: SYMBOL) -> str:
-    """The latest saved map of the symbol (ict-master; GEM 2 uses it as INPUT A instead of asking the user to paste
-    the mapper JSON), with the mapped levels price has reached since and the last WAIT."""
+    """The latest saved GEM 1 map of the symbol (GEM 2 uses it as INPUT A instead of asking the user to paste the
+    mapper JSON), with the mapped levels price has reached since and the last WAIT."""
     m = state["maps"].get(symbol)
     if not m:
         raise ValueError(f"No map saved for {symbol} yet.")
@@ -391,7 +391,7 @@ async def watch_wait(
     deadline_tirana: Annotated[str, Field(description="DËRGO / re-check time in Tirana, HH:MM; empty = none")] = "",
     why: Annotated[str, Field(description="One line: why this wait")] = "",
 ) -> str:
-    """Only when the active skill says so (ict-master PRIT, GEM 2 WAIT): watch the wait condition (a body close
+    """Only when the active skill says so (GEM 2 WAIT): watch the wait condition (a body close
     above/below level on one timeframe), plus the optional ANULOHET level (M15 closes) and deadline. The user gets ONE
     Telegram alert at the first of them. Replaces the symbol's previous WAIT."""
     if cancel_side:

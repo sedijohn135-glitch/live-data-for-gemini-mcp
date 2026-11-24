@@ -125,7 +125,7 @@ async def check_tools():
 
 
 async def check_alerts():
-    """Map + alerts (ict-master, GEM): the map reaches the next run; mapped levels and the PRIT close alert on Telegram."""
+    """Map + alerts (GEM 1 → GEM 2): the map reaches the executor; mapped levels and the PRIT close alert on Telegram."""
     main.ct = fake = FakeCT()
     fake.prices[1] = {"bid": 3614.0, "ask": 3614.1}
     the_map = {"bias": "sell", "htf_liquidity_alerts": [
@@ -153,7 +153,7 @@ async def check_alerts():
         return [lv["price"] for lv in levels if lv["hit"]]
 
     assert await window(3610.0, 3649.0) == [3648.05]  # a spike reaches only the chain CE
-    assert sent[-1].startswith("🔔 XAUUSD — niveli u prek") and "3648.05" in sent[-1] and "@ict-master XAUUSD" in sent[-1]
+    assert sent[-1].startswith("🔔 XAUUSD — niveli u prek") and "3648.05" in sent[-1] and "@gem-2-execution XAUUSD" in sent[-1]
     assert await window(3500.0, 3612.0) == [3502.86, 3648.05]  # 3650 CROSS_DOWN was beyond: not armed yet
     assert await window(3655.0, 3660.0) == [3502.86, 3648.05]  # price comes back above 3650: armed
     assert await window(3640.0, 3641.0) == [3502.86, 3650.0, 3648.05]
