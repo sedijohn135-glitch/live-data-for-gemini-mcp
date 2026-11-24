@@ -463,10 +463,13 @@ async def watch_order(
         raise ValueError(f"Bid {bid} is already beyond TP1 {tp1}: the setup is stale, analyse again")
     if ask >= stop_loss if sell else bid <= stop_loss:
         raise ValueError(f"Price is already beyond the stop loss {stop_loss}: analyse again")
+    filled = bid >= entry if sell else ask <= entry  # price is already there: filled at once
+    if not filled and abs(bid - tp1) < abs(entry - bid):
+        raise ValueError(f"TP1 {tp1} is nearer to the price (bid {bid}) than the entry {entry}: price will most likely "
+                         "reach TP1 before the limit fills. Use the next pool as TP1 or a nearer entry, or NO TRADE")
     await check_ticks(symbol, now)  # ticks from before the order belong to what was already watched
     old = [o for o in state["orders"] if o["symbol"] == symbol and o["status"] == "pending"]
     state["orders"] = [o for o in state["orders"] if o not in old]
-    filled = bid >= entry if sell else ask <= entry  # price is already there: filled at once
     o = {"symbol": symbol, "side": side, "entry": entry, "sl": stop_loss, "tps": tps, "digits": digits, "hit": 0,
          "status": "active" if filled else "pending", "filled": now if filled else None,
          "expires": None if filled else expires, "created": now}

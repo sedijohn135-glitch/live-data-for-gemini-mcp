@@ -62,6 +62,7 @@ Overrides, for this skill: policy item 10 (output discipline), the P4 heading "N
       - STOP LOSS: beyond the 16.8 level and beyond the chain's far edge, plus the spread buffer of LAYER 3C; never on or just beyond another pool.
    c. Preflight failure, no chain within SESSION_REACH, or Module 8 Level 3 → NO TRADE.
 3. TARGETS from the GEM 1 map: TP1 = the chain's tp1 (within SESSION_REACH); TP2 = the session DOL (within DAY_LEFT); TP3 = final_lrlr_objective (HTF runner). RR to TP2 at least 1:2; otherwise take the next reachable chain, or NO TRADE.
+   FILL-FIRST: for a pending order, TP1 must lie farther from the live price than the entry does (|live − TP1| ≥ |entry − live|), and must not be a level get_map lists under "Reached since" or one price is trading at; otherwise price reaches TP1 before the limit fills and the order has to be cancelled. Then TP1 = the next untaken pool beyond it (TP2 and TP3 move outward), or NO TRADE. watch_order refuses an order that breaks this rule.
 4. CONFIDENCE = P1 + P2 + P3 + P4 points as a percentage (P4 counts only once its body close has printed), minus 10 for each of: outside a kill zone, against the HTF bias, a high-impact release within 30 minutes.
 5. OUTPUT — first the tool call of LIVE DATA CONNECTOR ADDENDUM item 5 (watch_order for a setup, watch_wait for a close-beyond RIFRESKO); a tool call is not output, so this rule never skips it. Then print exactly this block and nothing before or after it: no JSON, no module report, no score breakdown, no WAIT or RESET block, no verdict or probability line.
 

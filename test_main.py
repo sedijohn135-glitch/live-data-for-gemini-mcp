@@ -215,7 +215,8 @@ async def check_orders():
         await main.check_ticks("XAUUSD", main.now_ms())
         return [t.split("\n")[0] for t in sent[n:]]
 
-    for args, why in [((3633.0, 3632.0, 3617.0), "stop_loss > entry"), ((3633.0, 3634.0, 3626.0), "beyond TP1")]:
+    for args, why in [((3633.0, 3632.0, 3617.0), "stop_loss > entry"), ((3633.0, 3634.0, 3626.0), "beyond TP1"),
+                      ((3640.0, 3641.0, 3617.0), "nearer to the price")]:  # bid 3625: TP1 8 away, the entry 15
         try:
             await main.watch_order("XAUUSD", "sell", *args)
             raise AssertionError(why)
@@ -256,8 +257,8 @@ async def check_orders():
     fake.prices[1] = {"bid": 3625.0, "ask": 3625.2}
     await main.watch_order("XAUUSD", "sell", 3633.0, 3634.0, 3617.0)
     await ticks(3630.0, 3633.5)  # filled
-    await main.watch_order("XAUUSD", "sell", 3640.0, 3641.0, 3617.0)
-    await main.watch_order("XAUUSD", "sell", 3645.0, 3646.0, 3617.0)  # a new pending order replaces the pending one
+    await main.watch_order("XAUUSD", "sell", 3640.0, 3641.0, 3600.0)
+    await main.watch_order("XAUUSD", "sell", 3645.0, 3646.0, 3600.0)  # a new pending order replaces the pending one
     assert [(o["entry"], o["status"]) for o in main.state["orders"]] == [(3633.0, "active"), (3645.0, "pending")]
     assert sent[-1].endswith("♻️ Zëvendëson urdhrin në pritje SELL LIMIT 3640.00")
     main.state["orders"].clear()

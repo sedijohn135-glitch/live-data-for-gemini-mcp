@@ -32,7 +32,7 @@ të tjera ose ditë mbeten kontekst HTF.
 |---|---|---|
 | `save_map` | GEM 1 pas daljes | Ruan JSON-in dhe monitoron çdo nivel të `htf_liquidity_alerts[]` dhe `alarms[]` |
 | `get_map` | GEM 2 në fillim | Merr JSON-in e fundit (pa copy-paste) + nivelet e prekura që atëherë + WAIT-in e fundit |
-| `watch_order` | GEM 2 me çdo SNIPER SETUP | Ndjek urdhrin limit si brokeri: SELL mbushet me Bid dhe mbyllet me Ask, BUY anasjelltas |
+| `watch_order` | GEM 2 me çdo SNIPER SETUP | Ndjek urdhrin limit si brokeri: SELL mbushet me Bid dhe mbyllet me Ask, BUY anasjelltas. Refuzon urdhrin kur TP1 është më afër çmimit se hyrja (do të prekej para hyrjes) |
 | `watch_wait` | GEM 2 kur del NO TRADE | Monitoron "body close ABOVE/BELOW X" në H4/H1/M15/M5/M1 (+ ANULOHET dhe afat, opsionale) |
 
 Alarmet në Telegram (kërkojnë `TELEGRAM_BOT_TOKEN` dhe `TELEGRAM_CHAT_ID`):

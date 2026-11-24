@@ -492,6 +492,9 @@ For each pool in liquidity_registry[] where:
   status = UNTOUCHED or BEING_TARGETED
   AND lps ≥ 50
   AND distance from current price ≤ DAY_LEFT (Step 1) — farther pools get no alert
+  AND distance from current price ≥ 0.25 × H1_RANGE — a closer pool is IN PLAY:
+      price is running it now and its alert would fire at once. It gets no
+      alert and is never a tp; the brief names it on the ⏳ Session line.
 
 Generate one htf_liquidity_alert entry:
 
@@ -518,7 +521,7 @@ Generate one htf_liquidity_alert entry:
 
 SORTING: By LPS descending. BEING_TARGETED before UNTOUCHED at same LPS.
 MAXIMUM OUTPUT: 8 alerts (prevent alert fatigue).
-MANDATORY INCLUSION: All CRITICAL importance alerts within DAY_LEFT, regardless of count.
+MANDATORY INCLUSION: All CRITICAL importance alerts within DAY_LEFT (except IN PLAY pools), regardless of count.
 
 PRECISION RULE: alert_price must be an exact price readable from the
 screenshot price axis. If not clearly readable, mark as "approx."
@@ -595,7 +598,13 @@ FILTER 2 — Anchoring Rules [unchanged]:
   the session — hours beyond the window, or days — is never CHAIN_A/B/C,
   whatever its LPS or confidence: list it in htf_swing_keylevels[] as context.
   A chain's tp1 lies within SESSION_REACH of its anchor and its tp2 within
-  DAY_LEFT. If no zone passes: key_zones = [], active_causal_chain.active_pda_id
+  DAY_LEFT.
+  FILL-FIRST: price must reach the entry before tp1, so tp1 lies FARTHER
+  from current price than the anchor does (|price − tp1| ≥ |anchor − price|)
+  and is never a pool price is trading at or has swept today. If the nearest
+  pool fails, tp1 = the next untaken pool beyond it (still within
+  SESSION_REACH of the anchor); if none passes, the chain fails the gate.
+  If no zone passes: key_zones = [], active_causal_chain.active_pda_id
   = null and chain_assigned = null (no tradeable chain this window), and the
   brief says when to map again.
 
@@ -661,6 +670,8 @@ Before generating output, verify internal consistency:
   ✓ anchor_types are correct per zone_type
   ✓ every key_zones[] chain lies within SESSION_REACH (Step 1); its tp1 within
     SESSION_REACH of its anchor and its tp2 within DAY_LEFT
+  ✓ FILL-FIRST: every chain's tp1 is farther from current price than its anchor,
+    and no tp or alert sits on an IN PLAY pool (Steps 6–7)
   ✓ every htf_liquidity_alert lies within DAY_LEFT
   ✓ final_lrlr_objective is the dominant HTF DOL (D1/Weekly ERL or SD level)
   ✓ No key_zone chain entry is UNLINKED
@@ -855,6 +866,7 @@ Output ONLY this block after the JSON. Nothing else.
 🏗️ Context: Bias [buy/sell] derived from [highest-LPS delivery direction]
    PO3: [phase] | DOL: [primary draw description] | Cycle: [IRL/ERL]
 ⏳ Session: REACH [SESSION_REACH] until [window end, NY] | DAY_LEFT [value]
+   [If a pool is IN PLAY: "In play now: [pool] @ [price] — run GEM 2 after it is swept."]
    HTF objective: [final_lrlr_objective] (context, ~[distance ÷ H1_RANGE] h)
    [If key_zones is empty: "📍 No chain within SESSION_REACH this window — map again at [next window start, Tirana]."]
 
