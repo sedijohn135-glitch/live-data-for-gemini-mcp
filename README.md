@@ -22,9 +22,11 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
 ## Përdorimi në Gemini
 - Me çdo skill: `@emri-i-skill-it @IC Markets Live Data XAUUSD`.
 - Me çdo prompt: `@IC Markets Live Data sa është ari tani?`.
-- **ILOS v1** (`skill/ilos-v1`): ka një shtojcë "USER OVERRIDE" që e merr analizën nga live data (ose nga
-  screenshot-et, nëse i dërgon) dhe në fund jep vetëm një bllok: SELL/BUY LIMIT, zona, SL, TP1–TP3, RR dhe
-  conviction, ose NO TRADE me arsyen.
+- **ILOS v1** (`skill/ilos-v1`): ILOS-i origjinal, me logjikë të paprekur, plus dy shtojca: çmimet nga live data
+  (qirinjtë dhe LEVELS) dhe një kopje e shkurtër e raportit (drejtimi, DOL, entry zone, Zero Float, BSL/SSL…).
+  `@ilos-v1 @IC Markets Live Data XAUUSD`.
+- **ILOS v1 screenshot** (`skill/ilos-v1-screenshot`): vetëm me screenshot-e; jep një urdhër SELL/BUY LIMIT (zona,
+  SL, TP1–TP3, RR) ose NO TRADE me arsyen. `@ilos-v1-screenshot XAUUSD` + 6 screenshot-e.
 
 ## Instalimi
 ### 1. cTrader Open API (një herë)
