@@ -48,6 +48,8 @@ PLAN_HOURS = {"W1": 24, "D1": 24, "H4": 24, "H1": 24, "M15": 6, "M5": 6}  # how 
 TRIGGER_TF = {"XAUUSD": "M1", "BTCUSD": "M5"}  # entry trigger timeframe; BTC's M1 is too noisy (deep research)
 WICK_SHARE = 0.4  # a rejection candle's wick against the trade, as a share of its range (the user's 20:22 had 0.45)
 ORIGIN_BARS = 1000  # M5 candles (~3.5 days) searched for the fresh supply / demand that refines a zone
+QM_BARS = 60  # trigger candles after an entry's wick in which its Quasimodo must break structure
+QM_LIMIT_HOURS = 2  # an unfilled QM limit is cancelled after this long
 SESSIONS = (("Asia 20:00–00:00", 3, 7), ("London 02:00–05:00", 9, 12), ("NY AM 07:00–10:00", 14, 17))  # h after 17:00 NY
 LEVELS_HEADER = """## LEVELS — computed exactly from the candles above: use these prices as they are
 Swing = a candle whose high (low) is beyond the 2 candles before and after it. Untouched = no later candle traded
@@ -459,7 +461,9 @@ async def watch_setup(
     bot finds the fresh M5 supply (demand for a BUY) inside the zone, untouched when the plan was made, and waits
     for an M1 candle (M5 for BTCUSD) to reject it with a wick and close back inside it. HYR TANI carries the trade's
     own SL just beyond that wick and TP1 at the last swing, then the plan's targets. The plan fails only when an M5
-    candle closes beyond its stop loss (a wick beyond the zone is a sweep). Nothing is sent either if the stop level trades first, TP1
+    candle closes beyond its stop loss (a wick beyond the zone is a sweep). If the reaction then forms a Quasimodo,
+    the user also gets one SELL/BUY LIMIT at its shoulder, SL beyond the head; every trade sends a message at each
+    TP (at TP1: move the stop to break-even), at the stop and at break-even. Nothing is sent either if the stop level trades first, TP1
     is reached before the entry, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan replaces the symbol's
     previous one.
     confirmed=true is a Zero Float CONFIRMED entry. The analysis took time, so the bot judges it at the live price:
@@ -518,9 +522,10 @@ async def log_no_trade(
     return "NO TRADE logged for the weekly report."
 
 
-async def send_hyr(symbol, side, price, sl, tps, digits, why):
+async def send_hyr(symbol, side, price, sl, tps, digits, why, limit=False):
     num = lambda x: f"{x:.{digits}f}"  # noqa: E731
-    await telegram(f"🎯 HYR TANI — {side.upper()} {symbol}\nÇmimi: {num(price)}\nSL: {num(sl)}\n"
+    head = f"{side.upper()} LIMIT — {symbol}\nLimit" if limit else f"HYR TANI — {side.upper()} {symbol}\nÇmimi"
+    await telegram(f"🎯 {head}: {num(price)}\nSL: {num(sl)}\n"
                    + " · ".join(f"TP{i}: {num(t)}" for i, t in enumerate(tps, 1)) + f"\n({why})")
 
 
@@ -614,8 +619,8 @@ async def check_setup(symbol, s, now):
     support = confluence([b for b in m5 if b[0] + p5 <= now], [b for b in m30 if b[0] + p30 <= now], f * price)
     near = sorted({target, support} - {None}, reverse=True)
     beyond = [f * x for x in s["tps"] if f * x < near[-1]]  # the plan's targets past those
-    s.update(entry=price, spread=ask - bid, entered=now, sl=round(f * stop, digits),
-             tps=[round(f * t, digits) for t in [*near, *beyond]])
+    s.update(entry=price, spread=ask - bid, entered=now, sl=round(f * stop, digits), plan_tps=s["tps"],
+             tps=[round(f * t, digits) for t in [*near, *beyond]], head=round(f * h, digits), head_t=bars[j][0])
     num = lambda x: f"{f * x:.{digits}f}"  # noqa: E731
     bot, top, src = level
     edges = "–".join(sorted((num(bot), num(top)), key=float))
@@ -624,47 +629,125 @@ async def check_setup(symbol, s, now):
     return "entered"
 
 
+async def check_qm(symbol, q, now):
+    """After an entry at a refined level, its reaction can form a Quasimodo on the trigger timeframe: the shoulder
+    (the last swing high before the head, lower than it), the head (the entry's wick), then a close below the low
+    between them (MSS). Price tends to come back to the shoulder, and a QM touch needs no other confirmation: one
+    SELL LIMIT message at the shoulder's body top, SL just beyond the head. -> None while waiting, 'armed' once
+    sent (the journal follows the limit), 'void' when price takes the head or no MSS comes in QM_BARS candles."""
+    sell, tf = q["side"] == "sell", TRIGGER_TF[symbol]
+    f, period, p5, p30 = (1 if sell else -1), PERIOD_MIN[tf] * 60_000, 300_000, 1_800_000
+    if now - q["head_t"] > QM_BARS * period:
+        return "void"
+    bars = await ct.bars(symbol, tf, (now - q["head_t"]) // period + 40)
+    if not sell:
+        bars = [(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in bars]
+    head = f * q["head"]
+    i = next((x for x, b in enumerate(bars) if b[0] == q["head_t"]), None)
+    if i is None or i < 2:
+        return None
+    if any(b[2] > head for b in bars[i + 1:]):
+        return "void"  # price took the head
+    sh = next((x for x in range(i - 1, 0, -1) if bars[x - 1][2] < bars[x][2] > bars[x + 1][2] and bars[x][2] < head),
+              None)
+    if sh is None:
+        return "void"
+    low1 = min(b[3] for b in bars[sh:i + 1])  # the low between the shoulder and the head
+    if not any(bars[x][0] + period <= now and bars[x][4] < low1 for x in range(i + 1, len(bars))):
+        return None  # no MSS yet
+    limit = max(bars[sh][1], bars[sh][4])  # the shoulder's body top
+    digits, bid, ask = await quote(symbol)
+    if not bid or f * (bid if sell else ask) >= limit:
+        return "void"  # already back at the shoulder
+    m5, m30 = await ct.bars(symbol, "M5", ORIGIN_BARS), await ct.bars(symbol, "M30", 200)
+    if not sell:
+        m5, m30 = ([(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in rows] for rows in (m5, m30))
+    support = confluence([b for b in m5 if b[0] + p5 <= now], [b for b in m30 if b[0] + p30 <= now], limit)
+    near = sorted({low1, support} - {None}, reverse=True)
+    beyond = [f * x for x in q["plan_tps"] if f * x < near[-1]]
+    num = lambda x: round(f * x, digits)  # noqa: E731
+    tps, stop = [num(t) for t in [*near, *beyond]], num(head + ask - bid)
+    plan = journal_entry(q.get("journal")) or {}
+    journal_add("qm", symbol, q["side"], zone_tf=plan.get("zone_tf", ""), zone_type=plan.get("zone_type", ""),
+                conviction=plan.get("conviction", ""), sl=stop, tps=tps, limit=num(limit), spread=ask - bid,
+                status="pending", checked=(now // 60_000 + 1) * 60_000)
+    save()
+    await send_hyr(symbol, q["side"], num(limit), stop, tps, digits, limit=True,
+                   why=f"{tf}: QM — supi {num(bars[sh][2]):.{digits}f}, koka {q['head']:.{digits}f}, "
+                       f"MSS {'nën' if sell else 'mbi'} {num(low1):.{digits}f}")
+    return "armed"
+
+
 async def step_plans(now):
-    """Each waiting plan once; a finished one leaves the watch list and its outcome goes to the journal."""
+    """Each waiting plan (or the QM watch after its entry) once; a finished plan leaves the watch list and its
+    outcome goes to the journal; an entry starts the watch for its Quasimodo."""
     for symbol, s in list(state["setups"].items()):
         try:
-            outcome = await check_setup(symbol, s, now)
+            outcome = await (check_qm if s.get("stage") == "qm" else check_setup)(symbol, s, now)
         except Exception as ex:
             log.warning("plan %s failed: %s", symbol, ex)
             continue
         if outcome and state["setups"].get(symbol) is s:
             del state["setups"][symbol]
-            if e := journal_entry(s.get("journal")):
+            if s.get("stage") != "qm" and (e := journal_entry(s.get("journal"))):
                 e["status"] = outcome
                 if outcome == "entered":  # the trade's own stop and targets, set at HYR TANI
                     e.update(sl=s["sl"], tps=s["tps"])
                     enter(e, s["entry"], s["spread"], s["entered"])
+            if outcome == "entered" and "head" in s:
+                state["setups"][symbol] = {"stage": "qm", "side": s["side"], "head": s["head"], "head_t": s["head_t"],
+                                           "plan_tps": s["plan_tps"], "journal": s.get("journal"), "created": now}
             save()
 
 
 async def follow(e, now):
-    """A logged trade (or a NO TRADE's DOL check) over the M1 candles closed since its last look. A candle that
-    reaches both the stop and a TP counts the stop: the report errs on the safe side."""
+    """A logged trade (or a NO TRADE's DOL check, or a pending QM limit) over the M1 candles closed since its last
+    look, with a Telegram message at each event: the limit filled (or cancelled after QM_LIMIT_HOURS), each TP (at
+    TP1 the stop moves to break-even), the stop, break-even. A candle that reaches both the stop and a TP counts the stop: the report
+    errs on the safe side."""
     start, sell = e["checked"], e["side"] == "sell"
+    side, sym = e["side"].upper(), e["symbol"]
     if now - start >= 60_000:
-        for t, _, h, low, _, _ in await ct.bars(e["symbol"], "M1", min((now - start) // 60_000 + 2, 1500)):
+        digits = (await quote(sym))[0] if e["kind"] != "no_trade" else 2
+        num = lambda x: f"{x:.{digits}f}"  # noqa: E731
+        for t, _, h, low, _, _ in await ct.bars(sym, "M1", min((now - start) // 60_000 + 2, 1500)):
             if t < start or t + 60_000 > now:
                 continue
             if e["kind"] == "no_trade":
                 if low <= e["dol"] if sell else h >= e["dol"]:
                     e.update(dol_hit=t, status="done")
                     break
+            elif e["status"] == "pending":  # a SELL LIMIT fills at the Bid, a BUY LIMIT at the Ask
+                if h >= e["limit"] if sell else low + e["spread"] <= e["limit"]:
+                    enter(e, e["limit"], e["spread"], t)
+                    await telegram(f"✅ {side} LIMIT u mbush — {sym} @ {num(e['limit'])}")
+                    break  # the QM leg often runs past its targets before the retest: only time cancels it
             else:  # a SELL closes at the Ask (Bid + spread), a BUY at the Bid
-                if h + e["spread"] >= e["sl"] if sell else low <= e["sl"]:
-                    e.update(sl_hit=t, status="closed")
+                stop = e["entry"] if e.get("be") else e["sl"]
+                if h + e["spread"] >= stop if sell else low <= stop:
+                    if e.get("be"):
+                        e.update(be_hit=t, status="closed")
+                        await telegram(f"⚖️ BE u prek — {side} {sym}\nTrade-i u mbyll te hyrja {num(e['entry'])}, pa humbje.")
+                    else:
+                        e.update(sl_hit=t, status="closed")
+                        await telegram(f"🛑 SL u prek — {side} {sym}\nSL: {num(e['sl'])}")
                     break
                 for k, tp in enumerate(e["tps"]):
                     if e["hits"][k] is None and (low + e["spread"] <= tp if sell else h >= tp):
                         e["hits"][k] = t
+                        last = all(e["hits"])
+                        if k == 0 and not last:
+                            e["be"] = t
+                        await telegram(f"✅ TP{k + 1} u arrit — {side} {sym}\nÇmimi: {num(tp)}"
+                                       + (f"\nLëvize SL-në në BE: {num(e['entry'])}" if k == 0 and e.get("be") else "")
+                                       + ("\nTrade-i mbaroi." if last else ""))
                 if all(e["hits"]):
                     e["status"] = "closed"
                     break
             e["checked"] = t + 60_000
+    if e["status"] == "pending" and now - e["created"] > QM_LIMIT_HOURS * 3_600_000:
+        e["status"] = "cancelled"
+        await telegram(f"❌ Anuloje {side} LIMIT {e['limit']} — {sym}\n(kaluan {QM_LIMIT_HOURS} orë pa u mbushur)")
     if e["status"] in ("entered", "watching") and now - e.get("entered", e["created"]) > (
             DAY if e["kind"] == "no_trade" else TRADE_DAYS * DAY):
         e["status"] = "done" if e["kind"] == "no_trade" else "closed"
@@ -672,11 +755,11 @@ async def follow(e, now):
 
 def r_at(e, k):
     """R of a logged trade had it closed at TP k+1: that TP's R if it came before the stop, -1 if the stop came
-    first, 0 if neither (still open or timed out); None when the trade has no such TP."""
+    first, 0 if neither (break-even after TP1, still open, or timed out); None when the trade has no such TP."""
     if k >= len(e["tps"]):
         return None
     hit, stop = e["hits"][k], e.get("sl_hit")
-    if hit is not None and (stop is None or hit < stop):
+    if hit is not None and (stop is None or hit < stop) and (e.get("be_hit") is None or hit < e["be_hit"]):
         return abs(e["tps"][k] - e["entry"]) / abs(e["entry"] - e["sl"])
     return -1.0 if stop is not None else 0.0
 
@@ -695,7 +778,8 @@ def week_report(entries, start, end):
     kinds = Counter(e["kind"] for e in entries)
     trades = [e for e in entries if "entry" in e]
     out = [f"📊 ILOS — java {at(start, TIRANA, '%d.%m')}–{at(end, TIRANA, '%d.%m')}",
-           f"Analiza: {len(entries)} · PLAN {kinds['plan']} · CONFIRMED {kinds['confirmed']} · NO TRADE {kinds['no_trade']}"]
+           f"Analiza: {len(entries) - kinds['qm']} · PLAN {kinds['plan']} · CONFIRMED {kinds['confirmed']} · "
+           f"NO TRADE {kinds['no_trade']}" + (f" · QM limit {kinds['qm']}" if kinds["qm"] else "")]
     if kinds["plan"]:
         st = Counter(e["status"] for e in entries if e["kind"] == "plan")
         hyr = sum(1 for e in entries if e["kind"] == "plan" and "entry" in e)
@@ -713,7 +797,7 @@ def week_report(entries, start, end):
         out.append("R me dalje te " + " · ".join(
             f"TP{k + 1}: {sum(r_at(e, k) for e in trades if r_at(e, k) is not None):+.1f}R" for k in range(depth)))
         for title, key in (("Simboli", lambda e: e["symbol"]), ("Drejtimi", lambda e: e["side"].upper()),
-                           ("Hyrja", lambda e: "HYR" if e["kind"] == "plan" else "CONFIRMED"),
+                           ("Hyrja", lambda e: {"plan": "HYR", "qm": "QM"}.get(e["kind"], "CONFIRMED")),
                            ("Zona", lambda e: e["zone_tf"]), ("Lloji", lambda e: e["zone_type"]),
                            ("Sesioni", lambda e: session_of(e["entered"])), ("Conviction", lambda e: e["conviction"] or "—")):
             groups = {}
@@ -751,7 +835,8 @@ async def weekly_report(now):
 
 
 async def watch():
-    """Every 10 s the waiting plans; every minute the logged trades and the Sunday-evening report."""
+    """Every 10 s the waiting plans, the open trades and the pending limits; every minute the NO TRADE checks and
+    the Sunday-evening report."""
     tick = 0
     while True:
         await asyncio.sleep(10)
@@ -760,14 +845,16 @@ async def watch():
             continue
         now = now_ms()
         await step_plans(now)
+        for e in state["journal"]:
+            if e["status"] in ("entered", "pending") or (e["status"] == "watching" and tick % 6 == 0):
+                before = (e["status"], e.get("checked"))
+                try:
+                    await follow(e, now)
+                except Exception as ex:
+                    log.warning("journal %s %s failed: %s", e["symbol"], e["kind"], ex)
+                if (e["status"], e.get("checked")) != before:
+                    save()
         if tick % 6 == 0:
-            for e in state["journal"]:
-                if e["status"] in ("entered", "watching"):
-                    try:
-                        await follow(e, now)
-                    except Exception as ex:
-                        log.warning("journal %s %s failed: %s", e["symbol"], e["kind"], ex)
-            save()
             await weekly_report(now)
 
 

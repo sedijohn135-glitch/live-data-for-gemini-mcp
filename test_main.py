@@ -286,6 +286,75 @@ async def check_plans():
         assert sent[-1] == "🎯 HYR TANI — SELL XAUUSD" + why, sent[-1]
 
 
+async def check_qm_limit():
+    """After an entry, its Quasimodo: one SELL LIMIT at the shoulder with SL beyond the head; the journal follows
+    the limit until it fills (or two hours pass), then the trade, with break-even at TP1."""
+    main.ct = fake = FakeCT()
+    main.state["setups"].clear()
+    main.state["journal"] = []
+    P1, P5 = 60_000, 300_000
+    t0 = (main.now_ms() // P5 - 60) * P5
+    fake.prices[1] = {"bid": 3514.49, "ask": 3514.58}
+    await main.watch_setup("XAUUSD", "sell", 3516.14, 3540.25, "H1", 3540.40, 3485.05, 3311.58, zone_type="OB")
+    main.state["setups"]["XAUUSD"]["created"] = t0
+    fake.data["M5"] = [(t0 + (k - len(M5_BEFORE)) * P5, *c, 1) for k, c in enumerate(M5_BEFORE)]
+    m1 = [(t0 + k * P1, *c, 1) for k, c in enumerate(M1_AFTER)]
+    fake.data["M1"] = m1
+    fake.prices[1] = {"bid": 3529.9, "ask": 3530.0}
+    await main.step_plans(t0 + 6 * P1 + 5_000)  # HYR TANI on the wick to 3533: its QM watch starts
+    q = main.state["setups"]["XAUUSD"]
+    assert q["stage"] == "qm" and q["head"] == 3533.0 and q["head_t"] == t0 + 5 * P1
+    n = len(sent)
+    await main.step_plans(t0 + 6 * P1 + 30_000)
+    assert len(sent) == n and main.state["setups"]["XAUUSD"] is q  # no MSS yet
+    fake.data["M1"] = m1 + [(t0 + 6 * P1, 3530, 3530.5, 3524, 3524.5, 1)]  # closes under 3525, the low between
+    fake.prices[1] = {"bid": 3524.6, "ask": 3524.7}
+    await main.step_plans(t0 + 7 * P1 + 5_000)
+    assert "XAUUSD" not in main.state["setups"] and len(sent) == n + 1
+    assert sent[-1] == ("🎯 SELL LIMIT — XAUUSD\nLimit: 3527.80\nSL: 3533.10\nTP1: 3525.00 · TP2: 3485.05 · "
+                        "TP3: 3311.58\n(M1: QM — supi 3531.00, koka 3533.00, MSS nën 3525.00)"), sent[-1]
+    limit = main.state["journal"][-1]
+    assert limit["kind"] == "qm" and limit["status"] == "pending" and limit["zone_type"] == "OB"
+    start = limit["checked"]
+    fake.data["M1"] = [(start, 3524.5, 3526, 3525.2, 3525.5, 1), (start + P1, 3525.5, 3528, 3525.4, 3527, 1),
+                       (start + 2 * P1, 3527, 3527.2, 3524.8, 3524.9, 1), (start + 3 * P1, 3525, 3527.9, 3524.9, 3527.5, 1)]
+    await main.follow(limit, start + 4 * P1)  # the second candle fills it at 3527.80
+    assert limit["status"] == "entered" and limit["entry"] == 3527.8
+    assert sent[-1] == "✅ SELL LIMIT u mbush — XAUUSD @ 3527.80", sent[-1]
+    await main.follow(limit, start + 4 * P1)  # TP1 by the Ask (3524.8 + 0.1 <= 3525), then back to the entry
+    assert sent[-2:] == ["✅ TP1 u arrit — SELL XAUUSD\nÇmimi: 3525.00\nLëvize SL-në në BE: 3527.80",
+                         "⚖️ BE u prek — SELL XAUUSD\nTrade-i u mbyll te hyrja 3527.80, pa humbje."], sent[-2:]
+    assert limit["status"] == "closed" and round(main.r_at(limit, 0), 2) == 0.53 and main.r_at(limit, 1) == 0.0
+    late = main.journal_add("qm", "XAUUSD", "sell", sl=3540, tps=[3500], limit=3530, spread=0.1, status="pending",
+                            checked=main.now_ms())
+    late["created"] -= 3 * H
+    await main.follow(late, main.now_ms())
+    assert late["status"] == "cancelled" and sent[-1] == "❌ Anuloje SELL LIMIT 3530 — XAUUSD\n(kaluan 2 orë pa u mbushur)"
+
+    # 25 Nov: the 21:29 entry's wick (3587.90) heads an M1 QM: shoulder 3581.00 at 21:24 (body top 3579.56), low
+    # 3575.21 at 21:26, MSS at 21:30. The SELL LIMIT goes out at 21:31, fills at 21:57 (3579.58), as the user traded
+    # it, and TP1 comes at 21:58: break-even. TP2 is the RBS + FVG support 3566.95 (times UTC below).
+    utc = lambda hm: int(datetime.fromisoformat(f"2026-11-25T{hm}+00:00").timestamp() * 1000)  # noqa: E731
+    main.state["journal"] = []
+    main.state["setups"]["XAUUSD"] = {"stage": "qm", "side": "sell", "head": 3587.90, "head_t": utc("20:29"),
+                                      "plan_tps": [3426.60, 3311.58, 3268.14], "journal": None, "created": utc("20:30")}
+    for tf in ("M30", "M5", "M1"):
+        fake.data[tf] = [(*b, 1) for b in STORY[tf] if b[0] < utc("20:31")]
+    fake.prices[1] = {"bid": 3570.45, "ask": 3570.55}
+    await main.step_plans(utc("20:31") + 5_000)
+    assert sent[-1] == ("🎯 SELL LIMIT — XAUUSD\nLimit: 3579.56\nSL: 3588.00\nTP1: 3575.21 · TP2: 3566.95 · "
+                        "TP3: 3426.60 · TP4: 3311.58 · TP5: 3268.14\n(M1: QM — supi 3581.00, koka 3587.90, "
+                        "MSS nën 3575.21)"), sent[-1]
+    limit = main.state["journal"][-1]
+    for minute in range(utc("20:32"), utc("21:11"), P1):
+        fake.data["M1"] = [(*b, 1) for b in STORY["M1"] if b[0] < minute]
+        await main.follow(limit, minute + 5_000)
+    assert limit["entered"] == utc("20:57") and limit["hits"][0] == utc("20:58") and limit["be"] == utc("20:58")
+    assert sent[-2:] == ["✅ SELL LIMIT u mbush — XAUUSD @ 3579.56",
+                         "✅ TP1 u arrit — SELL XAUUSD\nÇmimi: 3575.21\nLëvize SL-në në BE: 3579.56"], sent[-2:]
+    main.state["journal"] = []
+
+
 async def check_journal():
     """Every plan, entry and NO TRADE is logged; trades are followed on M1; one report on Sunday evening."""
     main.ct = fake = FakeCT()
@@ -304,13 +373,15 @@ async def check_journal():
     fake.data["M1"] = [bar(k, *c) for k, c in enumerate(M1_AFTER)]
     fake.prices[1] = {"bid": 3529.9, "ask": 3530.0}
     await main.step_plans(t0 + 6 * P1 + 5_000)  # HYR TANI: the plan leaves the watch list and becomes a logged trade
-    assert "XAUUSD" not in main.state["setups"] and plan["status"] == "entered" and plan["entry"] == 3529.9
+    assert main.state["setups"]["XAUUSD"]["stage"] == "qm" and plan["status"] == "entered" and plan["entry"] == 3529.9
     assert plan["sl"] == 3533.1 and plan["tps"] == [3525.0, 3485.05, 3311.58]
     start = plan["checked"]
     fake.data["M1"] = [(start, 3529, 3530, 3524.8, 3525.5, 1), (start + P1, 3525.5, 3533.1, 3525, 3532, 1)]
-    await main.follow(plan, start + 2 * P1)  # TP1 by the Ask (3524.8 + 0.1 <= 3525), then the stop (3533.1 + 0.1)
-    assert plan["hits"][0] == start and plan["sl_hit"] == start + P1 and plan["status"] == "closed", plan
-    assert round(main.r_at(plan, 0), 2) == 1.53 and main.r_at(plan, 1) == -1.0 and main.r_at(plan, 2) == -1.0
+    await main.follow(plan, start + 2 * P1)  # TP1 by the Ask (3524.8 + 0.1 <= 3525): stop to break-even; then back
+    assert sent[-2:] == ["✅ TP1 u arrit — SELL XAUUSD\nÇmimi: 3525.00\nLëvize SL-në në BE: 3529.90",
+                         "⚖️ BE u prek — SELL XAUUSD\nTrade-i u mbyll te hyrja 3529.90, pa humbje."], sent[-2:]
+    assert plan["hits"][0] == start and plan["be_hit"] == start + P1 and plan["sl_hit"] is None, plan
+    assert plan["status"] == "closed" and round(main.r_at(plan, 0), 2) == 1.53 and main.r_at(plan, 1) == 0.0
 
     fake.prices[2] = {"bid": 59200.0, "ask": 59205.0}
     # CONFIRMED, but the analysis took minutes: price ran 85 from the entry 59120, more than a third of the 120 stop
@@ -329,6 +400,7 @@ async def check_journal():
     fake.data["M1"] = [(trade["checked"], 59200, 59210, 58990, 59000, 1)]
     await main.follow(trade, trade["checked"] + P1)
     assert trade["status"] == "closed" and main.r_at(trade, 0) == -1.0
+    assert sent[-1] == "🛑 SL u prek — BUY BTCUSD\nSL: 59000.00", sent[-1]
 
     await main.log_no_trade("XAUUSD", "sell", 3502.86)
     nt = main.state["journal"][-1]
@@ -340,7 +412,7 @@ async def check_journal():
     assert "Analiza: 4 · PLAN 1 · CONFIRMED 2 · NO TRADE 1" in text, text
     assert "PLAN-et: HYR 1 · SL para hyrjes 0" in text, text
     assert "Hyrjet (2): TP1 1/2 · TP2 0/1 · TP3 0/1 · SL para TP1 1 · ende hapur 0" in text, text
-    assert "R me dalje te TP1: +0.5R · TP2: -1.0R · TP3: -1.0R" in text, text
+    assert "R me dalje te TP1: +0.5R · TP2: +0.0R · TP3: +0.0R" in text, text
     assert "Simboli: XAUUSD 1 · TP1 1/1 · +1.5R | BTCUSD 1 · TP1 0/1 · -1.0R" in text, text
     assert "Lloji: OB 1 · TP1 1/1 · +1.5R | other 1 · TP1 0/1 · -1.0R" in text, text
     assert "NO TRADE me DOL: 1 · çmimi e arriti DOL-in pa ne: 1" in text, text
@@ -411,6 +483,7 @@ if __name__ == "__main__":
     asyncio.run(check_live_candles())
     asyncio.run(check_tools())
     asyncio.run(check_plans())
+    asyncio.run(check_qm_limit())
     asyncio.run(check_journal())
     asyncio.run(check_http())
     print("all checks passed")
