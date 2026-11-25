@@ -14,17 +14,8 @@ from mcp import Client  # noqa: E402
 
 import main  # noqa: E402
 from ctrader import CTrader, CTraderError, decode  # noqa: E402
-from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 
 P15, H = 15 * 60_000, 3_600_000
-sent = []
-
-
-async def fake_telegram(text):
-    sent.append(text)
-
-
-main.telegram = fake_telegram
 
 
 class FakeCT:
@@ -35,7 +26,7 @@ class FakeCT:
         self.ready = asyncio.Event()
         self.ready.set()
         self.prices = {1: {"bid": 2650.12, "ask": 2650.47}, 2: {"bid": 60650.12, "ask": 60668.40}}
-        self.data, self.extremes, self.symbols = {}, {}, dict(self.ids)
+        self.data, self.symbols = {}, dict(self.ids)
 
     async def symbol(self, name):
         if name not in self.ids:
@@ -58,6 +49,10 @@ def day(ms, tf):
     return main.label(main.bucket(ms, tf), tf, "new_york")
 
 
+def num(x):
+    return f"{x:.2f}"
+
+
 def check_pure():
     assert decode({"low": "265012000", "deltaOpen": "500", "deltaHigh": 1000, "deltaClose": 0, "volume": "42",
                    "utcTimestampInMinutes": 29_000_000}) == (29_000_000 * 60_000, 2650.125, 2650.13, 2650.12, 2650.12, 42)
@@ -75,6 +70,37 @@ def check_pure():
     t = ny(2026, 11, 18, 10)  # the chosen clock for candle times
     assert [main.stamp(t, z) for z in ("new_york", "mt5_server", "utc", "tirana")] == \
         ["11-18 10:00", "11-18 17:00", "11-18 15:00", "11-18 16:00"]
+
+
+def check_levels():
+    """The liquidity facts Gemini gets instead of reading them off a chart."""
+    hlc = [(10, 8, 9), (11, 9, 10), (15, 10, 14), (13, 11, 12), (12, 7, 8), (11, 8, 10), (14.95, 9, 14), (13, 10, 12),
+           (12, 9, 11), (16, 11, 14.98), (14, 12, 13), (13, 12.5, 12.8), (15.98, 12, 15), (15, 13, 14), (14.5, 13, 14)]
+    rows = [(f"t{i}", (h + l) / 2, h, l, c, 1, False) for i, (h, l, c) in enumerate(hlc)]
+    text = "\n".join(main.tf_levels("H1", rows, 14.0, num))
+    assert text.startswith("H1 (ATR14 3.14)"), text
+    assert "untouched swing highs: 15.98/16.00 EQ×2 [t12, t9]" in text, text  # within 0.1 ATR: equal highs
+    assert "untouched swing lows: 7.00 [t4]" in text, text
+    # t9 wicks above the 15 swing and closes back below it (sweep), but closes above the 14.95 swing (break)
+    assert "events: t9 BREAK up through BSL 14.95 (swing t6) · t9 SWEEP up through BSL 15.00 (swing t2)" in text, text
+    assert "Open FVGs, nearest first: none" in text, text
+
+    hlc = [(10, 9, 9.5), (13, 9.5, 12.8), (14, 11.5, 13.5), (14.2, 11.0, 12), (13, 11.8, 12.5), (12.5, 11.9, 12.2)]
+    rows = [(f"t{i}", (h + l) / 2, h, l, c, 1, False) for i, (h, l, c) in enumerate(hlc)]
+    assert "bullish 10.00–11.50 CE 10.75 [t1] partly filled to 11.00" in "\n".join(main.tf_levels("M5", rows, 12.2, num))
+    rows.append(("t6", 11, 12, 9.8, 10, 1, True))  # trading through the bottom of the gap fills it
+    assert "Open FVGs, nearest first: none" in "\n".join(main.tf_levels("M5", rows, 10.0, num))
+
+    start = ny(2026, 11, 22, 17)  # Sunday 17:00 New York: the week opens
+    bars = {start + k * H: [100, 101, 99, 100] for k in range(66)}  # to Wednesday 11:00 New York
+    bars[ny(2026, 11, 24, 9)][1], bars[ny(2026, 11, 24, 12)][2] = 110, 90  # Tuesday's trading day
+    bars[ny(2026, 11, 24, 21)][1], bars[ny(2026, 11, 25, 0)][0], bars[ny(2026, 11, 25, 3)][2] = 105, 102, 95
+    h1 = [(t, *v, 1) for t, v in sorted(bars.items())]
+    text = "\n".join(main.day_levels(h1, ny(2026, 11, 25, 11), num))
+    assert "Day 11-25 (opens 17:00 New York): open 100.00 · high 105.00 · low 95.00 | PDH 110.00 · PDL 90.00" in text, text
+    assert "New York midnight open (00:00): 102.00" in text, text
+    assert "Sessions 11-25 (New York time): Asia 20:00–00:00 H 105.00 L 99.00 · London 02:00–05:00 H 101.00 L 95.00 · " \
+           "NY AM 07:00–10:00 H 101.00 L 99.00" in text and "in progress" not in text, text
 
 
 async def check_live_candles():
@@ -120,152 +146,9 @@ async def check_tools():
     assert "XAUUSD: Bid 2650.12" in text and "## D1 — 40 candles" in text and "## M1 — 90 candles" in text
     assert text.count("*\n") + text.endswith("*") == 6, "one live candle per timeframe"
     assert "time,open,high,low,close,volume" in text and ",100.50,10\n" in text, text[:900]
+    assert "## LEVELS" in text and "\nDay " in text and "PWH" in text and "\nM5 (ATR14 " in text, text[-1500:]
     text = await main.get_market_data("BTCUSD", "MN1,W1,M30", 0, "mt5_server")
     assert "## MN1 — " in text and "## W1 — " in text and "## M30 — 96 candles" in text and "MT5 server time" in text
-
-
-async def check_alerts():
-    """Map + alerts (GEM 1 → GEM 2): the map reaches the executor; mapped levels and the PRIT close alert on Telegram."""
-    main.ct = fake = FakeCT()
-    fake.prices[1] = {"bid": 3614.0, "ask": 3614.1}
-    the_map = {"bias": "sell", "htf_liquidity_alerts": [
-        {"alert_price": "3502.86", "alert_trigger": "CROSS_DOWN", "label": "D1 PWL", "importance": "CRITICAL"},
-        {"alert_price": "approx. 3,689.73", "alert_trigger": "CROSS_UP", "label": "D1 PDH", "importance": "HIGH"},
-        {"alert_price": "3650.00", "alert_trigger": "CROSS_DOWN", "label": "beyond", "importance": "LOW"},
-        {"alert_price": None, "alert_trigger": "CROSS_UP", "label": "no price"}],
-        "alarms": [{"trigger_price": "3648.05", "trigger_type": "CROSS_UP", "label": "CHAIN_A H1 FVG CE"},
-                   {"trigger_price": "3648.05", "trigger_type": "CROSS_UP", "label": "duplicate"}]}
-    try:
-        await main.save_map("XAUUSD", "no json here")
-        raise AssertionError("accepted a map without JSON")
-    except ToolError as e:
-        assert "map JSON" in str(e)
-    reply = await main.save_map("XAUUSD", "```json\n" + json.dumps(the_map) + "\n```\n(sheet text after the JSON)")
-    m = main.state["maps"]["XAUUSD"]
-    levels = m["levels"]
-    assert [(lv["price"], lv["armed"]) for lv in levels] == [(3502.86, True), (3689.73, True), (3650.0, False), (3648.05, True)]
-    assert sent[-1].startswith("🗺 XAUUSD — harta u ruajt, 4 nivele") and "3650.0" in reply
-    assert "No mapped level reached yet." in await main.get_map("XAUUSD")
-
-    async def window(lo, hi):  # the bids (and asks) seen between two checks
-        fake.extremes[1] = (lo, hi, lo + 0.1, hi + 0.1)
-        await main.check_ticks("XAUUSD", main.now_ms())
-        return [lv["price"] for lv in levels if lv["hit"]]
-
-    assert await window(3610.0, 3649.0) == [3648.05]  # a spike reaches only the chain CE
-    assert sent[-1].startswith("🔔 XAUUSD — niveli u prek") and "3648.05" in sent[-1] and "@gem-2-execution XAUUSD" in sent[-1]
-    assert await window(3500.0, 3612.0) == [3502.86, 3648.05]  # 3650 CROSS_DOWN was beyond: not armed yet
-    assert await window(3655.0, 3660.0) == [3502.86, 3648.05]  # price comes back above 3650: armed
-    assert await window(3640.0, 3641.0) == [3502.86, 3650.0, 3648.05]
-    text = await main.get_map("XAUUSD")
-    assert "Reached since: CHAIN_A H1 FVG CE @ 3648.05" in text and '"bias": "sell"' in text
-
-    P5 = 300_000
-    try:
-        await main.watch_wait("XAUUSD", "M15", "below", 3600.0, cancel_side="below", cancel_level=3650.0)
-        raise AssertionError("PRIT and ANULOHET on the same side")
-    except ToolError as e:
-        assert "opposite side" in str(e)
-
-    async def prit(tf, m5, m15, at_ms, deadline=""):
-        await main.watch_wait("XAUUSD", tf, "below", 3600.0, cancel_side="above", cancel_level=3640.0,
-                              deadline_tirana=deadline, why="MSS")
-        w = main.state["waits"]["XAUUSD"]
-        for r in w["rules"]:
-            r["checked"] = t0 - main.PERIOD_MIN[r["tf"]] * 60_000
-        fake.data.update(M5=m5, M15=m15)
-        await main.check_wait("XAUUSD", w, at_ms)
-        return w["status"]
-
-    t0 = (main.now_ms() // P15 + 10) * P15
-    down, up = (lambda t: (t, 3605, 3606, 3598, 3599.5, 1)), (lambda t: (t, 3630, 3645, 3629, 3641.0, 1))
-    assert await prit("M5", [down(t0)], [up(t0)], t0 + P15 + 4000) == "met"  # M5 closed at +5 min, M15 at +15
-    assert sent[-2].startswith("⏳ XAUUSD — PRIT\nPRIT: M5 mbyllet nën 3600.0\nANULOHET: M15 mbyllet mbi 3640.0")
-    assert sent[-1].startswith("✅ PRIT u plotësua · XAUUSD") and "close 3599.5" in sent[-1]
-    assert await prit("M5", [(t0, 3620, 3621, 3619, 3620.0, 1), down(t0 + 3 * P5)], [up(t0)], t0 + 4 * P5 + 4000) == "cancelled"
-    assert sent[-1].startswith("❌ ANULOHET — ideja ra · XAUUSD")
-    assert "Last WAIT: PRIT: M5 close below 3600.0 · ANULOHET: M15 close above 3640.0 — CANCELLED" in await main.get_map("XAUUSD")
-    soon = main.at(main.now_ms() + 2 * 60_000)  # deadline before any close beyond a level
-    assert await prit("M5", [], [], main.now_ms() + 3 * 60_000, soon) == "expired" and sent[-1].startswith("⏰ XAUUSD")
-
-    await main.watch_wait("XAUUSD", "H4", "above", 3700.0)  # GEM 2 style: one condition, no cancel, no deadline
-    w = main.state["waits"]["XAUUSD"]
-    s0 = w["rules"][0]["checked"] + H
-    while main.server_time(s0).hour % 4:  # first H1 of an MT5 H4 block
-        s0 += H
-    w["rules"][0]["checked"] = s0 - H
-    fake.data["H1"] = [(s0 + i * H, 3690, 3705, 3685, c, 1) for i, c in enumerate((3701, 3699, 3698, 3702))]
-    await main.check_wait("XAUUSD", w, s0 + 4 * H + 4000)
-    assert w["status"] == "met" and w["met"]["close"] == 3702  # only the block's last hour is the H4 close
-    await main.save_map("XAUUSD", json.dumps(the_map))
-    assert "XAUUSD" not in main.state["waits"]  # a new map is a new thesis
-
-
-async def check_orders():
-    """GEM 2 sniper order, tracked like the broker: a SELL limit fills at the Bid and closes at the Ask, a BUY the
-    other way round; TP1 before the fill or the session end means cancel the order."""
-    main.ct = fake = FakeCT()
-    main.state["orders"].clear()
-    fake.prices[1] = {"bid": 3625.0, "ask": 3625.2}
-    later = main.at(main.now_ms() + 2 * H)
-
-    async def ticks(lo_b, hi_b, spread=0.2):  # the first line of each alert sent for this tick window
-        n = len(sent)
-        fake.extremes[1] = (lo_b, hi_b, lo_b + spread, hi_b + spread)
-        await main.check_ticks("XAUUSD", main.now_ms())
-        return [t.split("\n")[0] for t in sent[n:]]
-
-    for args, why in [((3633.0, 3632.0, 3617.0), "stop_loss > entry"), ((3633.0, 3634.0, 3626.0), "beyond TP1"),
-                      ((3640.0, 3641.0, 3617.0), "nearer to the price")]:  # bid 3625: TP1 8 away, the entry 15
-        try:
-            await main.watch_order("XAUUSD", "sell", *args)
-            raise AssertionError(why)
-        except ToolError as e:
-            assert why in str(e), e
-    await main.save_map("XAUUSD", "{}")
-    await main.watch_wait("XAUUSD", "M15", "above", 3640.0)
-    reply = await main.watch_order("XAUUSD", "sell", 3633.0, 3634.0, 3617.0, 3596.0, 3559.0, later)
-    assert "PENDING" in reply and "XAUUSD" not in main.state["waits"]  # the trade supersedes the wait
-    assert sent[-1] == f"📌 XAUUSD — SELL LIMIT 3633.00 në ndjekje\nSL 3634.00 · TP1 3617.00 · TP2 3596.00 · " \
-                      f"TP3 3559.00\nAnulohet nëse nuk mbushet deri në {later} Tiranë", sent[-1]
-    assert await ticks(3620.0, 3632.9) == []  # under the entry, above TP1
-    assert await ticks(3628.0, 3633.1) == ["✅ XAUUSD — LIMIT-i u mbush: SELL 3633.00, trade aktiv"]
-    assert "ACTIVE since" in await main.get_map("XAUUSD")
-    assert await ticks(3617.0, 3625.0) == []  # the Bid touched TP1 but the Ask (3617.20) did not
-    assert await ticks(3616.7, 3620.0) == ["🎯 XAUUSD — TP1 3617.00 u kap: +16.00 (16.0R)"]
-    assert await ticks(3550.0, 3600.0) == ["🎯 XAUUSD — TP2 3596.00 u kap: +37.00 (37.0R)",
-                                           "🏁 XAUUSD — TP3 3559.00 u kap: +74.00 (74.0R)"]
-    assert main.state["orders"] == [] and sent[-1].endswith("@gem-2-execution XAUUSD")
-
-    await main.watch_order("XAUUSD", "sell", 3633.0, 3634.0, 3617.0, cancel_tirana=later)  # TP1 only
-    assert await ticks(3616.9, 3630.0) == ["❌ XAUUSD — TP1 3617.00 u prek para hyrjes: ANULO urdhrin SELL LIMIT 3633.00"]
-    await main.watch_order("XAUUSD", "sell", 3633.0, 3634.0, 3617.0, cancel_tirana=later)
-    main.state["orders"][0]["expires"] = main.now_ms() - 1
-    out = await ticks(3624.0, 3626.0)
-    assert len(out) == 1 and out[0].startswith("⏰ XAUUSD") and out[0].endswith("nuk u mbush në sesion: ANULOJE")
-    await main.watch_order("XAUUSD", "sell", 3633.0, 3634.0, 3617.0)
-    assert await ticks(3624.0, 3634.5) == ["✅ XAUUSD — LIMIT-i u mbush: SELL 3633.00, trade aktiv",  # one spike
-                                           "🛑 XAUUSD — SL 3634.00 u prek: SELL 3633.00 u mbyll"]
-    assert main.state["orders"] == []
-
-    fake.prices[1] = {"bid": 3610.0, "ask": 3610.2}
-    await main.watch_order("XAUUSD", "buy", 3600.0, 3595.0, 3620.0)
-    assert await ticks(3599.85, 3605.0) == []  # the Bid went under 3600, the Ask (3600.05) did not
-    assert await ticks(3599.7, 3605.0) == ["✅ XAUUSD — LIMIT-i u mbush: BUY 3600.00, trade aktiv"]
-    assert await ticks(3594.9, 3600.0) == ["🛑 XAUUSD — SL 3595.00 u prek: BUY 3600.00 u mbyll"]
-
-    fake.prices[1] = {"bid": 3625.0, "ask": 3625.2}
-    await main.watch_order("XAUUSD", "sell", 3633.0, 3634.0, 3617.0)
-    await ticks(3630.0, 3633.5)  # filled
-    await main.watch_order("XAUUSD", "sell", 3640.0, 3641.0, 3600.0)
-    await main.watch_order("XAUUSD", "sell", 3645.0, 3646.0, 3600.0)  # a new pending order replaces the pending one
-    assert [(o["entry"], o["status"]) for o in main.state["orders"]] == [(3633.0, "active"), (3645.0, "pending")]
-    assert sent[-1].endswith("♻️ Zëvendëson urdhrin në pritje SELL LIMIT 3640.00")
-    main.state["orders"].clear()
-    fake.prices[1] = {"bid": 3633.5, "ask": 3633.7}
-    assert "ACTIVE" in await main.watch_order("XAUUSD", "sell", 3633.0, 3634.0, 3617.0)
-    assert sent[-1].startswith("📌 XAUUSD — SELL 3633.00: çmimi është te hyrja, trade aktiv")
-    main.state["orders"].clear()
 
 
 async def check_http():
@@ -281,8 +164,8 @@ async def check_http():
     try:
         async with Client(f"http://127.0.0.1:8765{path}") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data", "save_map", "get_map", "watch_wait", "watch_order"}
-            assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data", "get_map"}
+            assert set(tools) == {"get_prices", "get_market_data"}  # live data only, all read only
+            assert all(t.annotations.read_only_hint for t in tools.values())
             assert tools["get_market_data"].input_schema["properties"]["symbol"]["enum"] == ["XAUUSD", "BTCUSD"]
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
             assert "## M15 — 3 candles" in result.content[0].text
@@ -315,9 +198,8 @@ async def check_http():
 
 if __name__ == "__main__":
     check_pure()
+    check_levels()
     asyncio.run(check_live_candles())
     asyncio.run(check_tools())
-    asyncio.run(check_alerts())
-    asyncio.run(check_orders())
     asyncio.run(check_http())
     print("all checks passed")

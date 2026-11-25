@@ -61,7 +61,6 @@ class CTrader:
         self.digits = {}                  # symbolId -> price digits
         self.prices = {}                  # symbolId -> {"bid": float, "ask": float}
         self.live_bars = {}               # (symbolId, tf) -> the candle still forming, from spot events
-        self.extremes = {}                # symbolId -> (low bid, high bid, low ask, high ask) since the last pop
         self.subscribed = set()
         self.hist_lock = asyncio.Lock()
         self.last_hist = 0.0
@@ -118,10 +117,6 @@ class CTrader:
                     for side in ("bid", "ask"):
                         if side in payload:
                             price[side] = int(payload[side]) / 1e5
-                    if "bid" in price and "ask" in price:  # every tick counts: no spike between two checks is missed
-                        b, a = price["bid"], price["ask"]
-                        lb, hb, la, ha = self.extremes.get(sid, (b, b, a, a))
-                        self.extremes[sid] = (min(lb, b), max(hb, b), min(la, a), max(ha, a))
                     for bar in payload.get("trendbar", []):  # live candles: no close yet, the caller uses the bid
                         tf = PERIOD_OF.get(str(bar.get("period")))
                         if tf and "utcTimestampInMinutes" in bar:
