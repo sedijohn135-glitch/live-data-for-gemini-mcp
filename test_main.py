@@ -192,7 +192,8 @@ SELL_RUN = [(3512, 3513, 3511, 3512.5), (3512.5, 3514, 3510, 3513), (3513, 3515,
             (3529, 3529.5, 3523, 3523.5), (3523.5, 3524, 3517, 3517.5), (3517.5, 3519, 3516.5, 3518),
             (3518, 3527, 3517.8, 3526.5), (3526.5, 3534, 3526, 3533.5), (3533.5, 3536, 3531, 3531.5),
             (3531.5, 3532, 3524, 3524.5), (3524.5, 3526, 3522, 3525)]
-RETRACE = (3525, 3527.5, 3524.5, 3527)  # candle 12, back into the gap
+TOUCH = (3525, 3527.5, 3524.5, 3527)  # candle 12: back into the gap, no wick
+REJECT = (3527, 3530, 3526.2, 3527.2)  # candle 13: a wick up to 3530, closed back in the gap: the entry
 
 
 async def check_plans():
@@ -230,12 +231,19 @@ async def check_plans():
     fake.data["M1"] = run[:14] + [bar(12, 3525, 3532, 3524.5, 3531.5)]
     fake.prices[1] = {"bid": 3527.0, "ask": 3527.1}
     assert await main.check_setup("XAUUSD", s, t0 + 13 * P1) is None  # a body closed through the gap: void
-    fake.data["M1"] = run[:14] + [bar(12, *RETRACE)]
-    fake.prices[1] = {"bid": 3526.8, "ask": 3526.9}
+    fake.data["M1"] = run[:14] + [bar(12, *TOUCH)]
+    assert await main.check_setup("XAUUSD", s, t0 + 13 * P1) is None  # a touch without a wick is no entry
+    lull = [bar(12 + i, 3523.5, 3525, 3523, 3524) for i in range(20)]
+    fake.data["M1"] = run[:14] + lull + [bar(32, *REJECT)]
     assert await main.check_setup("XAUUSD", s, t0 + 33 * P1) is None and len(sent) == n  # 21 candles late: no chase
-    assert await main.check_setup("XAUUSD", s, t0 + 12 * P1 + 30_000) == "entered"
-    assert sent[-1] == ("🎯 HYR TANI — SELL XAUUSD\nÇmimi: 3526.80\nSL: 3540.40\nTP1: 3485.05 · TP2: 3311.58 · TP3: 3268.14\n"
-                        "(M1: IDM 3530.00 u fshi · iFVG nën 3527.00 · FVG 3526.00–3531.00)"), sent[-1]
+    fake.data["M1"] = run[:14] + [bar(12, *TOUCH), bar(13, *REJECT)]
+    fake.prices[1] = {"bid": 3527.1, "ask": 3527.2}
+    assert await main.check_setup("XAUUSD", s, t0 + 13 * P1 + 30_000) is None  # the rejection candle still forming
+    assert await main.check_setup("XAUUSD", s, t0 + 14 * P1 + 5_000) == "entered"
+    assert sent[-1] == ("🎯 HYR TANI — SELL XAUUSD\nÇmimi: 3527.10\nSL: 3530.10\n"
+                        "TP1: 3522.00 · TP2: 3485.05 · TP3: 3311.58 · TP4: 3268.14\n"
+                        "(M1: IDM 3530.00 u fshi · iFVG nën 3527.00 · FVG 3526.00–3531.00 · wick 3530.00)"), sent[-1]
+    assert s["sl"] == 3530.1 and s["tps"] == [3522.0, 3485.05, 3311.58, 3268.14]  # the journal takes these
 
     for data, why in [([bar(0, 3509, 3510, 3484, 3486)], "missed_tp1"), ([bar(0, 3509, 3541, 3508, 3530)], "failed_sl"),
                       ([bar(0, 3513, 3519, 3512, 3518), bar(1, 3518, 3518.5, 3484, 3485)], "missed_tp1")]:  # after a touch
@@ -255,21 +263,23 @@ async def check_plans():
     fake.data["M5"] = [bar(k - 1, *c, P5) for k, c in enumerate([
         (59130, 59135, 59120, 59125), (59125, 59128, 59095, 59098), (59098, 59099, 59045, 59050),
         (59050, 59072, 59048, 59070), (59070, 59075, 59055, 59058), (59058, 59060, 59020, 59025),
-        (59025, 59028, 59010, 59015), (59015, 59062, 59014, 59060), (59060, 59080, 59040, 59075)])]
-    fake.prices[2] = {"bid": 59071.0, "ask": 59076.0}
-    assert await main.check_setup("BTCUSD", s, t0 + 8 * P5) is None  # above the gap
-    fake.data["M5"].append(bar(8, 59075, 59078, 59036, 59038, P5))
-    fake.prices[2] = {"bid": 59034.0, "ask": 59039.0}
-    assert await main.check_setup("BTCUSD", s, t0 + 8 * P5 + 60_000) == "entered"
-    assert sent[-1] == ("🎯 HYR TANI — BUY BTCUSD\nÇmimi: 59039.00\nSL: 58950.00\nTP1: 59400.00 · TP2: 59600.00\n"
-                        "(M5: IDM 59045.00 u fshi · iFVG mbi 59055.00 · FVG 59028.00–59040.00)"), sent[-1]
+        (59025, 59028, 59010, 59015), (59015, 59062, 59014, 59060), (59060, 59140, 59040, 59070)])]
+    fake.prices[2] = {"bid": 59065.0, "ask": 59070.0}
+    assert await main.check_setup("BTCUSD", s, t0 + 8 * P5) is None  # the gap is done, no retracement yet
+    fake.data["M5"].append(bar(8, 59070, 59072, 59032, 59052, P5))  # a wick down to 59032, closed back up
+    fake.prices[2] = {"bid": 59052.0, "ask": 59057.0}
+    assert await main.check_setup("BTCUSD", s, t0 + 9 * P5 + 5_000) == "entered"
+    assert sent[-1] == ("🎯 HYR TANI — BUY BTCUSD\nÇmimi: 59057.00\nSL: 59027.00\nTP1: 59140.00 · TP2: 59400.00 · "
+                        "TP3: 59600.00\n(M5: IDM 59045.00 u fshi · iFVG mbi 59055.00 · FVG 59028.00–59040.00 · "
+                        "wick 59032.00)"), sent[-1]
     main.state["setups"].clear()
 
     # 25 Nov, XAUUSD M1 from 18:45 Tirana, the live plan (SELL zone 3520.50-3585.76, 50% at 3553.13, saved before
     # plans had "hours"). The bot sent HYR TANI at 19:35 (reaction high 3541.66) and 19:52 would have been the first
     # high in the user's H1 supply (3550.07): both under the zone's 50%, both the trap. At 20:10 price swept the
-    # highs to 3557.77; 20:14 closed under the last bullish gap (iFVG 3552.11) with the FVG 3553.15-3553.77, and at
-    # 20:22 price came back into it: the user's own entry.
+    # highs to 3557.77; 20:14 closed under the last bullish gap (iFVG 3552.11) with the FVG 3553.15-3553.77; at
+    # 20:22 a candle wicked through it to 3555.08 and closed back inside: the user's own entry, SL beyond the
+    # wick, TP1 at the 3545.14 low the retest started from.
     run = [(3507.50, 3509.00, 3501.74, 3506.83), (3506.78, 3507.94, 3505.32, 3507.02), (3507.32, 3507.91, 3503.35, 3506.23),
            (3506.33, 3508.65, 3503.78, 3504.61), (3504.62, 3506.49, 3504.31, 3506.37), (3506.65, 3510.94, 3506.50, 3510.86),
            (3510.77, 3513.77, 3509.33, 3513.77), (3513.73, 3514.59, 3510.84, 3513.94), (3513.67, 3515.31, 3511.48, 3513.62),
@@ -302,17 +312,20 @@ async def check_plans():
            (3555.14, 3555.34, 3552.20, 3552.75), (3552.81, 3553.15, 3550.77, 3552.30), (3552.40, 3552.51, 3547.45, 3548.71),
            (3548.73, 3552.52, 3548.73, 3551.50), (3551.47, 3551.47, 3547.71, 3550.22), (3550.04, 3551.95, 3549.98, 3551.93),
            (3552.00, 3552.00, 3548.65, 3550.50), (3550.50, 3550.50, 3545.82, 3546.25), (3546.28, 3549.30, 3545.14, 3549.18),
-           (3549.19, 3552.13, 3548.27, 3552.08)]
+           (3549.19, 3552.13, 3548.27, 3552.08),
+           (3552.11, 3555.08, 3551.26, 3553.38)]
     live = {"side": "sell", "zone_low": 3520.50, "zone_high": 3585.76, "confirm_tf": "M5", "sl": 3585.81,
             "tps": [3426.60, 3311.58, 3268.14], "created": t0}
-    for upto, bid in ((51, 3529.80), (68, 3546.60), (97, 3552.10)):  # 19:35, 19:52, 20:21
+    for upto, bid in ((51, 3529.80), (68, 3546.60), (98, 3553.20)):  # 19:35, 19:52, 20:22 not yet closed
         fake.data["M1"] = [bar(k, *c) for k, c in enumerate(run[:upto])]
         fake.prices[1] = {"bid": bid, "ask": bid + 0.1}
         assert await main.check_setup("XAUUSD", live, t0 + (upto - 1) * P1 + 30_000) is None, upto
-    fake.data["M1"] = [bar(k, *c) for k, c in enumerate(run)] + [bar(len(run), 3552.11, 3555.08, 3551.26, 3553.38)]
-    fake.prices[1] = {"bid": 3553.20, "ask": 3553.30}
-    assert await main.check_setup("XAUUSD", live, t0 + len(run) * P1 + 30_000) == "entered"
-    assert sent[-1].endswith("(M1: IDM 3552.29 u fshi · iFVG nën 3552.11 · FVG 3553.15–3553.77)"), sent[-1]
+    fake.data["M1"] = [bar(k, *c) for k, c in enumerate(run)] + [bar(len(run), 3553.40, 3554.11, 3552.78, 3553.40)]
+    fake.prices[1] = {"bid": 3553.40, "ask": 3553.50}
+    assert await main.check_setup("XAUUSD", live, t0 + len(run) * P1 + 5_000) == "entered"  # 20:23:05
+    assert sent[-1] == ("🎯 HYR TANI — SELL XAUUSD\nÇmimi: 3553.40\nSL: 3555.18\n"
+                        "TP1: 3545.14 · TP2: 3426.60 · TP3: 3311.58 · TP4: 3268.14\n(M1: IDM 3552.29 u fshi · "
+                        "iFVG nën 3552.11 · FVG 3553.15–3553.77 · wick 3555.08)"), sent[-1]
 
 
 async def check_journal():
@@ -329,15 +342,16 @@ async def check_journal():
     plan = main.state["journal"][-1]
     assert plan["kind"] == "plan" and plan["status"] == "waiting" and main.state["setups"]["XAUUSD"]["journal"] == plan["id"]
     main.state["setups"]["XAUUSD"]["created"] = t0
-    fake.data["M1"] = [bar(k - 2, *c) for k, c in enumerate(SELL_RUN + [RETRACE])]
-    fake.prices[1] = {"bid": 3526.8, "ask": 3526.9}
-    await main.step_plans(t0 + 12 * P1 + 30_000)  # HYR TANI: the plan leaves the watch list and becomes a logged trade
-    assert "XAUUSD" not in main.state["setups"] and plan["status"] == "entered" and plan["entry"] == 3526.8
+    fake.data["M1"] = [bar(k - 2, *c) for k, c in enumerate(SELL_RUN + [TOUCH, REJECT])]
+    fake.prices[1] = {"bid": 3527.1, "ask": 3527.2}
+    await main.step_plans(t0 + 14 * P1 + 5_000)  # HYR TANI: the plan leaves the watch list and becomes a logged trade
+    assert "XAUUSD" not in main.state["setups"] and plan["status"] == "entered" and plan["entry"] == 3527.1
+    assert plan["sl"] == 3530.1 and plan["tps"] == [3522.0, 3485.05, 3311.58]
     start = plan["checked"]
-    fake.data["M1"] = [(start, 3509, 3512, 3484.9, 3486, 1), (start + P1, 3486, 3541, 3485, 3540, 1)]
-    await main.follow(plan, start + 2 * P1)  # TP1 by the Ask (3484.9 + 0.1 <= 3485.05), then the stop
+    fake.data["M1"] = [(start, 3526, 3527, 3521.9, 3522.5, 1), (start + P1, 3522.5, 3530, 3522, 3529.5, 1)]
+    await main.follow(plan, start + 2 * P1)  # TP1 by the Ask (3521.9 + 0.1 <= 3522), then the stop (3530 + 0.1)
     assert plan["hits"][0] == start and plan["sl_hit"] == start + P1 and plan["status"] == "closed", plan
-    assert round(main.r_at(plan, 0), 2) == 3.07 and main.r_at(plan, 1) == -1.0 and main.r_at(plan, 2) is None
+    assert round(main.r_at(plan, 0), 2) == 1.7 and main.r_at(plan, 1) == -1.0 and main.r_at(plan, 2) == -1.0
 
     fake.prices[2] = {"bid": 59200.0, "ask": 59205.0}
     # CONFIRMED, but the analysis took minutes: price ran 85 from the entry 59120, more than a third of the 120 stop
@@ -366,10 +380,10 @@ async def check_journal():
     text = main.week_report(main.state["journal"], t0, main.now_ms())
     assert "Analiza: 4 · PLAN 1 · CONFIRMED 2 · NO TRADE 1" in text, text
     assert "PLAN-et: HYR 1 · SL para hyrjes 0" in text, text
-    assert "Hyrjet (2): TP1 1/2 · TP2 0/1 · SL para TP1 1 · ende hapur 0" in text, text
-    assert "R me dalje te TP1: +2.1R · TP2: -1.0R" in text, text
-    assert "Simboli: XAUUSD 1 · TP1 1/1 · +3.1R | BTCUSD 1 · TP1 0/1 · -1.0R" in text, text
-    assert "Lloji: OB 1 · TP1 1/1 · +3.1R | other 1 · TP1 0/1 · -1.0R" in text, text
+    assert "Hyrjet (2): TP1 1/2 · TP2 0/1 · TP3 0/1 · SL para TP1 1 · ende hapur 0" in text, text
+    assert "R me dalje te TP1: +0.7R · TP2: -1.0R · TP3: -1.0R" in text, text
+    assert "Simboli: XAUUSD 1 · TP1 1/1 · +1.7R | BTCUSD 1 · TP1 0/1 · -1.0R" in text, text
+    assert "Lloji: OB 1 · TP1 1/1 · +1.7R | other 1 · TP1 0/1 · -1.0R" in text, text
     assert "NO TRADE me DOL: 1 · çmimi e arriti DOL-in pa ne: 1" in text, text
 
     week = 7 * 86_400_000  # once a week on Sunday 21:00 Tirana; the very first start sends nothing

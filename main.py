@@ -47,6 +47,7 @@ LEVEL_TFS = ("W1", "D1", "H4", "H1", "M15", "M5")  # timeframes that get compute
 PLAN_HOURS = {"W1": 24, "D1": 24, "H4": 24, "H1": 24, "M15": 6, "M5": 6}  # how long a plan waits for its entry, by zone
 TRIGGER_TF = {"XAUUSD": "M1", "BTCUSD": "M5"}  # entry trigger timeframe; BTC's M1 is too noisy (deep research)
 RETRACE_BARS = 20  # trigger candles the retracement into the FVG may take; later would be chasing
+WICK_SHARE = 0.4  # a rejection candle's wick against the trade, as a share of its range (the user's 20:22 had 0.45)
 SESSIONS = (("Asia 20:00–00:00", 3, 7), ("London 02:00–05:00", 9, 12), ("NY AM 07:00–10:00", 14, 17))  # h after 17:00 NY
 LEVELS_HEADER = """## LEVELS — computed exactly from the candles above: use these prices as they are
 Swing = a candle whose high (low) is beyond the 2 candles before and after it. Untouched = no later candle traded
@@ -457,7 +458,9 @@ async def watch_setup(
     the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, at ICT's entry, on M1 (M5
     for BTCUSD): price reaches the zone's far half and sweeps a high (a low for a BUY) that formed inside it, the
     inducement; an MSS or iFVG forms INSIDE the zone (Module 07.B) with displacement that leaves a fair value gap;
-    then price retraces into that gap within 20 candles. No gap or no retracement, no trade. Nothing is sent either if the stop level trades first, TP1
+    then, within 20 candles, price retraces into that gap and a candle rejects it with a wick. HYR TANI carries the
+    trade's own SL just beyond that wick and TP1 at the low (high) the retracement started from, then the plan's
+    targets; the plan's stop loss only voids the plan before the entry. No gap or no rejection, no trade. Nothing is sent either if the stop level trades first, TP1
     is reached before the entry, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan replaces the symbol's
     previous one.
     confirmed=true is a Zero Float CONFIRMED entry. The analysis took time, so the bot judges it at the live price:
@@ -536,8 +539,8 @@ def bearish_fvg(bars, k):
 
 async def check_setup(symbol, s, now):
     """One look at a waiting ILOS plan -> None while it waits, else how it ended: 'entered' (HYR TANI sent), or
-    silently 'failed_sl', 'missed_tp1', 'late' or 'expired'. Written for a SELL; a BUY reads its candles upside
-    down. On the trigger timeframe (the deep research and the user's own entries):
+    silently 'failed_sl', 'missed_tp1' or 'expired'. Written for a SELL; a BUY reads its candles upside down. On
+    the trigger timeframe (the deep research and the user's own entries):
     1. the reaction high: price touches the zone, reaches its upper half (premium: at or above its 50%) and sweeps
        a swing high that formed inside the zone after the touch, the inducement (IDM) where early sellers put
        their stops. The first high in the zone is the trap, not the entry;
@@ -545,8 +548,11 @@ async def check_setup(symbol, s, now):
        reaction high (MSS) or below the last bullish fair value gap of the run into it (iFVG), whichever first;
     3. displacement: that leg leaves a bearish fair value gap, completed at most one candle after the close
        (no FVG, no trade);
-    4. the entry: price retraces into that gap within RETRACE_BARS candles; HYR TANI goes out then, at the live
-       price. No retracement, or a body close through the gap, and this trigger is void; a new high starts over."""
+    4. the entry: within RETRACE_BARS candles price retraces into that gap and a candle rejects it: its wick
+       reaches the gap, a WICK_SHARE of its range is upper wick, and it closes no higher than the gap's top. HYR TANI
+       goes out when it closes, at the live price: SL just beyond the wick, TP1 the low the retracement started
+       from, then the plan's targets beyond it. A touch without a wick is no entry; no rejection in time, or a
+       body close through the gap, voids the trigger, and a new high starts over."""
     sell, tf = s["side"] == "sell", TRIGGER_TF[symbol]
     f, period = (1 if sell else -1), PERIOD_MIN[tf] * 60_000
     if now - s["created"] > s.get("hours", 24) * 3_600_000:  # plans saved before "hours" existed were H1+ zones
@@ -555,7 +561,7 @@ async def check_setup(symbol, s, now):
     if not sell:
         bars = [(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in bars]
     low, high = sorted((f * s["zone_low"], f * s["zone_high"]))
-    sl, tp1 = f * s["sl"], f * s["tps"][0]
+    sl, tp1 = f * s["sl"], f * s["tps"][0]  # the plan's stop and TP1 void it before any entry
     first = next((x for x, b in enumerate(bars) if b[0] + period > s["created"]), None)  # the plan's own candles
     if first is None:
         return None
@@ -594,19 +600,26 @@ async def check_setup(symbol, s, now):
     near, far = gap
     if any(done(x) and bars[x][4] > far for x in range(k + 1, len(bars))):
         return None  # a body closed through the gap: this trigger failed
-    if now - (bars[max(brk, k)][0] + period) > RETRACE_BARS * period:
-        return None  # no retracement in time: do not chase
+    trig, last = max(brk, k), max(x for x in range(len(bars)) if done(x))
+    if last <= trig or last - trig > RETRACE_BARS:
+        return None  # waiting for the retracement, or it took too long: do not chase
+    _, o, h, lo, c, _ = bars[last]
+    if not (h >= near and c <= far and h - max(o, c) >= WICK_SHARE * (h - lo) > 0):
+        return None  # the newest closed candle is no rejection of the gap
     digits, bid, ask = await quote(symbol)
     price = bid if sell else ask
-    if not price or f * price < near:
-        return None  # waiting for the retracement into the gap
-    if f * price <= tp1 or f * price >= sl:
-        return "late"  # already invalid: stay silent
-    s.update(entry=price, spread=ask - bid, entered=now)
+    stop = h + ask - bid  # the Ask reaches it when the Bid passes the wick again
+    target = min(b[3] for b in bars[brk:last + 1])  # the low the retracement started from
+    if not price or not target < f * price < stop:
+        return None  # already through the wick or down at TP1: wait for the next setup
+    beyond = [f * x for x in s["tps"] if f * x < target]  # the plan's targets past TP1
+    s.update(entry=price, spread=ask - bid, entered=now, sl=round(f * stop, digits),
+             tps=[round(f * t, digits) for t in [target, *beyond]])
     num = lambda x: f"{f * x:.{digits}f}"  # noqa: E731
     edges = "–".join(sorted((num(near), num(far)), key=float))
     await send_hyr(symbol, s["side"], price, s["sl"], s["tps"], digits,
-                   f"{tf}: IDM {num(idm)} u fshi · {name} {'nën' if sell else 'mbi'} {num(line)} · FVG {edges}")
+                   f"{tf}: IDM {num(idm)} u fshi · {name} {'nën' if sell else 'mbi'} {num(line)} · FVG {edges}"
+                   f" · wick {num(h)}")
     return "entered"
 
 
@@ -622,7 +635,8 @@ async def step_plans(now):
             del state["setups"][symbol]
             if e := journal_entry(s.get("journal")):
                 e["status"] = outcome
-                if outcome == "entered":
+                if outcome == "entered":  # the trade's own stop and targets, set at HYR TANI
+                    e.update(sl=s["sl"], tps=s["tps"])
                     enter(e, s["entry"], s["spread"], s["entered"])
             save()
 
