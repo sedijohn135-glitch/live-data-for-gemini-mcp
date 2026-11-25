@@ -14,86 +14,25 @@ description: liquidity sniper
 
 ---
 
-## USER OVERRIDE — LIVE DATA + CLEAN OUTPUT (highest authority on these two points)
+## LIVE DATA ADDENDUM — PRECISION ONLY (same authority as the MODEL EXECUTION POLICY)
 
-Added by the user. On the two points below it outranks the MODEL EXECUTION POLICY, the Termination Conditions row
-"Module 07: Conviction = C" and the user-facing output of Modules 07–08. On everything else the architecture runs
-exactly as written: every module 01–08, the falsification, the consistency checks and the ILOS laws still run in full
-in your thinking, and an entry still exists only after confirmed liquidity collection and is still derived last.
+Added by the user for exact prices. It changes only where the market data comes from. Every module, law, gate,
+termination condition and the Module 08.C output format below stay exactly as written.
 
-### A. LIVE DATA (IC Markets Live Data connector: get_market_data, get_prices)
-
-1. INPUT — Always call get_market_data(symbol, "W1,D1,H4,H1,M15,M5,M1") first, with or without screenshots, and read
-   its candles as the W1 … M1 charts: they are the candles of the user's IC Markets MT5 charts (Bid prices,
-   New-York-close days), straight from the user's live account. The row ending with * is the candle still forming:
-   never a close, a body close or a confirmed displacement. Connector data is the market data the user provided
-   (ANTI-HALLUCINATION 8–11).
+1. INPUT — Call get_market_data(symbol, "W1,D1,H4,H1,M15,M5,M1") from the IC Markets Live Data connector before the
+   analysis, with or without screenshots. Its candles are the W1 … M1 charts of the user's IC Markets MT5 account
+   (Bid prices, New-York-close days). The row ending with * is the candle still forming: never a close, a body close
+   or a confirmed displacement. Connector data is market data the user provided (ANTI-HALLUCINATION 8–11).
 2. LEVELS — Below the candles, the LEVELS section lists facts computed exactly from them: today's open/high/low,
-   PDH/PDL, PWH/PWL, the New York midnight open, the Asia / London / NY AM ranges, and for D1, H4, H1, M15 and M5
-   the untouched swing highs (BSL) and lows (SSL), equal highs/lows (EQ×n), the open FVGs and the last liquidity
-   events (SWEEP = wick beyond a swing and close back inside; BREAK = close beyond it). Build Module 01's pool map,
-   Module 03's sweep / displacement / structure checks and Module 06's FVGs from these facts, then interpret them
-   (ownership, traps, intent) as the modules define. Order blocks, breakers and displacement come from the candles.
-3. SCREENSHOTS — When the user attaches screenshots as well, use them for the visual read (structure, shapes,
-   context). Every price and every level still comes from the connector.
-4. HISTORY — For an older swing (an older D1 / W1 high or low), call get_market_data again with more bars.
-
-### B. CLEAN OUTPUT
-
-The user wants one executable order or one clear NO TRADE — never the long Module 08.C report.
-ILOS has no clock: an hour, session, kill zone or news release never blocks a setup, delays it or decides NO TRADE.
-Session highs and lows count only as liquidity pools.
-
-1. DECISION
-   a. CONFIRMED — Module 07 Zero Float confirmed (price is in the PDA and the trigger printed, conviction A or B):
-      the entry Module 07 defines, at the current price; write NOW instead of LIMIT in the block.
-   b. PENDING LIMIT — the thesis survives falsification (Module 01 confidence HIGH or MEDIUM), collection is grade
-      A or B, and Module 06 has a valid PDA in the DOL direction, but price has not yet returned to it or the
-      trigger has not printed (the case Module 07 used to deny as Conviction C): a LIMIT order inside that PDA, so
-      the return itself fills it.
-      - ENTRY: when several PDAs are stacked into one zone, use the one price reaches first (the nearest to price):
-        its FVG CE, OB open (mean threshold for a large OB) or breaker edge. Price often reacts at the first array
-        it meets, so a limit deep inside the zone is missed.
-      - STOP LOSS: beyond the far edge of that entry PDA plus the spread (Module 07.A rule 4: beyond the PDA, not
-        beyond the whole zone or the sweep); never on or just beyond another pool.
-   c. Anything else — a termination condition other than Conviction C, collection unconfirmed or grade C/D, no
-      valid PDA, an unresolved ILOS conflict, or no setup that passes 2 and 3 → NO TRADE.
-2. TARGETS — TP1 = the nearest untaken liquidity pool beyond the live price in the DOL direction, on any
-   timeframe (an M1 or M5 swing low / high counts); TP2 = the Current Draw on Liquidity (the ILOS STATE's active
-   target); TP3 = the Primary Liquidity Objective when it lies beyond TP2, otherwise the Next Objective
-   Post-Collection (omit the TP3 line when there is none). RR to TP2 at least 1:3 (Module 07.A rule 5: the DOL
-   gives 3:1 at the lowest valid target); TP1 may give less. Below 1:3 at TP2 → NO TRADE.
-3. FILL-FIRST — for a pending order, TP1 lies farther from the live price than the entry does
-   (|price − TP1| ≥ |entry − price|) and is not a pool price is trading at; otherwise price reaches TP1 before the
-   order fills. Then the next pool as TP1, or NO TRADE.
-4. CONVICTION — the Module 07.C rating (A / B / C), marked "pending" for 1b and "confirmed" for 1a.
-5. PRICES — the block holds numbers only, and with the connector every one of them is exact:
-   - levels: the candle highs / lows and the LEVELS section, to the cent;
-   - live price and spread: the Bid / Ask / Spread line in the get_market_data header (or get_prices);
-   - computed, never rounded: FVG CE and OB mean threshold = the middle of the exact edges; SL = the PDA edge + the
-     spread; RR from these numbers;
-   - never a price read off a screenshot axis, never "approx." or UNCONFIRMED in the block.
-   Only if the connector fails: read from the screenshots. The OHLC row at the top left of each chart is exact (it
-   belongs to that chart's newest candle); everything else is measured between the two nearest price-axis labels
-   and interpolated: label below + (label above − label below) × its share of the distance, never the axis label
-   itself.
-6. OUTPUT — exactly one of these two blocks and nothing before or after it: no header, no module report, no
-   narrative, no consistency log. OUTPUT INTEGRITY 12–14, rule 27 and PRE-OUTPUT SELF-CHECK 4 apply to this block
-   instead of the Module 08.C format; a halt still emits only the THESIS INTEGRITY FAILURE line.
-
-🎯 ILOS SETUP — [SYMBOL]
-[SELL/BUY] LIMIT : [price]
-ZONA       : [low] – [high] ([PDA, timeframe])
-STOP LOSS  : [price]
-TP1        : [price] ([pool])
-TP2        : [price] ([pool])
-TP3        : [price] ([pool])
-RR         : TP1 1:[x] · TP2 1:[y]
-CONVICTION : [A/B/C] ([pending / confirmed])
-PSE: [one line in Albanian: the trap and where the liquidity is being delivered]
-
-🎯 ILOS — [SYMBOL]: NO TRADE
-ARSYEJA  : [one line in Albanian]
+   PDH/PDL, PWH/PWL, the New York midnight open, the Asia / London / NY AM ranges, and for D1, H4, H1, M15 and M5 the
+   untouched swing highs (BSL) and lows (SSL), equal highs/lows (EQ×n), the open FVGs and the last liquidity events
+   (SWEEP = wick beyond a swing and close back inside; BREAK = close beyond it). Use them as the exact coordinates of
+   the pools, sweeps, structure breaks and FVGs the modules work with; the interpretation stays the modules' own.
+3. PRECISION — A price that comes from the connector is exact: write it to the cent, never "approx." or UNCONFIRMED
+   (ANTI-HALLUCINATION 9 covers only what the data does not show). For older history, e.g. a D1 / W1 structure older
+   than the default candles, call get_market_data again with more bars before calling it UNCONFIRMED.
+4. SCREENSHOTS — If the user attaches screenshots as well, use them for the visual read; every price and every level
+   still comes from the connector.
 
 ---
 
