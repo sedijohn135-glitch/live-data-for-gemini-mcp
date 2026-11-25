@@ -449,40 +449,50 @@ async def watch_setup(
     tp3: Annotated[float, Field(ge=0, description="TP3; 0 = none")] = 0.0,
     zone_type: Annotated[Literal["OB", "FVG", "breaker", "other"], Field(description="PDA type of the Entry Zone")] = "other",
     conviction: Annotated[Literal["A", "B", "C", ""], Field(description="Module 07.C conviction, if rated")] = "",
-    confirmed: Annotated[bool, Field(description="True when Zero Float is CONFIRMED and the user enters now: logged only, no Telegram")] = False,
+    confirmed: Annotated[bool, Field(description="True when Zero Float is CONFIRMED (Module 07 entry now)")] = False,
+    entry: Annotated[float, Field(ge=0, description="With confirmed=true: the Module 07 entry price")] = 0.0,
 ) -> str:
     """Only when the active skill says so (ILOS). confirmed=false is the PLAN while Zero Float waits for price: watch
     the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, once price has reached the
     zone and the lower timeframe confirms: a candle closes beyond the last swing in the trade direction (an LTF MSS;
     M5 for H1 and higher zones, M1 for M15/M5 zones). Nothing is sent if the stop level trades first, TP1 is reached
     before the zone, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan replaces the symbol's previous one.
-    confirmed=true is a Zero Float CONFIRMED entry the user takes now: nothing is sent. Both are followed silently for
-    the user's weekly report on Sunday evening."""
+    confirmed=true is a Zero Float CONFIRMED entry. The analysis took time, so the bot judges it at the live price:
+    still within a third of the stop distance from `entry` -> HYR TANI now at the live price; further away -> it waits,
+    like a plan, for price to come back into the zone and confirm again. Both are followed silently for the user's
+    weekly report on Sunday evening."""
     sell = side == "sell"
     tps = [tp1] + [t for t in (tp2, tp3) if t]
     chain = [stop_loss, zone_high, zone_low, *tps] if sell else [stop_loss, zone_low, zone_high, *tps]
     if not all(a > b if sell else a < b for a, b in zip(chain, chain[1:])):
         raise ValueError("a SELL needs stop_loss > zone_high > zone_low > tp1 > tp2 > tp3" if sell else
                          "a BUY needs stop_loss < zone_low < zone_high < tp1 < tp2 < tp3")
-    _, bid, ask = await quote(symbol)
+    digits, bid, ask = await quote(symbol)
     if not (bid and ask):
         raise ValueError(f"No live {symbol} quote yet (market closed?)")
     if bid <= tp1 if sell else bid >= tp1:
         raise ValueError(f"Bid {bid} is already beyond TP1 {tp1}: the move has gone, analyse again")
     if ask >= stop_loss if sell else bid <= stop_loss:
         raise ValueError(f"Price is already beyond the stop loss {stop_loss}: analyse again")
+    if entry and not (stop_loss > entry > tp1 if sell else stop_loss < entry < tp1):
+        raise ValueError("the entry must lie between the stop loss and TP1")
+    if (old := state["setups"].pop(symbol, None)) and (oe := journal_entry(old.get("journal"))) and oe["status"] == "waiting":
+        oe["status"] = "replaced"  # the newest ILOS answer for the symbol is the only one watched
     e = journal_add("confirmed" if confirmed else "plan", symbol, side, zone_tf=zone_timeframe, zone_type=zone_type,
                     conviction=conviction, sl=stop_loss, tps=tps, status="waiting")
-    if confirmed:
-        enter(e, bid if sell else ask, ask - bid, now_ms())
+    price = bid if sell else ask
+    if confirmed and (not entry or (entry - price if sell else price - entry) <= abs(stop_loss - entry) / 3):
+        enter(e, price, ask - bid, now_ms())  # still at the entry: go now, at the live price
         save()
-        return "CONFIRMED entry logged for the weekly report (no Telegram message)."
-    if (old := state["setups"].get(symbol)) and (oe := journal_entry(old.get("journal"))) and oe["status"] == "waiting":
-        oe["status"] = "replaced"
+        await send_hyr(symbol, side, price, stop_loss, tps, digits, "ILOS: CONFIRMED")
+        return f"HYR TANI sent to the user at the live price {price}."
     tf = CONFIRM_TF[zone_timeframe]
     state["setups"][symbol] = {"side": side, "zone_low": zone_low, "zone_high": zone_high, "confirm_tf": tf,
                                "sl": stop_loss, "tps": tps, "created": e["created"], "journal": e["id"]}
     save()
+    if confirmed:
+        return (f"Price {price} has already moved more than a third of the stop distance from the entry {entry}: no chase. "
+                f"The bot waits for price to come back into the zone and {tf} to confirm, then sends HYR TANI.")
     return (f"Plan saved: {side.upper()} {symbol}, zone {zone_low}-{zone_high}, SL {stop_loss}, TP {' / '.join(map(str, tps))}. "
             f"The user gets one Telegram message, HYR TANI, when price reaches the zone and {tf} confirms.")
 
@@ -500,6 +510,12 @@ async def log_no_trade(
                 checked=(now_ms() // 60_000 + 1) * 60_000)
     save()
     return "NO TRADE logged for the weekly report."
+
+
+async def send_hyr(symbol, side, price, sl, tps, digits, why):
+    num = lambda x: f"{x:.{digits}f}"  # noqa: E731
+    await telegram(f"🎯 HYR TANI — {side.upper()} {symbol}\nÇmimi: {num(price)}\nSL: {num(sl)}\n"
+                   + " · ".join(f"TP{i}: {num(t)}" for i, t in enumerate(tps, 1)) + f"\n({why})")
 
 
 def last_swing(bars, before, low):
@@ -543,10 +559,8 @@ async def check_setup(symbol, s, now):
         return "late"  # too late, or already invalid: stay silent
     s.update(entry=price, spread=ask - bid, entered=now)
     num = lambda x: f"{x:.{digits}f}"  # noqa: E731
-    await telegram(f"🎯 HYR TANI — {s['side'].upper()} {symbol}\nÇmimi: {num(price)}\nSL: {num(s['sl'])}\n"
-                   + " · ".join(f"TP{i}: {num(t)}" for i, t in enumerate(s["tps"], 1))
-                   + f"\n(zona {num(s['zone_low'])}–{num(s['zone_high'])} u prek; {tf} mbylli "
-                   f"{'nën' if sell else 'mbi'} {num(level)})")
+    await send_hyr(symbol, s["side"], price, s["sl"], s["tps"], digits,
+                   f"zona {num(s['zone_low'])}–{num(s['zone_high'])} u prek; {tf} mbylli {'nën' if sell else 'mbi'} {num(level)}")
     return "entered"
 
 

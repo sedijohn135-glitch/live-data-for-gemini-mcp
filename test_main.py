@@ -266,11 +266,20 @@ async def check_journal():
     assert plan["hits"][0] == start and plan["sl_hit"] == start + P1 and plan["status"] == "closed", plan
     assert round(main.r_at(plan, 0), 2) == 0.79 and main.r_at(plan, 1) == -1.0 and main.r_at(plan, 2) is None
 
-    fake.prices[2] = {"bid": 59200.0, "ask": 59205.0}  # a CONFIRMED entry: logged only, no Telegram
+    fake.prices[2] = {"bid": 59200.0, "ask": 59205.0}
+    # CONFIRMED, but the analysis took minutes: price ran 85 from the entry 59120, more than a third of the 120 stop
+    # distance -> no chase, it waits like a plan for the zone and a new confirmation
     n = len(sent)
-    await main.watch_setup("BTCUSD", "buy", 59100, 59190, "H1", 59000, 59400, confirmed=True)
+    reply = await main.watch_setup("BTCUSD", "buy", 59100, 59190, "H1", 59000, 59400, entry=59120, confirmed=True)
+    assert "no chase" in reply and len(sent) == n and main.state["setups"]["BTCUSD"]["confirm_tf"] == "M5"
+    waiting = main.state["journal"][-1]
+    # CONFIRMED still at the entry (5 away, stop 200): HYR TANI at once at the live Ask; it replaces the waiting one
+    await main.watch_setup("BTCUSD", "buy", 59100, 59190, "H1", 59000, 59400, entry=59200, confirmed=True)
     trade = main.state["journal"][-1]
-    assert len(sent) == n and trade["kind"] == "confirmed" and trade["entry"] == 59205.0 and "BTCUSD" not in main.state["setups"]
+    assert waiting["status"] == "replaced" and "BTCUSD" not in main.state["setups"]
+    assert len(sent) == n + 1 and sent[-1] == ("🎯 HYR TANI — BUY BTCUSD\nÇmimi: 59205.00\nSL: 59000.00\n"
+                                              "TP1: 59400.00\n(ILOS: CONFIRMED)"), sent[-1]
+    assert trade["kind"] == "confirmed" and trade["entry"] == 59205.0
     fake.data["M1"] = [(trade["checked"], 59200, 59210, 58990, 59000, 1)]
     await main.follow(trade, trade["checked"] + P1)
     assert trade["status"] == "closed" and main.r_at(trade, 0) == -1.0
@@ -282,7 +291,7 @@ async def check_journal():
     assert nt["status"] == "done" and nt["dol_hit"] == nt["checked"], nt  # the first candle reached the DOL
 
     text = main.week_report(main.state["journal"], t0, main.now_ms())
-    assert "Analiza: 3 · PLAN 1 · CONFIRMED 1 · NO TRADE 1" in text, text
+    assert "Analiza: 4 · PLAN 1 · CONFIRMED 2 · NO TRADE 1" in text, text
     assert "PLAN-et: HYR 1 · SL para hyrjes 0" in text, text
     assert "Hyrjet (2): TP1 1/2 · TP2 0/1 · SL para TP1 1 · ende hapur 0" in text, text
     assert "R me dalje te TP1: -0.2R · TP2: -1.0R" in text, text
@@ -299,7 +308,7 @@ async def check_journal():
     await main.weekly_report(due + 3_600_000)
     assert len(sent) == n and main.state["last_report"] == due
     await main.weekly_report(due + week + 60_000)
-    assert len(sent) == n + 1 and sent[-1].startswith("📊 ILOS — java") and "Analiza: 3" in sent[-1]
+    assert len(sent) == n + 1 and sent[-1].startswith("📊 ILOS — java") and "Analiza: 4" in sent[-1]
     await main.weekly_report(due + week + 120_000)
     assert len(sent) == n + 1  # not twice
     main.state["journal"] = []

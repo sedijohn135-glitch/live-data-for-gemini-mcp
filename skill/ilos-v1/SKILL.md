@@ -62,8 +62,9 @@ PAS DOL-it : [Next Objective Post-Collection]
 - SELL / BUY = the Delivery Structure (Bearish = SELL, Bullish = BUY). DOL = the Current Draw on Liquidity;
   OBJEKTIVI = the Primary Liquidity Objective (omit the line when it is the same level as the DOL).
 - ENTRY, STOP LOSS, TARGETS and RR appear only when ZERO FLOAT = CONFIRMED (Module 07 conviction A or B), with the
-  Module 07 values. When it is DENIED, omit those four lines, exactly as Module 08.C omits the ZERO FLOAT ENTRY
-  section, and write the denial reason in one line in Albanian.
+  Module 07 values, followed by the line "HYRJA      : vetëm me HYR TANI në Telegram (çmimi live)". When it is
+  DENIED, omit those lines, exactly as Module 08.C omits the ZERO FLOAT ENTRY section, and write the denial reason
+  in one line in Albanian.
 - One line per item, prices exact to the cent from the connector. A termination or halt message is printed as the
   architecture defines it, in one line.
 - PLAN: when ZERO FLOAT = DENIED only because price has not reached the Entry Zone or its LTF trigger has not printed
@@ -78,11 +79,14 @@ PAS DOL-it : [Next Objective Post-Collection]
   message, HYR TANI with SL and TP1–TP3, when price reaches the zone and the lower timeframe confirms (Module 07.B:
   an LTF MSS). If watch_setup refuses the numbers, correct them from the data and call it again. Never mention the
   call in the block.
-- JOURNAL (only for the user's weekly report; nothing is sent to the user): when ZERO FLOAT = CONFIRMED, also call
-  watch_setup(…, confirmed = true) with the Entry Zone, the Module 07 STOP LOSS, the TARGETS nearest first as tp1 /
-  tp2, zone_type and conviction. When the answer is DENIED without a PLAN, or a termination, call
-  log_no_trade(symbol, side = the direction of the DOL, dol = the DOL price; side = "none" when there is no
-  direction). Never mention these calls in the block.
+- CONFIRMED: also call watch_setup(…, entry = the Module 07 ENTRY, confirmed = true) with the Entry Zone, the
+  Module 07 STOP LOSS, the TARGETS nearest first as tp1 / tp2, zone_type and conviction. The analysis takes minutes,
+  so the bot checks the live price when you call: still near the entry -> it sends the user HYR TANI at the live
+  price; price already gone -> it waits for a retest of the zone and a new confirmation. The user enters only on
+  that message.
+- JOURNAL (only for the user's weekly report; nothing is sent): when the answer is DENIED without a PLAN, or a
+  termination, call log_no_trade(symbol, side = the direction of the DOL, dol = the DOL price; side = "none" when
+  there is no direction). Never mention these calls in the block.
 
 ---
 
