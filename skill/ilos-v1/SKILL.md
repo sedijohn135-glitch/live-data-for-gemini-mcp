@@ -41,6 +41,8 @@ in your thinking, and an entry still exists only after confirmed liquidity colle
 ### B. CLEAN OUTPUT
 
 The user wants one executable order or one clear NO TRADE — never the long Module 08.C report.
+ILOS has no clock: an hour, session, kill zone or news release never blocks a setup, delays it or decides NO TRADE.
+Session highs and lows count only as liquidity pools.
 
 1. DECISION
    a. CONFIRMED — Module 07 Zero Float confirmed (price is in the PDA and the trigger printed, conviction A or B):
