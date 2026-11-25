@@ -454,10 +454,10 @@ async def watch_setup(
     entry: Annotated[float, Field(ge=0, description="With confirmed=true: the Module 07 entry price")] = 0.0,
 ) -> str:
     """Only when the active skill says so (ILOS). confirmed=false is the PLAN while Zero Float waits for price: watch
-    the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, at ICT's entry: price
-    reaches the zone; an MSS forms INSIDE it (Module 07.B) on M1 (M5 for BTCUSD), a candle body closing beyond the last
-    swing before the reaction, with displacement that leaves a fair value gap; then price retraces into that gap
-    within 20 candles. No gap or no retracement, no trade. Nothing is sent either if the stop level trades first, TP1
+    the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, at ICT's entry, on M1 (M5
+    for BTCUSD): price reaches the zone's far half and sweeps a high (a low for a BUY) that formed inside it, the
+    inducement; an MSS or iFVG forms INSIDE the zone (Module 07.B) with displacement that leaves a fair value gap;
+    then price retraces into that gap within 20 candles. No gap or no retracement, no trade. Nothing is sent either if the stop level trades first, TP1
     is reached before the entry, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan replaces the symbol's
     previous one.
     confirmed=true is a Zero Float CONFIRMED entry. The analysis took time, so the bot judges it at the live price:
@@ -521,82 +521,92 @@ async def send_hyr(symbol, side, price, sl, tps, digits, why):
                    + " · ".join(f"TP{i}: {num(t)}" for i, t in enumerate(tps, 1)) + f"\n({why})")
 
 
-def last_swing(bars, before, low):
-    """The most recent ICT swing low (or high) before the reaction candle at index `before`: a candle whose low is
-    below the lows of the candles on both sides (three candles)."""
+def last_swing_low(bars, before):
+    """The most recent three-candle swing low before index `before`: a low under the lows on both sides."""
     for i in range(before - 1, 0, -1):
-        prev, mid, nxt = (b[3] if low else b[2] for b in bars[i - 1:i + 2])
-        if (mid < prev and mid < nxt) if low else (mid > prev and mid > nxt):
-            return mid
+        if bars[i][3] < bars[i - 1][3] and bars[i][3] < bars[i + 1][3]:
+            return bars[i][3]
     return None
 
 
-def fvg(bars, k, sell):
-    """The fair value gap candle k completes, as (near edge, far edge), or None. A SELL's gap lies between candle k's
-    high and the low two candles earlier; a retracement up reaches the near edge, candle k's high, first."""
-    if sell:
-        return (bars[k][2], bars[k - 2][3]) if bars[k][2] < bars[k - 2][3] else None
-    return (bars[k][3], bars[k - 2][2]) if bars[k][3] > bars[k - 2][2] else None
+def bearish_fvg(bars, k):
+    """The gap candle k completes under the low two candles earlier, as (near edge, far edge), or None."""
+    return (bars[k][2], bars[k - 2][3]) if bars[k][2] < bars[k - 2][3] else None
 
 
 async def check_setup(symbol, s, now):
     """One look at a waiting ILOS plan -> None while it waits, else how it ended: 'entered' (HYR TANI sent), or
-    silently 'failed_sl', 'missed_tp1', 'late' or 'expired'. ICT's entry, on the trigger timeframe:
-    1. price touches the zone and makes its reaction extreme;
-    2. MSS: a candle body closes beyond the last three-candle swing before that extreme, and the swing lies inside
-       the zone (ILOS Module 07.B: the trigger forms within the PDA);
-    3. displacement: the breaking leg leaves a fair value gap, completed at most one candle after the break
+    silently 'failed_sl', 'missed_tp1', 'late' or 'expired'. Written for a SELL; a BUY reads its candles upside
+    down. On the trigger timeframe (the deep research and the user's own entries):
+    1. the reaction high: price touches the zone, reaches its upper half (premium: at or above its 50%) and sweeps
+       a swing high that formed inside the zone after the touch, the inducement (IDM) where early sellers put
+       their stops. The first high in the zone is the trap, not the entry;
+    2. the trigger, inside the zone (ILOS Module 07.B): a candle body closes below the last swing low before the
+       reaction high (MSS) or below the last bullish fair value gap of the run into it (iFVG), whichever first;
+    3. displacement: that leg leaves a bearish fair value gap, completed at most one candle after the close
        (no FVG, no trade);
-    4. entry: price retraces into that gap within RETRACE_BARS candles; HYR TANI goes out then, at the live price.
-    No retracement, or a body close through the gap, and this trigger is void; a new reaction extreme starts over."""
+    4. the entry: price retraces into that gap within RETRACE_BARS candles; HYR TANI goes out then, at the live
+       price. No retracement, or a body close through the gap, and this trigger is void; a new high starts over."""
     sell, tf = s["side"] == "sell", TRIGGER_TF[symbol]
-    period = PERIOD_MIN[tf] * 60_000
+    f, period = (1 if sell else -1), PERIOD_MIN[tf] * 60_000
     if now - s["created"] > s.get("hours", 24) * 3_600_000:  # plans saved before "hours" existed were H1+ zones
         return "expired"
     bars = await ct.bars(symbol, tf, (now - s["created"]) // period + 20)
+    if not sell:
+        bars = [(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in bars]
+    low, high = sorted((f * s["zone_low"], f * s["zone_high"]))
+    sl, tp1 = f * s["sl"], f * s["tps"][0]
     first = next((x for x, b in enumerate(bars) if b[0] + period > s["created"]), None)  # the plan's own candles
     if first is None:
         return None
     life = bars[first:]
-    if any(b[2] >= s["sl"] if sell else b[3] <= s["sl"] for b in life):
+    if any(b[2] >= sl for b in life):
         return "failed_sl"  # the stop level traded before any entry
-    if any(b[3] <= s["tps"][0] if sell else b[2] >= s["tps"][0] for b in life):
+    if any(b[3] <= tp1 for b in life):
         return "missed_tp1"  # TP1 came before the entry: the move went without us
-    touch = next((x for x in range(first, len(bars))
-                  if (bars[x][2] >= s["zone_low"] if sell else bars[x][3] <= s["zone_high"])), None)
+    touch = next((x for x in range(first, len(bars)) if bars[x][2] >= low), None)
     if touch is None:
         return None
-    peak = max(range(touch, len(bars)), key=lambda x: bars[x][2] if sell else -bars[x][3])  # the reaction extreme
-    level = last_swing(bars, peak, sell)  # SELL: the last swing low before the reaction high
-    if level is None or (level < s["zone_low"] if sell else level > s["zone_high"]):
-        return None  # no structure inside the zone (yet): a break outside it is not the trigger
-    # ponytail: only the structure before the reaction extreme counts; a lower high after a void trigger is not
-    # re-read, so the plan then waits for a new extreme
+    peak = max(range(touch, len(bars)), key=lambda x: bars[x][2])  # the reaction high
+    if bars[peak][2] < (low + high) / 2:
+        return None  # not yet in the premium half of the zone
+    idm = max((bars[i][2] for i in range(max(touch, 1), peak)
+               if bars[i][2] >= low and bars[i - 1][2] < bars[i][2] > bars[i + 1][2]), default=None)
+    if idm is None:
+        return None  # nothing swept inside the zone: the first high there traps the early sellers
+    mss = last_swing_low(bars, peak)
+    ups = [x for x in range(max(touch, 2), min(peak + 2, len(bars))) if bars[x][3] > bars[x - 2][2]]
+    ifvg = bars[ups[-1] - 2][2] if ups else None  # the lower edge of the run's last bullish gap
+    lines = [(v, name) for v, name in ((mss, "MSS"), (ifvg, "iFVG")) if v is not None and v >= low]
+    if not lines:
+        return None  # no structure inside the zone (yet)
+    line, name = max(lines)  # the one a falling close crosses first
     done = lambda x: x < len(bars) and bars[x][0] + period <= now  # noqa: E731
-    brk = next((x for x in range(peak + 1, len(bars)) if done(x) and (bars[x][4] < level if sell else bars[x][4] > level)), None)
+    brk = next((x for x in range(peak + 1, len(bars)) if done(x) and bars[x][4] < line), None)
     if brk is None:
         return None
     gap = None
     for k in (brk + 1, brk, brk - 1):  # the gap the breaking leg left, the most recent first
-        if k >= peak + 2 and done(k) and (gap := fvg(bars, k, sell)):
+        if k >= peak + 2 and done(k) and (gap := bearish_fvg(bars, k)):
             break
     if gap is None:
         return None  # no gap yet, or none at all: a break without displacement is no trigger
     near, far = gap
-    if any(done(x) and (bars[x][4] > far if sell else bars[x][4] < far) for x in range(k + 1, len(bars))):
+    if any(done(x) and bars[x][4] > far for x in range(k + 1, len(bars))):
         return None  # a body closed through the gap: this trigger failed
     if now - (bars[max(brk, k)][0] + period) > RETRACE_BARS * period:
         return None  # no retracement in time: do not chase
     digits, bid, ask = await quote(symbol)
-    price, tp1 = (bid if sell else ask), s["tps"][0]
-    if not price or (price < near if sell else price > near):
+    price = bid if sell else ask
+    if not price or f * price < near:
         return None  # waiting for the retracement into the gap
-    if (price <= tp1 if sell else price >= tp1) or (price >= s["sl"] if sell else price <= s["sl"]):
+    if f * price <= tp1 or f * price >= sl:
         return "late"  # already invalid: stay silent
     s.update(entry=price, spread=ask - bid, entered=now)
-    num = lambda x: f"{x:.{digits}f}"  # noqa: E731
+    num = lambda x: f"{f * x:.{digits}f}"  # noqa: E731
+    edges = "–".join(sorted((num(near), num(far)), key=float))
     await send_hyr(symbol, s["side"], price, s["sl"], s["tps"], digits,
-                   f"{tf}: MSS {'nën' if sell else 'mbi'} {num(level)} brenda zonës, FVG {num(min(gap))}–{num(max(gap))}")
+                   f"{tf}: IDM {num(idm)} u fshi · {name} {'nën' if sell else 'mbi'} {num(line)} · FVG {edges}")
     return "entered"
 
 
