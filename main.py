@@ -46,8 +46,8 @@ BUILT = {"H4": 4, "D1": 24, "W1": 7 * 24, "MN1": 31 * 24}  # built from H1 -> ho
 LEVEL_TFS = ("W1", "D1", "H4", "H1", "M15", "M5")  # timeframes that get computed liquidity levels
 PLAN_HOURS = {"W1": 24, "D1": 24, "H4": 24, "H1": 24, "M15": 6, "M5": 6}  # how long a plan waits for its entry, by zone
 TRIGGER_TF = {"XAUUSD": "M1", "BTCUSD": "M5"}  # entry trigger timeframe; BTC's M1 is too noisy (deep research)
-RETRACE_BARS = 20  # trigger candles the retracement into the FVG may take; later would be chasing
 WICK_SHARE = 0.4  # a rejection candle's wick against the trade, as a share of its range (the user's 20:22 had 0.45)
+ORIGIN_BARS = 1000  # M5 candles (~3.5 days) searched for the fresh supply / demand that refines a zone
 SESSIONS = (("Asia 20:00–00:00", 3, 7), ("London 02:00–05:00", 9, 12), ("NY AM 07:00–10:00", 14, 17))  # h after 17:00 NY
 LEVELS_HEADER = """## LEVELS — computed exactly from the candles above: use these prices as they are
 Swing = a candle whose high (low) is beyond the 2 candles before and after it. Untouched = no later candle traded
@@ -455,12 +455,11 @@ async def watch_setup(
     entry: Annotated[float, Field(ge=0, description="With confirmed=true: the Module 07 entry price")] = 0.0,
 ) -> str:
     """Only when the active skill says so (ILOS). confirmed=false is the PLAN while Zero Float waits for price: watch
-    the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, at ICT's entry, on M1 (M5
-    for BTCUSD): price reaches the zone's far half and sweeps a high (a low for a BUY) that formed inside it, the
-    inducement; an MSS or iFVG forms INSIDE the zone (Module 07.B) with displacement that leaves a fair value gap;
-    then, within 20 candles, price retraces into that gap and a candle rejects it with a wick. HYR TANI carries the
-    trade's own SL just beyond that wick and TP1 at the low (high) the retracement started from, then the plan's
-    targets; the plan's stop loss only voids the plan before the entry. No gap or no rejection, no trade. Nothing is sent either if the stop level trades first, TP1
+    the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, at the refined entry: the
+    bot finds the fresh M5 supply (demand for a BUY) inside the zone, untouched when the plan was made, and waits
+    for an M1 candle (M5 for BTCUSD) to reject it with a wick and close back inside it. HYR TANI carries the trade's
+    own SL just beyond that wick and TP1 at the last swing, then the plan's targets. The plan fails only when an M5
+    candle closes beyond its stop loss (a wick beyond the zone is a sweep). Nothing is sent either if the stop level trades first, TP1
     is reached before the entry, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan replaces the symbol's
     previous one.
     confirmed=true is a Zero Float CONFIRMED entry. The analysis took time, so the bot judges it at the live price:
@@ -492,7 +491,8 @@ async def watch_setup(
         save()
         await send_hyr(symbol, side, price, stop_loss, tps, digits, "ILOS: CONFIRMED")
         return f"HYR TANI sent to the user at the live price {price}."
-    state["setups"][symbol] = {"side": side, "zone_low": zone_low, "zone_high": zone_high, "hours": PLAN_HOURS[zone_timeframe],
+    state["setups"][symbol] = {"side": side, "zone_low": zone_low, "zone_high": zone_high, "zone_tf": zone_timeframe,
+                               "hours": PLAN_HOURS[zone_timeframe],
                                "sl": stop_loss, "tps": tps, "created": e["created"], "journal": e["id"]}
     save()
     if confirmed:
@@ -532,94 +532,76 @@ def last_swing_low(bars, before):
     return None
 
 
-def bearish_fvg(bars, k):
-    """The gap candle k completes under the low two candles earlier, as (near edge, far edge), or None."""
-    return (bars[k][2], bars[k - 2][3]) if bars[k][2] < bars[k - 2][3] else None
+def origins(bars):
+    """Supply origins, as (bottom, top, index of the candle that completed the gap): for each bearish fair value
+    gap, from its far edge (the low of the candle before the displacement) up to the swing high the leg started
+    from. That is where the sellers were, the drop-base-drop base or order block above the imbalance."""
+    out = []
+    for k in range(2, len(bars)):
+        if bars[k][2] < bars[k - 2][3]:
+            for i in range(k - 2, 0, -1):
+                if bars[i][2] > bars[i - 1][2] and bars[i][2] > bars[i + 1][2]:
+                    if bars[i][2] > bars[k - 2][3]:
+                        out.append((bars[k - 2][3], bars[i][2], k))
+                    break
+    return out
 
 
 async def check_setup(symbol, s, now):
     """One look at a waiting ILOS plan -> None while it waits, else how it ended: 'entered' (HYR TANI sent), or
-    silently 'failed_sl', 'missed_tp1' or 'expired'. Written for a SELL; a BUY reads its candles upside down. On
-    the trigger timeframe (the deep research and the user's own entries):
-    1. the reaction high: price touches the zone, reaches its upper half (premium: at or above its 50%) and sweeps
-       a swing high that formed inside the zone after the touch, the inducement (IDM) where early sellers put
-       their stops. The first high in the zone is the trap, not the entry;
-    2. the trigger, inside the zone (ILOS Module 07.B): a candle body closes below the last swing low before the
-       reaction high (MSS) or below the last bullish fair value gap of the run into it (iFVG), whichever first;
-    3. displacement: that leg leaves a bearish fair value gap, completed at most one candle after the close
-       (no FVG, no trade);
-    4. the entry: within RETRACE_BARS candles price retraces into that gap and a candle rejects it: its wick
-       reaches the gap, a WICK_SHARE of its range is upper wick, and it closes no higher than the gap's top. HYR TANI
-       goes out when it closes, at the live price: SL just beyond the wick, TP1 the low the retracement started
-       from, then the plan's targets beyond it. A touch without a wick is no entry; no rejection in time, or a
-       body close through the gap, voids the trigger, and a new high starts over."""
+    silently 'failed_sl', 'missed_tp1' or 'expired'. Written for a SELL; a BUY reads its candles upside down.
+    The user's entry: a big zone is refined to the fresh supply inside it, and the entry is a wick rejection there.
+    1. refined levels: the M5 supply origins (see origins) whose bottom lies in the zone and that price had not
+       touched since they formed, when ILOS made the plan; an M15/M5 zone is also its own level;
+    2. the entry: a closed trigger candle (M1; M5 for BTCUSD) reaches a level, a WICK_SHARE of its range is upper
+       wick, and it closes back inside the level, never above it before. HYR TANI goes out at the live price, with
+       the trade's own SL just beyond the wick and TP1 at the last swing low, then the plan's targets beyond it;
+    3. the plan fails only when an M5 body closes beyond its stop loss: a wick beyond the zone is a sweep."""
     sell, tf = s["side"] == "sell", TRIGGER_TF[symbol]
-    f, period = (1 if sell else -1), PERIOD_MIN[tf] * 60_000
-    if now - s["created"] > s.get("hours", 24) * 3_600_000:  # plans saved before "hours" existed were H1+ zones
+    f, period, p5 = (1 if sell else -1), PERIOD_MIN[tf] * 60_000, PERIOD_MIN["M5"] * 60_000
+    created = s["created"]
+    if now - created > s.get("hours", 24) * 3_600_000:  # plans saved before "hours" existed were H1+ zones
         return "expired"
-    bars = await ct.bars(symbol, tf, (now - s["created"]) // period + 20)
+    m5 = await ct.bars(symbol, "M5", ORIGIN_BARS)
+    bars = await ct.bars(symbol, tf, (now - created) // period + 20)
     if not sell:
-        bars = [(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in bars]
+        m5, bars = ([(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in rows] for rows in (m5, bars))
     low, high = sorted((f * s["zone_low"], f * s["zone_high"]))
-    sl, tp1 = f * s["sl"], f * s["tps"][0]  # the plan's stop and TP1 void it before any entry
-    first = next((x for x, b in enumerate(bars) if b[0] + period > s["created"]), None)  # the plan's own candles
-    if first is None:
-        return None
-    life = bars[first:]
-    if any(b[2] >= sl for b in life):
-        return "failed_sl"  # the stop level traded before any entry
-    if any(b[3] <= tp1 for b in life):
+    sl, tp1 = f * s["sl"], f * s["tps"][0]
+    if any(b[0] >= created and b[0] + p5 <= now and b[4] >= sl for b in m5):
+        return "failed_sl"  # a body closed beyond the stop: the zone failed
+    if any(b[3] <= tp1 for b in bars if b[0] + period > created):
         return "missed_tp1"  # TP1 came before the entry: the move went without us
-    touch = next((x for x in range(first, len(bars)) if bars[x][2] >= low), None)
-    if touch is None:
+    before = [b for b in m5 if b[0] + p5 <= created]  # the structure there when ILOS made the plan
+    levels = [(bot, top, "M5") for bot, top, k in origins(before)
+              if low <= bot <= high and not any(b[2] >= bot for b in before[k + 1:])]
+    if s.get("zone_tf") in ("M15", "M5"):
+        levels.append((low, high, s["zone_tf"]))
+    mine = [x for x in range(len(bars)) if bars[x][0] >= created and bars[x][0] + period <= now]
+    if not mine:
         return None
-    peak = max(range(touch, len(bars)), key=lambda x: bars[x][2])  # the reaction high
-    if bars[peak][2] < (low + high) / 2:
-        return None  # not yet in the premium half of the zone
-    idm = max((bars[i][2] for i in range(max(touch, 1), peak)
-               if bars[i][2] >= low and bars[i - 1][2] < bars[i][2] > bars[i + 1][2]), default=None)
-    if idm is None:
-        return None  # nothing swept inside the zone: the first high there traps the early sellers
-    mss = last_swing_low(bars, peak)
-    ups = [x for x in range(max(touch, 2), min(peak + 2, len(bars))) if bars[x][3] > bars[x - 2][2]]
-    ifvg = bars[ups[-1] - 2][2] if ups else None  # the lower edge of the run's last bullish gap
-    lines = [(v, name) for v, name in ((mss, "MSS"), (ifvg, "iFVG")) if v is not None and v >= low]
-    if not lines:
-        return None  # no structure inside the zone (yet)
-    line, name = max(lines)  # the one a falling close crosses first
-    done = lambda x: x < len(bars) and bars[x][0] + period <= now  # noqa: E731
-    brk = next((x for x in range(peak + 1, len(bars)) if done(x) and bars[x][4] < line), None)
-    if brk is None:
-        return None
-    gap = None
-    for k in (brk + 1, brk, brk - 1):  # the gap the breaking leg left, the most recent first
-        if k >= peak + 2 and done(k) and (gap := bearish_fvg(bars, k)):
-            break
-    if gap is None:
-        return None  # no gap yet, or none at all: a break without displacement is no trigger
-    near, far = gap
-    if any(done(x) and bars[x][4] > far for x in range(k + 1, len(bars))):
-        return None  # a body closed through the gap: this trigger failed
-    trig, last = max(brk, k), max(x for x in range(len(bars)) if done(x))
-    if last <= trig or last - trig > RETRACE_BARS:
-        return None  # waiting for the retracement, or it took too long: do not chase
-    _, o, h, lo, c, _ = bars[last]
-    if not (h >= near and c <= far and h - max(o, c) >= WICK_SHARE * (h - lo) > 0):
-        return None  # the newest closed candle is no rejection of the gap
+    j = mine[-1]  # the newest closed candle
+    _, o, h, lo, c, _ = bars[j]
+    if not h - max(o, c) >= WICK_SHARE * (h - lo) > 0:
+        return None  # no rejection wick
+    level = next(((bot, top, src) for bot, top, src in levels
+                  if h >= bot and bot <= c <= top and not any(bars[x][4] > top for x in mine[:-1])), None)
+    if level is None:
+        return None  # the wick is not in a fresh level, or the candle closed outside it
     digits, bid, ask = await quote(symbol)
     price = bid if sell else ask
     stop = h + ask - bid  # the Ask reaches it when the Bid passes the wick again
-    target = min(b[3] for b in bars[brk:last + 1])  # the low the retracement started from
-    if not price or not target < f * price < stop:
-        return None  # already through the wick or down at TP1: wait for the next setup
+    target = last_swing_low(bars, j)
+    if not price or target is None or not target < f * price < stop:
+        return None  # already through the wick or down at TP1: wait for the next rejection
     beyond = [f * x for x in s["tps"] if f * x < target]  # the plan's targets past TP1
     s.update(entry=price, spread=ask - bid, entered=now, sl=round(f * stop, digits),
              tps=[round(f * t, digits) for t in [target, *beyond]])
     num = lambda x: f"{f * x:.{digits}f}"  # noqa: E731
-    edges = "–".join(sorted((num(near), num(far)), key=float))
-    await send_hyr(symbol, s["side"], price, s["sl"], s["tps"], digits,
-                   f"{tf}: IDM {num(idm)} u fshi · {name} {'nën' if sell else 'mbi'} {num(line)} · FVG {edges}"
-                   f" · wick {num(h)}")
+    bot, top, src = level
+    edges = "–".join(sorted((num(bot), num(top)), key=float))
+    where = f"{'supply' if sell else 'demand'}-in e freskët {src} {edges}" if src == "M5" else f"zonën {src} {edges}"
+    await send_hyr(symbol, s["side"], price, s["sl"], s["tps"], digits, f"{tf}: wick {num(h)} në {where}")
     return "entered"
 
 
