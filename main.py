@@ -44,8 +44,7 @@ SYMBOLS = ("XAUUSD", "BTCUSD")
 DEFAULT_BARS = {"MN1": 12, "W1": 26, "D1": 40, "H4": 60, "H1": 72, "M30": 96, "M15": 96, "M5": 144, "M1": 90}
 BUILT = {"H4": 4, "D1": 24, "W1": 7 * 24, "MN1": 31 * 24}  # built from H1 -> hours in one candle (at most)
 LEVEL_TFS = ("W1", "D1", "H4", "H1", "M15", "M5")  # timeframes that get computed liquidity levels
-CONFIRM_TF = {"W1": "M5", "D1": "M5", "H4": "M5", "H1": "M5", "M15": "M1", "M5": "M1"}  # zone -> entry confirmation
-PLAN_HOURS = {"M5": 24, "M1": 6}  # how long a plan waits for its entry, by confirmation timeframe
+PLAN_HOURS = {"W1": 24, "D1": 24, "H4": 24, "H1": 24, "M15": 6, "M5": 6}  # how long a plan waits for its entry, by zone
 SESSIONS = (("Asia 20:00–00:00", 3, 7), ("London 02:00–05:00", 9, 12), ("NY AM 07:00–10:00", 14, 17))  # h after 17:00 NY
 LEVELS_HEADER = """## LEVELS — computed exactly from the candles above: use these prices as they are
 Swing = a candle whose high (low) is beyond the 2 candles before and after it. Untouched = no later candle traded
@@ -454,9 +453,10 @@ async def watch_setup(
 ) -> str:
     """Only when the active skill says so (ILOS). confirmed=false is the PLAN while Zero Float waits for price: watch
     the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, once price has reached the
-    zone and the lower timeframe confirms: a candle closes beyond the last swing in the trade direction (an LTF MSS;
-    M5 for H1 and higher zones, M1 for M15/M5 zones). Nothing is sent if the stop level trades first, TP1 is reached
-    before the zone, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan replaces the symbol's previous one.
+    zone and an M1 MSS forms INSIDE it (Module 07.B): the last M1 swing before the reaction lies within the zone and a
+    closed M1 candle breaks it. A break of structure outside the zone sends nothing. Nothing is sent either if the stop
+    level trades first, TP1 is reached before the zone, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan
+    replaces the symbol's previous one.
     confirmed=true is a Zero Float CONFIRMED entry. The analysis took time, so the bot judges it at the live price:
     still within a third of the stop distance from `entry` -> HYR TANI now at the live price; further away -> it waits,
     like a plan, for price to come back into the zone and confirm again. Both are followed silently for the user's
@@ -486,15 +486,14 @@ async def watch_setup(
         save()
         await send_hyr(symbol, side, price, stop_loss, tps, digits, "ILOS: CONFIRMED")
         return f"HYR TANI sent to the user at the live price {price}."
-    tf = CONFIRM_TF[zone_timeframe]
-    state["setups"][symbol] = {"side": side, "zone_low": zone_low, "zone_high": zone_high, "confirm_tf": tf,
+    state["setups"][symbol] = {"side": side, "zone_low": zone_low, "zone_high": zone_high, "hours": PLAN_HOURS[zone_timeframe],
                                "sl": stop_loss, "tps": tps, "created": e["created"], "journal": e["id"]}
     save()
     if confirmed:
         return (f"Price {price} has already moved more than a third of the stop distance from the entry {entry}: no chase. "
-                f"The bot waits for price to come back into the zone and {tf} to confirm, then sends HYR TANI.")
+                "The bot waits for price to come back into the zone and M1 to confirm inside it, then sends HYR TANI.")
     return (f"Plan saved: {side.upper()} {symbol}, zone {zone_low}-{zone_high}, SL {stop_loss}, TP {' / '.join(map(str, tps))}. "
-            f"The user gets one Telegram message, HYR TANI, when price reaches the zone and {tf} confirms.")
+            "The user gets one Telegram message, HYR TANI, when price reaches the zone and M1 confirms inside it.")
 
 
 @tool(annotations=WRITE)
@@ -531,12 +530,13 @@ def last_swing(bars, before, low):
 
 async def check_setup(symbol, s, now):
     """One look at a waiting ILOS plan -> None while it waits, else how it ended: 'entered' (HYR TANI sent), or
-    silently 'failed_sl', 'missed_tp1', 'late' or 'expired'."""
-    sell, tf = s["side"] == "sell", s["confirm_tf"]
-    period = PERIOD_MIN[tf] * 60_000
-    if now - s["created"] > PLAN_HOURS[tf] * 3_600_000:
+    silently 'failed_sl', 'missed_tp1', 'late' or 'expired'. The trigger is an M1 MSS inside the zone (Module 07.B:
+    the trigger forms within the PDA): the last M1 swing before the reaction extreme lies in the zone, and a closed
+    M1 candle breaks it. On an H1+ zone the M5 swing is often below the zone, an entry in the middle of the move."""
+    sell, period = s["side"] == "sell", 60_000
+    if now - s["created"] > s.get("hours", 24) * 3_600_000:  # plans saved before "hours" existed were H1+ zones
         return "expired"
-    bars = await ct.bars(symbol, tf, PLAN_HOURS[tf] * 60 // PERIOD_MIN[tf] + 20)
+    bars = await ct.bars(symbol, "M1", (now - s["created"]) // period + 20)
     first = next((x for x, b in enumerate(bars) if b[0] + period > s["created"]), None)  # the plan's own candles
     if first is None:
         return None
@@ -549,12 +549,16 @@ async def check_setup(symbol, s, now):
         return "missed_tp1" if any(b[3] <= s["tps"][0] if sell else b[2] >= s["tps"][0] for b in life) else None
     peak = max(range(touch, len(bars)), key=lambda x: bars[x][2] if sell else -bars[x][3])  # the reaction point
     level = last_swing(bars, peak, sell)  # SELL: the last swing low before the reaction high
-    if level is None:
-        return None
+    if level is None or (level < s["zone_low"] if sell else level > s["zone_high"]):
+        return None  # no structure inside the zone (yet): a break outside it is not the trigger
+    # ponytail: only the structure before the highest reaction counts; a lower high after a drop out of the zone is
+    # not re-read, so such a plan stays silent
     confirmed = next((x for x in range(peak + 1, len(bars)) if bars[x][0] + period <= now
                       and (bars[x][4] < level if sell else bars[x][4] > level)), None)
     if confirmed is None:
         return None
+    if now - (bars[confirmed][0] + period) > 2 * period:
+        return "late"  # it confirmed while the bot was not looking: price has moved on
     digits, bid, ask = await quote(symbol)
     price, tp1 = (bid if sell else ask), s["tps"][0]
     if not price or (price <= tp1 if sell else price >= tp1) or (price >= s["sl"] if sell else price <= s["sl"]):
@@ -562,7 +566,7 @@ async def check_setup(symbol, s, now):
     s.update(entry=price, spread=ask - bid, entered=now)
     num = lambda x: f"{x:.{digits}f}"  # noqa: E731
     await send_hyr(symbol, s["side"], price, s["sl"], s["tps"], digits,
-                   f"zona {num(s['zone_low'])}–{num(s['zone_high'])} u prek; {tf} mbylli {'nën' if sell else 'mbi'} {num(level)}")
+                   f"zona {num(s['zone_low'])}–{num(s['zone_high'])} u prek; M1 mbylli {'nën' if sell else 'mbi'} {num(level)} brenda zonës")
     return "entered"
 
 
