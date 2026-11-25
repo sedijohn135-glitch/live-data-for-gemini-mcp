@@ -92,7 +92,6 @@ PSE: [one line in Albanian: the trap and where the liquidity is being delivered]
 
 🎯 ILOS — [SYMBOL]: NO TRADE
 ARSYEJA  : [one line in Albanian]
-RIFRESKO : [the level, close or time that reopens a setup]
 
 ---
 
