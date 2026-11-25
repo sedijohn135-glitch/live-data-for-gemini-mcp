@@ -703,8 +703,8 @@ async def step_plans(now):
 async def follow(e, now):
     """A logged trade (or a NO TRADE's DOL check, or a pending QM limit) over the M1 candles closed since its last
     look, with a Telegram message at each event: the limit filled (or cancelled after QM_LIMIT_HOURS), each TP (at
-    TP1 the stop moves to break-even), the stop, break-even. A candle that reaches both the stop and a TP counts the stop: the report
-    errs on the safe side."""
+    TP1 the stop moves to break-even), the stop, break-even. A candle that reaches both the stop and a TP counts
+    the stop: the report errs on the safe side."""
     start, sell = e["checked"], e["side"] == "sell"
     side, sym = e["side"].upper(), e["symbol"]
     if now - start >= 60_000:
