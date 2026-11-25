@@ -45,6 +45,8 @@ DEFAULT_BARS = {"MN1": 12, "W1": 26, "D1": 40, "H4": 60, "H1": 72, "M30": 96, "M
 BUILT = {"H4": 4, "D1": 24, "W1": 7 * 24, "MN1": 31 * 24}  # built from H1 -> hours in one candle (at most)
 LEVEL_TFS = ("W1", "D1", "H4", "H1", "M15", "M5")  # timeframes that get computed liquidity levels
 PLAN_HOURS = {"W1": 24, "D1": 24, "H4": 24, "H1": 24, "M15": 6, "M5": 6}  # how long a plan waits for its entry, by zone
+TRIGGER_TF = {"XAUUSD": "M1", "BTCUSD": "M5"}  # entry trigger timeframe; BTC's M1 is too noisy (deep research)
+RETRACE_BARS = 20  # trigger candles the retracement into the FVG may take; later would be chasing
 SESSIONS = (("Asia 20:00–00:00", 3, 7), ("London 02:00–05:00", 9, 12), ("NY AM 07:00–10:00", 14, 17))  # h after 17:00 NY
 LEVELS_HEADER = """## LEVELS — computed exactly from the candles above: use these prices as they are
 Swing = a candle whose high (low) is beyond the 2 candles before and after it. Untouched = no later candle traded
@@ -452,11 +454,12 @@ async def watch_setup(
     entry: Annotated[float, Field(ge=0, description="With confirmed=true: the Module 07 entry price")] = 0.0,
 ) -> str:
     """Only when the active skill says so (ILOS). confirmed=false is the PLAN while Zero Float waits for price: watch
-    the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, once price has reached the
-    zone and an M1 MSS forms INSIDE it (Module 07.B): the last M1 swing before the reaction lies within the zone and a
-    closed M1 candle breaks it. A break of structure outside the zone sends nothing. Nothing is sent either if the stop
-    level trades first, TP1 is reached before the zone, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan
-    replaces the symbol's previous one.
+    the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, at ICT's entry: price
+    reaches the zone; an MSS forms INSIDE it (Module 07.B) on M1 (M5 for BTCUSD), a candle body closing beyond the last
+    swing before the reaction, with displacement that leaves a fair value gap; then price retraces into that gap
+    within 20 candles. No gap or no retracement, no trade. Nothing is sent either if the stop level trades first, TP1
+    is reached before the entry, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan replaces the symbol's
+    previous one.
     confirmed=true is a Zero Float CONFIRMED entry. The analysis took time, so the bot judges it at the live price:
     still within a third of the stop distance from `entry` -> HYR TANI now at the live price; further away -> it waits,
     like a plan, for price to come back into the zone and confirm again. Both are followed silently for the user's
@@ -491,9 +494,10 @@ async def watch_setup(
     save()
     if confirmed:
         return (f"Price {price} has already moved more than a third of the stop distance from the entry {entry}: no chase. "
-                "The bot waits for price to come back into the zone and M1 to confirm inside it, then sends HYR TANI.")
+                "The bot waits for price to come back into the zone and confirm inside it, then sends HYR TANI.")
     return (f"Plan saved: {side.upper()} {symbol}, zone {zone_low}-{zone_high}, SL {stop_loss}, TP {' / '.join(map(str, tps))}. "
-            "The user gets one Telegram message, HYR TANI, when price reaches the zone and M1 confirms inside it.")
+            "The user gets one Telegram message, HYR TANI, when price reaches the zone, confirms inside it and retraces "
+            "into the fair value gap.")
 
 
 @tool(annotations=WRITE)
@@ -519,54 +523,80 @@ async def send_hyr(symbol, side, price, sl, tps, digits, why):
 
 def last_swing(bars, before, low):
     """The most recent ICT swing low (or high) before the reaction candle at index `before`: a candle whose low is
-    below the one before it and not above the one after it (three candles). The MSS that confirms an entry is a close
-    beyond it. Five-candle swings miss the higher lows of a steep run into the zone."""
+    below the lows of the candles on both sides (three candles)."""
     for i in range(before - 1, 0, -1):
         prev, mid, nxt = (b[3] if low else b[2] for b in bars[i - 1:i + 2])
-        if (mid < prev and mid <= nxt) if low else (mid > prev and mid >= nxt):
+        if (mid < prev and mid < nxt) if low else (mid > prev and mid > nxt):
             return mid
     return None
 
 
+def fvg(bars, k, sell):
+    """The fair value gap candle k completes, as (near edge, far edge), or None. A SELL's gap lies between candle k's
+    high and the low two candles earlier; a retracement up reaches the near edge, candle k's high, first."""
+    if sell:
+        return (bars[k][2], bars[k - 2][3]) if bars[k][2] < bars[k - 2][3] else None
+    return (bars[k][3], bars[k - 2][2]) if bars[k][3] > bars[k - 2][2] else None
+
+
 async def check_setup(symbol, s, now):
     """One look at a waiting ILOS plan -> None while it waits, else how it ended: 'entered' (HYR TANI sent), or
-    silently 'failed_sl', 'missed_tp1', 'late' or 'expired'. The trigger is an M1 MSS inside the zone (Module 07.B:
-    the trigger forms within the PDA): the last M1 swing before the reaction extreme lies in the zone, and a closed
-    M1 candle breaks it. On an H1+ zone the M5 swing is often below the zone, an entry in the middle of the move."""
-    sell, period = s["side"] == "sell", 60_000
+    silently 'failed_sl', 'missed_tp1', 'late' or 'expired'. ICT's entry, on the trigger timeframe:
+    1. price touches the zone and makes its reaction extreme;
+    2. MSS: a candle body closes beyond the last three-candle swing before that extreme, and the swing lies inside
+       the zone (ILOS Module 07.B: the trigger forms within the PDA);
+    3. displacement: the breaking leg leaves a fair value gap, completed at most one candle after the break
+       (no FVG, no trade);
+    4. entry: price retraces into that gap within RETRACE_BARS candles; HYR TANI goes out then, at the live price.
+    No retracement, or a body close through the gap, and this trigger is void; a new reaction extreme starts over."""
+    sell, tf = s["side"] == "sell", TRIGGER_TF[symbol]
+    period = PERIOD_MIN[tf] * 60_000
     if now - s["created"] > s.get("hours", 24) * 3_600_000:  # plans saved before "hours" existed were H1+ zones
         return "expired"
-    bars = await ct.bars(symbol, "M1", (now - s["created"]) // period + 20)
+    bars = await ct.bars(symbol, tf, (now - s["created"]) // period + 20)
     first = next((x for x, b in enumerate(bars) if b[0] + period > s["created"]), None)  # the plan's own candles
     if first is None:
         return None
     life = bars[first:]
     if any(b[2] >= s["sl"] if sell else b[3] <= s["sl"] for b in life):
-        return "failed_sl"  # the stop level traded before any confirmation
+        return "failed_sl"  # the stop level traded before any entry
+    if any(b[3] <= s["tps"][0] if sell else b[2] >= s["tps"][0] for b in life):
+        return "missed_tp1"  # TP1 came before the entry: the move went without us
     touch = next((x for x in range(first, len(bars))
                   if (bars[x][2] >= s["zone_low"] if sell else bars[x][3] <= s["zone_high"])), None)
-    if touch is None:  # still waiting for the zone, unless TP1 came first: the move went without us
-        return "missed_tp1" if any(b[3] <= s["tps"][0] if sell else b[2] >= s["tps"][0] for b in life) else None
-    peak = max(range(touch, len(bars)), key=lambda x: bars[x][2] if sell else -bars[x][3])  # the reaction point
+    if touch is None:
+        return None
+    peak = max(range(touch, len(bars)), key=lambda x: bars[x][2] if sell else -bars[x][3])  # the reaction extreme
     level = last_swing(bars, peak, sell)  # SELL: the last swing low before the reaction high
     if level is None or (level < s["zone_low"] if sell else level > s["zone_high"]):
         return None  # no structure inside the zone (yet): a break outside it is not the trigger
-    # ponytail: only the structure before the highest reaction counts; a lower high after a drop out of the zone is
-    # not re-read, so such a plan stays silent
-    confirmed = next((x for x in range(peak + 1, len(bars)) if bars[x][0] + period <= now
-                      and (bars[x][4] < level if sell else bars[x][4] > level)), None)
-    if confirmed is None:
+    # ponytail: only the structure before the reaction extreme counts; a lower high after a void trigger is not
+    # re-read, so the plan then waits for a new extreme
+    done = lambda x: x < len(bars) and bars[x][0] + period <= now  # noqa: E731
+    brk = next((x for x in range(peak + 1, len(bars)) if done(x) and (bars[x][4] < level if sell else bars[x][4] > level)), None)
+    if brk is None:
         return None
-    if now - (bars[confirmed][0] + period) > 2 * period:
-        return "late"  # it confirmed while the bot was not looking: price has moved on
+    gap = None
+    for k in (brk + 1, brk, brk - 1):  # the gap the breaking leg left, the most recent first
+        if k >= peak + 2 and done(k) and (gap := fvg(bars, k, sell)):
+            break
+    if gap is None:
+        return None  # no gap yet, or none at all: a break without displacement is no trigger
+    near, far = gap
+    if any(done(x) and (bars[x][4] > far if sell else bars[x][4] < far) for x in range(k + 1, len(bars))):
+        return None  # a body closed through the gap: this trigger failed
+    if now - (bars[max(brk, k)][0] + period) > RETRACE_BARS * period:
+        return None  # no retracement in time: do not chase
     digits, bid, ask = await quote(symbol)
     price, tp1 = (bid if sell else ask), s["tps"][0]
-    if not price or (price <= tp1 if sell else price >= tp1) or (price >= s["sl"] if sell else price <= s["sl"]):
-        return "late"  # too late, or already invalid: stay silent
+    if not price or (price < near if sell else price > near):
+        return None  # waiting for the retracement into the gap
+    if (price <= tp1 if sell else price >= tp1) or (price >= s["sl"] if sell else price <= s["sl"]):
+        return "late"  # already invalid: stay silent
     s.update(entry=price, spread=ask - bid, entered=now)
     num = lambda x: f"{x:.{digits}f}"  # noqa: E731
     await send_hyr(symbol, s["side"], price, s["sl"], s["tps"], digits,
-                   f"zona {num(s['zone_low'])}–{num(s['zone_high'])} u prek; M1 mbylli {'nën' if sell else 'mbi'} {num(level)} brenda zonës")
+                   f"{tf}: MSS {'nën' if sell else 'mbi'} {num(level)} brenda zonës, FVG {num(min(gap))}–{num(max(gap))}")
     return "entered"
 
 
