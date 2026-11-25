@@ -519,11 +519,13 @@ async def send_hyr(symbol, side, price, sl, tps, digits, why):
 
 
 def last_swing(bars, before, low):
-    """The most recent 5-bar swing low (or high) whose two right-hand candles come before index `before`."""
-    for i in range(before - 2, 1, -1):
-        near = [b[3] if low else b[2] for b in bars[i - 2:i + 3]]
-        if near[2] == (min(near) if low else max(near)) and near[2] not in near[:2]:
-            return near[2]
+    """The most recent ICT swing low (or high) before the reaction candle at index `before`: a candle whose low is
+    below the one before it and not above the one after it (three candles). The MSS that confirms an entry is a close
+    beyond it. Five-candle swings miss the higher lows of a steep run into the zone."""
+    for i in range(before - 1, 0, -1):
+        prev, mid, nxt = (b[3] if low else b[2] for b in bars[i - 1:i + 2])
+        if (mid < prev and mid <= nxt) if low else (mid > prev and mid >= nxt):
+            return mid
     return None
 
 
