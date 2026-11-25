@@ -264,18 +264,19 @@ async def check_plans():
     # first entry is the user's 20:22, the wick to 3555.08 in the fresh H1 supply 3552.65-3557.54; the bot's 19:35
     # entry and the user's trap at 19:49 are no longer entries. A plan on the H4 FVG 3568.78-3614.93: the first entry
     # is the user's 21:29, the wick to 3587.90 in the supply 3580.37-3588.73 left on 24 Nov, not the flushed H1
-    # supply at 21:13 or the touch at 21:27.
+    # supply at 21:13 or the touch at 21:27. TP2 is where the user takes profit before the bounce: the M5 bullish
+    # gap that holds a broken M30 resistance (3534.73-3539.61 with 3537.58; 3565.31-3566.95 with 3565.59).
     m1_open = {b[0]: b[1] for b in STORY["M1"]}
     for zone, sl, created, when, why in [
-            ((3520.50, 3585.76), 3585.81, "15:34", "19:23", "\nÇmimi: 3553.40\nSL: 3555.18\nTP1: 3545.14 · TP2: 3426.60"
-             " · TP3: 3311.58 · TP4: 3268.14\n(M1: wick 3555.08 në supply-in e freskët M5 3552.65–3557.54)"),
-            ((3568.78, 3614.93), 3614.98, "19:40", "20:30", "\nÇmimi: 3584.83\nSL: 3588.00\nTP1: 3575.21 · TP2: 3426.60"
-             " · TP3: 3311.58 · TP4: 3268.14\n(M1: wick 3587.90 në supply-in e freskët M5 3580.37–3588.73)")]:
+            ((3520.50, 3585.76), 3585.81, "15:34", "19:23", "\nÇmimi: 3553.40\nSL: 3555.18\nTP1: 3545.14 · TP2: 3539.61"
+             " · TP3: 3426.60 · TP4: 3311.58 · TP5: 3268.14\n(M1: wick 3555.08 në supply-in e freskët M5 3552.65–3557.54)"),
+            ((3568.78, 3614.93), 3614.98, "19:40", "20:30", "\nÇmimi: 3584.83\nSL: 3588.00\nTP1: 3575.21 · TP2: 3566.95"
+             " · TP3: 3426.60 · TP4: 3311.58 · TP5: 3268.14\n(M1: wick 3587.90 në supply-in e freskët M5 3580.37–3588.73)")]:
         start = int(datetime.fromisoformat(f"2026-11-25T{created}+00:00").timestamp() * 1000)
         s = {"side": "sell", "zone_low": zone[0], "zone_high": zone[1], "zone_tf": "H4", "hours": 24, "sl": sl,
              "tps": [3426.60, 3311.58, 3268.14], "created": start}
         for minute in sorted(t for t in m1_open if t > start):
-            for tf in ("M5", "M1"):
+            for tf in ("M30", "M5", "M1"):
                 fake.data[tf] = [(*b, 1) for b in STORY[tf] if b[0] < minute]
             fake.prices[1] = {"bid": m1_open[minute], "ask": round(m1_open[minute] + 0.1, 2)}
             if (out := await main.check_setup("XAUUSD", s, minute + 5_000)) is not None:

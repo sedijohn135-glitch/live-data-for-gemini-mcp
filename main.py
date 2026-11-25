@@ -547,6 +547,18 @@ def origins(bars):
     return out
 
 
+def confluence(m5, m30, below):
+    """The nearest support under `below`, in closed (SELL-oriented) candles: the top of an M5 bullish fair value
+    gap, not yet filled, that holds an M30 resistance price has since closed above (resistance became support,
+    RBS). Price reacts there, so a TP sits there, before the move turns against the trade."""
+    rbs = [m30[i][2] for i in range(1, len(m30) - 1)
+           if m30[i - 1][2] < m30[i][2] > m30[i + 1][2] and any(b[4] > m30[i][2] for b in m30[i + 1:])]
+    tops = [m5[k][3] for k in range(2, len(m5))
+            if m5[k - 2][2] < m5[k][3] < below and not any(b[3] <= m5[k - 2][2] for b in m5[k + 1:])
+            and any(m5[k - 2][2] <= r <= m5[k][3] for r in rbs)]
+    return max(tops, default=None)
+
+
 async def check_setup(symbol, s, now):
     """One look at a waiting ILOS plan -> None while it waits, else how it ended: 'entered' (HYR TANI sent), or
     silently 'failed_sl', 'missed_tp1' or 'expired'. Written for a SELL; a BUY reads its candles upside down.
@@ -555,7 +567,8 @@ async def check_setup(symbol, s, now):
        touched since they formed, when ILOS made the plan; an M15/M5 zone is also its own level;
     2. the entry: a closed trigger candle (M1; M5 for BTCUSD) reaches a level, a WICK_SHARE of its range is upper
        wick, and it closes back inside the level, never above it before. HYR TANI goes out at the live price, with
-       the trade's own SL just beyond the wick and TP1 at the last swing low, then the plan's targets beyond it;
+       the trade's own SL just beyond the wick; its targets, nearest first: the last swing low, the support where
+       an M5 bullish gap holds an M30 resistance turned support (see confluence), then the plan's targets;
     3. the plan fails only when an M5 body closes beyond its stop loss: a wick beyond the zone is a sweep."""
     sell, tf = s["side"] == "sell", TRIGGER_TF[symbol]
     f, period, p5 = (1 if sell else -1), PERIOD_MIN[tf] * 60_000, PERIOD_MIN["M5"] * 60_000
@@ -594,9 +607,15 @@ async def check_setup(symbol, s, now):
     target = last_swing_low(bars, j)
     if not price or target is None or not target < f * price < stop:
         return None  # already through the wick or down at TP1: wait for the next rejection
-    beyond = [f * x for x in s["tps"] if f * x < target]  # the plan's targets past TP1
+    m30 = await ct.bars(symbol, "M30", 200)  # ~4 days of resistances that became support
+    p30 = PERIOD_MIN["M30"] * 60_000
+    if not sell:
+        m30 = [(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in m30]
+    support = confluence([b for b in m5 if b[0] + p5 <= now], [b for b in m30 if b[0] + p30 <= now], f * price)
+    near = sorted({target, support} - {None}, reverse=True)
+    beyond = [f * x for x in s["tps"] if f * x < near[-1]]  # the plan's targets past those
     s.update(entry=price, spread=ask - bid, entered=now, sl=round(f * stop, digits),
-             tps=[round(f * t, digits) for t in [target, *beyond]])
+             tps=[round(f * t, digits) for t in [*near, *beyond]])
     num = lambda x: f"{f * x:.{digits}f}"  # noqa: E731
     bot, top, src = level
     edges = "–".join(sorted((num(bot), num(top)), key=float))
