@@ -42,7 +42,7 @@ termination condition and the Module 08.C output format below stay exactly as wr
 Added by the user: instead of the long Module 08.C report, the user reads a short, exact copy of it. This changes
 only what is shown. Modules 01–08 run exactly as written — every decision, the Zero Float rules of Module 07, the
 Module 08.B review — and every line below copies a value the Module 08.C report would contain: nothing is added,
-re-decided or computed differently. For the user-facing answer it replaces OUTPUT INTEGRITY 12–14 and rule 27; print
+re-decided or computed differently, except the PLAN lines (the user's Telegram entry alert, last rule below). For the user-facing answer it replaces OUTPUT INTEGRITY 12–14 and rule 27; print
 only this block, nothing before or after it:
 
 🎯 ILOS — [SYMBOL] · [SELL / BUY]
@@ -66,6 +66,18 @@ PAS DOL-it : [Next Objective Post-Collection]
   section, and write the denial reason in one line in Albanian.
 - One line per item, prices exact to the cent from the connector. A termination or halt message is printed as the
   architecture defines it, in one line.
+- PLAN: when ZERO FLOAT = DENIED only because price has not reached the Entry Zone or its LTF trigger has not printed
+  (the thesis, the collection and the Entry Zone stand), print these lines in place of ENTRY … RR:
+  PLANI      : HYR kur boti konfirmon në zonë (Telegram)
+  STOP LOSS  : [the Entry Zone's far edge + the spread — Module 07.A rule 4: beyond the PDA]
+  TP1        : [the nearest untaken pool beyond the live price in the DOL direction] — [pool]
+  TP2        : [the next pool] — [pool]
+  TP3        : [the DOL] — [pool]
+  (omit TP2 / TP3 when there is none), and call watch_setup(symbol, side, zone_low, zone_high, zone_timeframe,
+  stop_loss, tp1, tp2, tp3) with exactly these numbers. The bot watches the zone and sends the user one Telegram
+  message, HYR TANI with SL and TP1–TP3, when price reaches the zone and the lower timeframe confirms (Module 07.B:
+  an LTF MSS). If watch_setup refuses the numbers, correct them from the data and call it again. Never mention the
+  call in the block.
 
 ---
 

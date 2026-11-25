@@ -1,13 +1,16 @@
 """Universal live prices: an MCP server that gives Gemini (or any MCP client, with any trading skill or prompt)
 the exact IC Markets quotes and candles of XAUUSD and BTCUSD, read live from the user's cTrader account, with the
-liquidity levels computed exactly from those candles. Read only: it never trades, stores or sends anything."""
+liquidity levels computed exactly from those candles. It never trades. Its one other job: watch an ILOS plan's entry
+zone and send the user a single Telegram message, HYR TANI with SL and TPs, when the entry confirms."""
 import asyncio
 import functools
+import hashlib
 import json
 import logging
 import os
 import re
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal
@@ -39,6 +42,8 @@ SYMBOLS = ("XAUUSD", "BTCUSD")
 DEFAULT_BARS = {"MN1": 12, "W1": 26, "D1": 40, "H4": 60, "H1": 72, "M30": 96, "M15": 96, "M5": 144, "M1": 90}
 BUILT = {"H4": 4, "D1": 24, "W1": 7 * 24, "MN1": 31 * 24}  # built from H1 -> hours in one candle (at most)
 LEVEL_TFS = ("W1", "D1", "H4", "H1", "M15", "M5")  # timeframes that get computed liquidity levels
+CONFIRM_TF = {"W1": "M5", "D1": "M5", "H4": "M5", "H1": "M5", "M15": "M1", "M5": "M1"}  # zone -> entry confirmation
+PLAN_HOURS = {"M5": 24, "M1": 6}  # how long a plan waits for its entry, by confirmation timeframe
 SESSIONS = (("Asia 20:00–00:00", 3, 7), ("London 02:00–05:00", 9, 12), ("NY AM 07:00–10:00", 14, 17))  # h after 17:00 NY
 LEVELS_HEADER = """## LEVELS — computed exactly from the candles above: use these prices as they are
 Swing = a candle whose high (low) is beyond the 2 candles before and after it. Untouched = no later candle traded
@@ -61,7 +66,8 @@ def load_state():
         return {}
 
 
-state = {k: v for k, v in load_state().items() if k == "ctrader_tokens"}  # only the rotated cTrader tokens are kept
+state = {k: v for k, v in load_state().items() if k in ("ctrader_tokens", "setups", "telegram_checked")}
+state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
 
 
 def save():
@@ -85,6 +91,26 @@ def store_tokens(tokens):  # cTrader invalidates the old refresh token, so the n
 
 ct = CTrader(env("CTRADER_CLIENT_ID"), env("CTRADER_CLIENT_SECRET"), ctrader_tokens(),
              env("CTRADER_ACCOUNT_ID") or env("CTRADER_ACCOUNT"), store_tokens)
+
+
+async def telegram(text):
+    """-> True when Telegram took the message."""
+    log.info("telegram: %s", text.splitlines()[0][:200])
+    token, chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
+    if not (token and chat):
+        log.warning("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set: message not sent")
+        return False
+    body = json.dumps({"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True}).encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", body,
+                                 {"Content-Type": "application/json"})
+    for attempt in range(3):  # an entry alert must not be lost to one network hiccup
+        try:
+            await asyncio.to_thread(lambda: urllib.request.urlopen(req, timeout=20).close())
+            return True
+        except Exception as e:
+            log.error("telegram attempt %d failed: %s", attempt + 1, e)
+            await asyncio.sleep(5)
+    return False
 
 
 def now_ms():
@@ -338,21 +364,26 @@ mcp = MCPServer(
                  "from MN1 down to M1 plus the liquidity levels computed exactly from them (untouched swing highs and "
                  "lows, equal highs/lows, open FVGs, session ranges, PDH/PDL, PWH/PWL, sweeps and breaks). They are the "
                  "same candles as the user's IC Markets MT5 charts, so when a skill asks for chart screenshots of these "
-                 "two symbols, call get_market_data instead.",
+                 "two symbols, call get_market_data instead. Use watch_setup only when the active skill says so "
+                 "(the ILOS plan while Zero Float waits for price).",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+SYMBOL = Annotated[Literal["XAUUSD", "BTCUSD"], Field(description="XAUUSD (gold) or BTCUSD (bitcoin)")]
 
 
-def tool(fn):
+def tool(fn=None, annotations=READ):
     """mcp.tool that tells the model WHY a call failed (MCP v2 hides the text of any exception but ToolError),
     e.g. 'cTrader is not connected' or a bad timeframe."""
-    @functools.wraps(fn)
-    async def run(*args, **kwargs):
-        try:
-            return await fn(*args, **kwargs)
-        except (ValueError, CTraderError) as e:
-            raise ToolError(str(e)) from e
-    return mcp.tool(annotations=READ, structured_output=False)(run)
+    def register(fn):
+        @functools.wraps(fn)
+        async def run(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except (ValueError, CTraderError) as e:
+                raise ToolError(str(e)) from e
+        return mcp.tool(annotations=annotations, structured_output=False)(run)
+    return register(fn) if fn else register
 
 
 @tool
@@ -377,6 +408,115 @@ async def get_market_data(
     midnight open, and per D1/H4/H1/M15/M5 the untouched swing highs (BSL) and lows (SSL), equal highs/lows, open
     FVGs and the last sweeps / breaks."""
     return await market_data(symbol, timeframes, bars, time_zone)
+
+
+@tool(annotations=WRITE)
+async def watch_setup(
+    symbol: SYMBOL,
+    side: Annotated[Literal["sell", "buy"], Field(description="SELL or BUY of the ILOS plan")],
+    zone_low: Annotated[float, Field(gt=0, description="Entry Zone low")],
+    zone_high: Annotated[float, Field(gt=0, description="Entry Zone high")],
+    zone_timeframe: Annotated[Literal["W1", "D1", "H4", "H1", "M15", "M5"], Field(description="Timeframe of the Entry Zone's PDA")],
+    stop_loss: Annotated[float, Field(gt=0, description="STOP LOSS")],
+    tp1: Annotated[float, Field(gt=0, description="TP1")],
+    tp2: Annotated[float, Field(ge=0, description="TP2; 0 = none")] = 0.0,
+    tp3: Annotated[float, Field(ge=0, description="TP3; 0 = none")] = 0.0,
+) -> str:
+    """Only when the active skill says so (the ILOS plan while Zero Float waits for price): watch the Entry Zone and
+    send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, once price has reached the zone and the lower
+    timeframe confirms: a candle closes beyond the last swing in the trade direction (an LTF MSS; M5 for H1 and higher
+    zones, M1 for M15/M5 zones). Nothing is sent if the stop level trades first, TP1 is reached before the zone, or the
+    plan expires (24 h; 6 h for M15/M5 zones). Replaces the symbol's previous plan."""
+    sell = side == "sell"
+    tps = [tp1] + [t for t in (tp2, tp3) if t]
+    chain = [stop_loss, zone_high, zone_low, *tps] if sell else [stop_loss, zone_low, zone_high, *tps]
+    if not all(a > b if sell else a < b for a, b in zip(chain, chain[1:])):
+        raise ValueError("a SELL needs stop_loss > zone_high > zone_low > tp1 > tp2 > tp3" if sell else
+                         "a BUY needs stop_loss < zone_low < zone_high < tp1 < tp2 < tp3")
+    _, bid, ask = await quote(symbol)
+    if not (bid and ask):
+        raise ValueError(f"No live {symbol} quote yet (market closed?)")
+    if bid <= tp1 if sell else bid >= tp1:
+        raise ValueError(f"Bid {bid} is already beyond TP1 {tp1}: the move has gone, analyse again")
+    if ask >= stop_loss if sell else bid <= stop_loss:
+        raise ValueError(f"Price is already beyond the stop loss {stop_loss}: analyse again")
+    tf = CONFIRM_TF[zone_timeframe]
+    state["setups"][symbol] = {"side": side, "zone_low": zone_low, "zone_high": zone_high, "confirm_tf": tf,
+                               "sl": stop_loss, "tps": tps, "created": now_ms()}
+    save()
+    return (f"Plan saved: {side.upper()} {symbol}, zone {zone_low}-{zone_high}, SL {stop_loss}, TP {' / '.join(map(str, tps))}. "
+            f"The user gets one Telegram message, HYR TANI, when price reaches the zone and {tf} confirms.")
+
+
+def last_swing(bars, before, low):
+    """The most recent 5-bar swing low (or high) whose two right-hand candles come before index `before`."""
+    for i in range(before - 2, 1, -1):
+        near = [b[3] if low else b[2] for b in bars[i - 2:i + 3]]
+        if near[2] == (min(near) if low else max(near)) and near[2] not in near[:2]:
+            return near[2]
+    return None
+
+
+async def check_setup(symbol, s, now):
+    """One look at a waiting ILOS plan. -> True when it is finished: HYR TANI sent, or it failed (then silently)."""
+    sell, tf = s["side"] == "sell", s["confirm_tf"]
+    period = PERIOD_MIN[tf] * 60_000
+    if now - s["created"] > PLAN_HOURS[tf] * 3_600_000:
+        return True
+    bars = await ct.bars(symbol, tf, PLAN_HOURS[tf] * 60 // PERIOD_MIN[tf] + 20)
+    first = next((x for x, b in enumerate(bars) if b[0] + period > s["created"]), None)  # the plan's own candles
+    if first is None:
+        return False
+    life = bars[first:]
+    if any(b[2] >= s["sl"] if sell else b[3] <= s["sl"] for b in life):
+        return True  # the stop level traded before any confirmation: the idea failed
+    touch = next((x for x in range(first, len(bars))
+                  if (bars[x][2] >= s["zone_low"] if sell else bars[x][3] <= s["zone_high"])), None)
+    if touch is None:  # still waiting for the zone, unless TP1 came first: the move went without us
+        return any(b[3] <= s["tps"][0] if sell else b[2] >= s["tps"][0] for b in life)
+    peak = max(range(touch, len(bars)), key=lambda x: bars[x][2] if sell else -bars[x][3])  # the reaction point
+    level = last_swing(bars, peak, sell)  # SELL: the last swing low before the reaction high
+    if level is None:
+        return False
+    confirmed = next((x for x in range(peak + 1, len(bars)) if bars[x][0] + period <= now
+                      and (bars[x][4] < level if sell else bars[x][4] > level)), None)
+    if confirmed is None:
+        return False
+    digits, bid, ask = await quote(symbol)
+    price, tp1 = (bid if sell else ask), s["tps"][0]
+    if not price or (price <= tp1 if sell else price >= tp1) or (price >= s["sl"] if sell else price <= s["sl"]):
+        return True  # too late, or already invalid: stay silent
+    num = lambda x: f"{x:.{digits}f}"  # noqa: E731
+    await telegram(f"🎯 HYR TANI — {s['side'].upper()} {symbol}\nÇmimi: {num(price)}\nSL: {num(s['sl'])}\n"
+                   + " · ".join(f"TP{i}: {num(t)}" for i, t in enumerate(s["tps"], 1))
+                   + f"\n(zona {num(s['zone_low'])}–{num(s['zone_high'])} u prek; {tf} mbylli "
+                   f"{'nën' if sell else 'mbi'} {num(level)})")
+    return True
+
+
+async def watch():
+    """Every 10 s: each waiting ILOS plan against the live candles."""
+    while True:
+        await asyncio.sleep(10)
+        if not (ct.ready.is_set() and state["setups"]):
+            continue
+        now = now_ms()
+        for symbol, s in list(state["setups"].items()):
+            try:
+                if await check_setup(symbol, s, now) and state["setups"].get(symbol) is s:
+                    del state["setups"][symbol]
+                    save()
+            except Exception as e:
+                log.warning("plan %s failed: %s", symbol, e)
+
+
+async def telegram_check():
+    """One message when the Telegram settings are new, so a wrong token shows up now, not at the first entry."""
+    key = hashlib.sha256(f"{env('TELEGRAM_BOT_TOKEN', '')}|{env('TELEGRAM_CHAT_ID', '')}".encode()).hexdigest()[:16]
+    if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") and state.get("telegram_checked") != key:
+        if await telegram("✅ IC Markets Live Data: Telegram-i u lidh. Këtu do të vijë vetëm HYR TANI me SL dhe TP-të."):
+            state["telegram_checked"] = key
+            save()
 
 
 async def warm_up():
@@ -408,7 +548,7 @@ async def main():
                                   host="0.0.0.0")
     # access_log off: every request line would print the secret URL into the logs
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT", "8080")), access_log=False))
-    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up())]
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check())]
     try:
         await server.serve()
     finally:

@@ -1,12 +1,13 @@
 # IC Markets Live Data — çmime live për XAUUSD dhe BTCUSD
 
 Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në cTrader dhe ia jep Gemini-t si
-*connector* (MCP). Vetëm lexon: nuk tregton, nuk ruan dhe nuk dërgon asgjë.
+*connector* (MCP). Nuk tregton kurrë. Përveç çmimeve, bën vetëm një gjë: kur ILOS-i lë një plan, i dërgon përdoruesit në Telegram HYR TANI me SL dhe TP-të.
 
 | Tool | Çfarë kthen |
 |---|---|
 | `get_prices` | Bid, Ask dhe spread tani për XAUUSD dhe BTCUSD, me orën UTC, Tiranë, New York dhe MT5 |
 | `get_market_data` | Qirinjtë (Bid OHLC + volum tik-esh) të XAUUSD ose BTCUSD, çmimin tani dhe nivelet LEVELS |
+| `watch_setup` | Vetëm për planin e ILOS-it: ndjek zonën dhe dërgon një mesazh në Telegram, **HYR TANI** me SL dhe TP1–TP3, kur çmimi prek zonën dhe M5 (M1 për zonat M15/M5) mbyllet përtej swing-ut të fundit |
 
 `get_market_data`:
 - **Timeframe-t:** MN1, W1, D1, H4, H1, M30, M15, M5, M1 (default: D1, H4, H1, M15, M5, M1).
@@ -49,6 +50,7 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
    | `CTRADER_REFRESH_TOKEN` | Refresh token |
    | `DATA_DIR` | `/data` |
    | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë; bosh = llogaria e parë **live** |
+   | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | për HYR TANI: token-i nga @BotFather, ID-ja nga @userinfobot |
 
 3. **Attach Volume** me mount path `/data`. Aty ruhet token-i i rinovuar: cTrader e ndryshon çdo ~30 ditë dhe
    serveri e rinovon vetë.

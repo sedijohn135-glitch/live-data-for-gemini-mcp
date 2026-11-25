@@ -14,8 +14,18 @@ from mcp import Client  # noqa: E402
 
 import main  # noqa: E402
 from ctrader import CTrader, CTraderError, decode  # noqa: E402
+from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 
 P15, H = 15 * 60_000, 3_600_000
+sent = []
+
+
+async def fake_telegram(text):
+    sent.append(text)
+    return True
+
+
+main.telegram = fake_telegram
 
 
 class FakeCT:
@@ -174,6 +184,62 @@ async def check_tools():
     assert "\nW1 (ATR14 " in text and "Order blocks, nearest first:" in text, text[-1200:]  # W1 gets levels too
 
 
+async def check_plans():
+    """ILOS plan: one HYR TANI once price reached the zone and the lower timeframe closed beyond the last swing."""
+    main.ct = fake = FakeCT()
+    main.state["setups"].clear()
+    fake.prices[1] = {"bid": 3514.49, "ask": 3514.58}
+    for args, why in [((3516.14, 3540.25, "H1", 3530.0, 3485.05), "a SELL needs"),  # stop inside the zone
+                      ((3516.14, 3540.25, "H1", 3540.40, 3515.0), "beyond TP1")]:  # bid 3514.49 is past TP1
+        try:
+            await main.watch_setup("XAUUSD", "sell", *args)
+            raise AssertionError(why)
+        except ToolError as e:
+            assert why in str(e), e
+    reply = await main.watch_setup("XAUUSD", "sell", 3516.14, 3540.25, "H1", 3540.40, 3485.05, 3311.58, 3268.14)
+    assert "M5 confirms" in reply and main.state["setups"]["XAUUSD"]["confirm_tf"] == "M5"
+    P5 = 300_000
+    t0 = (main.now_ms() // P5 - 20) * P5
+    bar = lambda k, o, h, l, c, step=P5: (t0 + k * step, o, h, l, c, 1)  # noqa: E731
+    s = main.state["setups"]["XAUUSD"]
+    s["created"] = t0
+    # swing low 3510 at t0, touch of the zone, reaction high 3521, then a close below 3510
+    fake.data["M5"] = [bar(-2, 3515, 3516, 3513, 3514), bar(-1, 3514, 3515, 3512.5, 3513), bar(0, 3513, 3514, 3510, 3511),
+                       bar(1, 3511, 3513, 3510.5, 3512.5)]
+    assert await main.check_setup("XAUUSD", s, t0 + 2 * P5) is False  # still under the zone
+    fake.data["M5"] += [bar(2, 3512.5, 3517, 3512, 3516.5), bar(3, 3516.5, 3521, 3515, 3520), bar(4, 3520, 3520.5, 3513, 3514)]
+    assert await main.check_setup("XAUUSD", s, t0 + 5 * P5) is False  # touched, nothing closed below 3510 yet
+    fake.data["M5"].append(bar(5, 3514, 3515, 3508, 3509))
+    n = len(sent)
+    assert await main.check_setup("XAUUSD", s, t0 + 5 * P5 + 60_000) is False and len(sent) == n  # still forming
+    fake.prices[1] = {"bid": 3509.5, "ask": 3509.6}
+    assert await main.check_setup("XAUUSD", s, t0 + 6 * P5) is True
+    assert sent[-1] == ("🎯 HYR TANI — SELL XAUUSD\nÇmimi: 3509.50\nSL: 3540.40\n"
+                        "TP1: 3485.05 · TP2: 3311.58 · TP3: 3268.14\n(zona 3516.14–3540.25 u prek; M5 mbylli nën 3510.00)"), sent[-1]
+
+    for data, why in [([bar(0, 3509, 3510, 3484, 3486)], "TP1 before the zone"), ([bar(0, 3509, 3541, 3508, 3530)], "the stop level first")]:
+        await main.watch_setup("XAUUSD", "sell", 3516.14, 3540.25, "H1", 3540.40, 3485.05)
+        s = main.state["setups"]["XAUUSD"]
+        s["created"], fake.data["M5"], n = t0, data, len(sent)
+        assert await main.check_setup("XAUUSD", s, t0 + P5) is True and len(sent) == n, why  # silent
+    s["created"] = main.now_ms() - 25 * H
+    assert await main.check_setup("XAUUSD", s, main.now_ms()) is True  # expired
+
+    fake.prices[2] = {"bid": 59200.0, "ask": 59205.0}  # BUY from an M15 zone: confirmed on M1, above the last swing high
+    await main.watch_setup("BTCUSD", "buy", 59000, 59100, "M15", 58950, 59400, 59600)
+    s, P1 = main.state["setups"]["BTCUSD"], 60_000
+    s["created"] = t0
+    fake.data["M1"] = [bar(-2, 59205, 59210, 59200, 59206, P1), bar(-1, 59206, 59212, 59201, 59208, P1),
+                       bar(0, 59208, 59220, 59204, 59215, P1), bar(1, 59215, 59218, 59150, 59160, P1),
+                       bar(2, 59160, 59165, 59095, 59100, P1), bar(3, 59100, 59110, 59020, 59030, P1),
+                       bar(4, 59030, 59150, 59025, 59140, P1), bar(5, 59140, 59230, 59135, 59225, P1)]
+    fake.prices[2] = {"bid": 59226.0, "ask": 59231.0}
+    assert await main.check_setup("BTCUSD", s, t0 + 6 * P1) is True
+    assert sent[-1] == ("🎯 HYR TANI — BUY BTCUSD\nÇmimi: 59231.00\nSL: 58950.00\nTP1: 59400.00 · TP2: 59600.00\n"
+                        "(zona 59000.00–59100.00 u prek; M1 mbylli mbi 59220.00)"), sent[-1]
+    main.state["setups"].clear()
+
+
 async def check_http():
     """The endpoint the Gemini connector calls: secret path, stateless JSON, any Host header (Railway domain)."""
     path = "/mcp/test-secret-0123456789"
@@ -187,8 +253,8 @@ async def check_http():
     try:
         async with Client(f"http://127.0.0.1:8765{path}") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data"}  # live data only, all read only
-            assert all(t.annotations.read_only_hint for t in tools.values())
+            assert set(tools) == {"get_prices", "get_market_data", "watch_setup"}
+            assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data"}
             assert tools["get_market_data"].input_schema["properties"]["symbol"]["enum"] == ["XAUUSD", "BTCUSD"]
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
             assert "## M15 — 3 candles" in result.content[0].text
@@ -224,5 +290,6 @@ if __name__ == "__main__":
     check_levels()
     asyncio.run(check_live_candles())
     asyncio.run(check_tools())
+    asyncio.run(check_plans())
     asyncio.run(check_http())
     print("all checks passed")
