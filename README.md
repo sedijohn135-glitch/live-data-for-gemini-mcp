@@ -15,8 +15,9 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
   New York. Qiriu i fundit i çdo timeframe është ai që po formohet, i shënuar me `*`.
 - **LEVELS:** nivelet e llogaritura saktë nga qirinjtë, që Gemini të mos i kërkojë vetë nëpër qindra rreshta:
   - dita: open/high/low, PDH/PDL, PWH/PWL, open-i i mesnatës së New York-ut, Asia / London / NY AM;
-  - për D1, H4, H1, M15 dhe M5: swing high/low të paprekur (BSL/SSL), equal highs/lows (EQ×n), FVG të hapura
-    (të paprekura ose pjesërisht të mbushura) dhe SWEEP/BREAK-et e fundit.
+  - për W1, D1, H4, H1, M15 dhe M5: swing high/low të paprekur (BSL/SSL), equal highs/lows (EQ×n), FVG të hapura
+    (të paprekura ose pjesërisht të mbushura), order block-et dhe breaker-at (me statusin "untouched"/"tapped") dhe
+    SWEEP/BREAK-et e fundit.
 
 ## Përdorimi në Gemini
 - Me çdo skill: `@emri-i-skill-it @IC Markets Live Data XAUUSD`.

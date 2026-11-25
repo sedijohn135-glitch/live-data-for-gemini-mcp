@@ -24,10 +24,11 @@ termination condition and the Module 08.C output format below stay exactly as wr
    (Bid prices, New-York-close days). The row ending with * is the candle still forming: never a close, a body close
    or a confirmed displacement. Connector data is market data the user provided (ANTI-HALLUCINATION 8–11).
 2. LEVELS — Below the candles, the LEVELS section lists facts computed exactly from them: today's open/high/low,
-   PDH/PDL, PWH/PWL, the New York midnight open, the Asia / London / NY AM ranges, and for D1, H4, H1, M15 and M5 the
-   untouched swing highs (BSL) and lows (SSL), equal highs/lows (EQ×n), the open FVGs and the last liquidity events
-   (SWEEP = wick beyond a swing and close back inside; BREAK = close beyond it). Use them as the exact coordinates of
-   the pools, sweeps, structure breaks and FVGs the modules work with; the interpretation stays the modules' own.
+   PDH/PDL, PWH/PWL, the New York midnight open, the Asia / London / NY AM ranges, and for W1, D1, H4, H1, M15 and M5
+   the untouched swing highs (BSL) and lows (SSL), equal highs/lows (EQ×n), the open FVGs, the order blocks, the
+   breakers and the last liquidity events (SWEEP = wick beyond a swing and close back inside; BREAK = close beyond
+   it); the section header gives each definition. Use them as the exact coordinates of the pools, sweeps, structure
+   breaks, FVGs, order blocks and breakers the modules work with; the interpretation stays the modules' own.
 3. PRECISION — A price that comes from the connector is exact: write it to the cent, never "approx." or UNCONFIRMED
    (ANTI-HALLUCINATION 9 covers only what the data does not show). For older history, e.g. a D1 / W1 structure older
    than the default candles, call get_market_data again with more bars before calling it UNCONFIRMED.

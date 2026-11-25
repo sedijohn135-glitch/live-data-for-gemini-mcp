@@ -38,14 +38,18 @@ ZONES = {"new_york": ("New York", NY), "mt5_server": ("MT5 server time (New York
 SYMBOLS = ("XAUUSD", "BTCUSD")
 DEFAULT_BARS = {"MN1": 12, "W1": 26, "D1": 40, "H4": 60, "H1": 72, "M30": 96, "M15": 96, "M5": 144, "M1": 90}
 BUILT = {"H4": 4, "D1": 24, "W1": 7 * 24, "MN1": 31 * 24}  # built from H1 -> hours in one candle (at most)
-LEVEL_TFS = ("D1", "H4", "H1", "M15", "M5")  # timeframes that get computed liquidity levels
+LEVEL_TFS = ("W1", "D1", "H4", "H1", "M15", "M5")  # timeframes that get computed liquidity levels
 SESSIONS = (("Asia 20:00–00:00", 3, 7), ("London 02:00–05:00", 9, 12), ("NY AM 07:00–10:00", 14, 17))  # h after 17:00 NY
 LEVELS_HEADER = """## LEVELS — computed exactly from the candles above: use these prices as they are
 Swing = a candle whose high (low) is beyond the 2 candles before and after it. Untouched = no later candle traded
 beyond it: resting liquidity, BSL above and SSL below the price. EQ×n = untouched swings within 0.1 ATR of each other
 (equal highs / lows). FVG = the gap between candle 1 and candle 3, labelled with the middle candle; open = not fully
 filled since. Liquidity event = the first candle that traded beyond a swing: SWEEP = its wick went beyond and it closed
-back inside; BREAK = it closed beyond (BOS / MSS)."""
+back inside; BREAK = it closed beyond (BOS / MSS). Order block = the last opposite candle (last up-close before a down
+leg, last down-close before an up leg) up to the extreme of a leg that made a BREAK, as its full low–high with its
+open; untouched / tapped = whether price has come back into it since the break. Breaker = an order block a later
+candle closed through: it now works the other way (a broken bearish OB is bullish support, a broken bullish OB is
+bearish resistance)."""
 DATA = Path(env("DATA_DIR", "data"))
 STATE_FILE = DATA / "state.json"
 
@@ -191,7 +195,7 @@ def tf_levels(tf, rows, price, num):
     for i in range(n - 1, -1, -1):  # lowest low / highest high of the candles after i
         lo_after[i], hi_after[i] = lo, hi
         lo, hi = min(lo, rows[i][3]), max(hi, rows[i][2])
-    pools, events = {"BSL": [], "SSL": []}, []
+    pools, events, breaks = {"BSL": [], "SSL": []}, [], []
     for i in range(2, n - 2):
         for kind, up, p in (("BSL", True, rows[i][2]), ("SSL", False, rows[i][3])):
             near = [r[2] if up else r[3] for r in rows[i - 2:i + 3]]
@@ -204,6 +208,41 @@ def tf_levels(tf, rows, price, num):
                 beyond = rows[j][4] > p if up else rows[j][4] < p
                 events.append((j, f"{rows[j][0]} {'BREAK' if beyond else 'SWEEP'} {'up' if up else 'down'} through "
                                   f"{kind} {num(p)} (swing {rows[i][0]})" + (" — candle still forming" if rows[j][6] else "")))
+                if beyond and not rows[j][6]:
+                    breaks.append((i, j, up))
+
+    def dist(bottom, top):
+        return 0 if bottom <= price <= top else min(abs(price - bottom), abs(price - top))
+
+    def zone_state(bottom, top, support, start):
+        """How a zone held from candle `start` on: (status, index of the first close through it or None)."""
+        end = next((x for x in range(start, n) if (rows[x][4] < bottom if support else rows[x][4] > top)), None)
+        seen = rows[start:end] if end is not None else rows[start:]
+        if support:
+            reach = min((r[3] for r in seen), default=float("inf"))
+            return (f"tapped to {num(max(reach, bottom))}" if reach <= top else "untouched"), end
+        reach = max((r[2] for r in seen), default=float("-inf"))
+        return (f"tapped to {num(min(reach, top))}" if reach >= bottom else "untouched"), end
+
+    origin = {}  # order block candle -> (first break it led to, bullish?)
+    for i, j, up in breaks:  # the leg that broke the swing: its extreme, then the last opposite candle up to it
+        span = range(i + 1, j + 1)
+        m = min(span, key=lambda x: rows[x][3]) if up else max(span, key=lambda x: rows[x][2])
+        k = next((x for x in range(m, i, -1) if (rows[x][4] < rows[x][1] if up else rows[x][4] > rows[x][1])), None)
+        if k is not None and (k not in origin or j < origin[k][0]):
+            origin[k] = (j, up)
+    blocks, breakers = [], []
+    for k, (j, up) in sorted(origin.items()):
+        bottom, top, side = rows[k][3], rows[k][2], "bullish" if up else "bearish"
+        status, end = zone_state(bottom, top, up, j + 1)  # a bullish order block is support
+        if end is None:
+            blocks.append((dist(bottom, top), f"{side} {num(bottom)}–{num(top)} open {num(rows[k][1])} [{rows[k][0]}] {status}"))
+            continue
+        status, gone = zone_state(bottom, top, not up, end + 1)  # closed through: it now works the other way
+        if gone is None:
+            breakers.append((dist(bottom, top), f"{'bearish' if up else 'bullish'} {num(bottom)}–{num(top)} "
+                             f"[{side} OB {rows[k][0]}, closed through {rows[end][0]}] {status}"
+                             + (" — candle still forming" if rows[end][6] else "")))
 
     def show(levels, below):  # nearest first; neighbours within 0.1 ATR are one equal-highs/lows cluster
         groups = []
@@ -225,12 +264,15 @@ def tf_levels(tf, rows, price, num):
             if fill <= bottom if bull else fill >= top:
                 continue  # fully filled since
             status = f"partly filled to {num(fill)}" if (fill < top if bull else fill > bottom) else "untouched"
-            dist = 0 if bottom <= price <= top else min(abs(price - bottom), abs(price - top))
-            gaps.append((dist, f"{side} {num(bottom)}–{num(top)} CE {num((bottom + top) / 2)} [{rows[i - 1][0]}] {status}"))
+            gaps.append((dist(bottom, top), f"{side} {num(bottom)}–{num(top)} CE {num((bottom + top) / 2)} "
+                                            f"[{rows[i - 1][0]}] {status}"))
+    nearest = lambda items, count: " · ".join(g for _, g in sorted(items)[:count]) or "none"  # noqa: E731
     return [f"{tf} (ATR14 {num(size)})",
             f"  BSL above — untouched swing highs: {show(pools['BSL'], False)}",
             f"  SSL below — untouched swing lows: {show(pools['SSL'], True)}",
-            "  Open FVGs, nearest first: " + (" · ".join(g for _, g in sorted(gaps)[:4]) or "none"),
+            f"  Open FVGs, nearest first: {nearest(gaps, 4)}",
+            f"  Order blocks, nearest first: {nearest(blocks, 3)}",
+            f"  Breakers, nearest first: {nearest(breakers, 3)}",
             "  Last liquidity events: " + (" · ".join(e for _, e in sorted(events)[-5:]) or "none")]
 
 

@@ -91,6 +91,28 @@ def check_levels():
     rows.append(("t6", 11, 12, 9.8, 10, 1, True))  # trading through the bottom of the gap fills it
     assert "Open FVGs, nearest first: none" in "\n".join(main.tf_levels("M5", rows, 10.0, num))
 
+    # swing low 98 (t2); up candles t3–t4, leg top t5 (105); the down leg closes below 98 at t7 (BREAK)
+    ohlc = [(100, 101, 99, 100.5), (100.5, 101.5, 99.5, 100), (100, 100.5, 98, 98.5), (98.5, 102, 98.5, 101.5),
+            (101.5, 104, 101, 103.5), (103.5, 105, 102.5, 103), (103, 103.2, 99, 99.5), (99.5, 99.8, 96, 96.5),
+            (96.5, 97.5, 95.5, 97), (97, 98, 96.5, 97.8)]
+
+    def levels(extra=()):
+        rows = [(f"t{i}", o, h, l, c, 1, False) for i, (o, h, l, c) in enumerate(ohlc + list(extra))]
+        return "\n".join(main.tf_levels("M5", rows, rows[-1][4], num))
+
+    text = levels()
+    assert "t7 BREAK down through SSL 98.00 (swing t2)" in text, text
+    # the last up-close candle up to the leg's top (t5 is a down candle, so t4) is the order block
+    assert "Order blocks, nearest first: bearish 101.00–104.00 open 101.50 [t4] untouched" in text, text
+    assert "Breakers, nearest first: none" in text, text
+    text = levels([(97.8, 102.5, 97.5, 102)])  # price comes back into it without closing above it
+    assert "bearish 101.00–104.00 open 101.50 [t4] tapped to 102.50" in text, text
+    text = levels([(97.8, 102.5, 97.5, 102), (102, 104.8, 101.8, 104.5)])  # a close above 104: the OB failed
+    assert "Order blocks, nearest first: none" in text, text
+    assert "Breakers, nearest first: bullish 101.00–104.00 [bearish OB t4, closed through t11] untouched" in text, text
+    text = levels([(97.8, 102.5, 97.5, 102), (102, 104.8, 101.8, 104.5), (104.5, 104.6, 102.8, 103)])
+    assert "[bearish OB t4, closed through t11] tapped to 102.80" in text, text  # now support: tapped from above
+
     start = ny(2026, 11, 22, 17)  # Sunday 17:00 New York: the week opens
     bars = {start + k * H: [100, 101, 99, 100] for k in range(66)}  # to Wednesday 11:00 New York
     bars[ny(2026, 11, 24, 9)][1], bars[ny(2026, 11, 24, 12)][2] = 110, 90  # Tuesday's trading day
@@ -149,6 +171,7 @@ async def check_tools():
     assert "## LEVELS" in text and "\nDay " in text and "PWH" in text and "\nM5 (ATR14 " in text, text[-1500:]
     text = await main.get_market_data("BTCUSD", "MN1,W1,M30", 0, "mt5_server")
     assert "## MN1 — " in text and "## W1 — " in text and "## M30 — 96 candles" in text and "MT5 server time" in text
+    assert "\nW1 (ATR14 " in text and "Order blocks, nearest first:" in text, text[-1200:]  # W1 gets levels too
 
 
 async def check_http():
