@@ -206,24 +206,24 @@ async def check_plans():
     # swing low 3510 at t0, touch of the zone, reaction high 3521, then a close below 3510
     fake.data["M5"] = [bar(-2, 3515, 3516, 3513, 3514), bar(-1, 3514, 3515, 3512.5, 3513), bar(0, 3513, 3514, 3510, 3511),
                        bar(1, 3511, 3513, 3510.5, 3512.5)]
-    assert await main.check_setup("XAUUSD", s, t0 + 2 * P5) is False  # still under the zone
+    assert await main.check_setup("XAUUSD", s, t0 + 2 * P5) is None  # still under the zone
     fake.data["M5"] += [bar(2, 3512.5, 3517, 3512, 3516.5), bar(3, 3516.5, 3521, 3515, 3520), bar(4, 3520, 3520.5, 3513, 3514)]
-    assert await main.check_setup("XAUUSD", s, t0 + 5 * P5) is False  # touched, nothing closed below 3510 yet
+    assert await main.check_setup("XAUUSD", s, t0 + 5 * P5) is None  # touched, nothing closed below 3510 yet
     fake.data["M5"].append(bar(5, 3514, 3515, 3508, 3509))
     n = len(sent)
-    assert await main.check_setup("XAUUSD", s, t0 + 5 * P5 + 60_000) is False and len(sent) == n  # still forming
+    assert await main.check_setup("XAUUSD", s, t0 + 5 * P5 + 60_000) is None and len(sent) == n  # still forming
     fake.prices[1] = {"bid": 3509.5, "ask": 3509.6}
-    assert await main.check_setup("XAUUSD", s, t0 + 6 * P5) is True
+    assert await main.check_setup("XAUUSD", s, t0 + 6 * P5) == "entered"
     assert sent[-1] == ("🎯 HYR TANI — SELL XAUUSD\nÇmimi: 3509.50\nSL: 3540.40\n"
                         "TP1: 3485.05 · TP2: 3311.58 · TP3: 3268.14\n(zona 3516.14–3540.25 u prek; M5 mbylli nën 3510.00)"), sent[-1]
 
-    for data, why in [([bar(0, 3509, 3510, 3484, 3486)], "TP1 before the zone"), ([bar(0, 3509, 3541, 3508, 3530)], "the stop level first")]:
+    for data, why in [([bar(0, 3509, 3510, 3484, 3486)], "missed_tp1"), ([bar(0, 3509, 3541, 3508, 3530)], "failed_sl")]:
         await main.watch_setup("XAUUSD", "sell", 3516.14, 3540.25, "H1", 3540.40, 3485.05)
         s = main.state["setups"]["XAUUSD"]
         s["created"], fake.data["M5"], n = t0, data, len(sent)
-        assert await main.check_setup("XAUUSD", s, t0 + P5) is True and len(sent) == n, why  # silent
+        assert await main.check_setup("XAUUSD", s, t0 + P5) == why and len(sent) == n, why  # silent
     s["created"] = main.now_ms() - 25 * H
-    assert await main.check_setup("XAUUSD", s, main.now_ms()) is True  # expired
+    assert await main.check_setup("XAUUSD", s, main.now_ms()) == "expired"
 
     fake.prices[2] = {"bid": 59200.0, "ask": 59205.0}  # BUY from an M15 zone: confirmed on M1, above the last swing high
     await main.watch_setup("BTCUSD", "buy", 59000, 59100, "M15", 58950, 59400, 59600)
@@ -234,10 +234,75 @@ async def check_plans():
                        bar(2, 59160, 59165, 59095, 59100, P1), bar(3, 59100, 59110, 59020, 59030, P1),
                        bar(4, 59030, 59150, 59025, 59140, P1), bar(5, 59140, 59230, 59135, 59225, P1)]
     fake.prices[2] = {"bid": 59226.0, "ask": 59231.0}
-    assert await main.check_setup("BTCUSD", s, t0 + 6 * P1) is True
+    assert await main.check_setup("BTCUSD", s, t0 + 6 * P1) == "entered"
     assert sent[-1] == ("🎯 HYR TANI — BUY BTCUSD\nÇmimi: 59231.00\nSL: 58950.00\nTP1: 59400.00 · TP2: 59600.00\n"
                         "(zona 59000.00–59100.00 u prek; M1 mbylli mbi 59220.00)"), sent[-1]
     main.state["setups"].clear()
+
+
+async def check_journal():
+    """Every plan, entry and NO TRADE is logged; trades are followed on M1; one report on Sunday evening."""
+    main.ct = fake = FakeCT()
+    main.state["setups"].clear()
+    main.state["journal"] = []
+    main.state.pop("last_report", None)
+    P5, P1 = 300_000, 60_000
+    t0 = (main.now_ms() // P5 - 20) * P5
+    bar = lambda k, o, h, l, c, step=P5: (t0 + k * step, o, h, l, c, 1)  # noqa: E731
+    fake.prices[1] = {"bid": 3514.49, "ask": 3514.58}
+    await main.watch_setup("XAUUSD", "sell", 3516.14, 3540.25, "H1", 3540.40, 3485.05, 3311.58, zone_type="OB", conviction="B")
+    plan = main.state["journal"][-1]
+    assert plan["kind"] == "plan" and plan["status"] == "waiting" and main.state["setups"]["XAUUSD"]["journal"] == plan["id"]
+    main.state["setups"]["XAUUSD"]["created"] = t0
+    fake.data["M5"] = [bar(-2, 3515, 3516, 3513, 3514), bar(-1, 3514, 3515, 3512.5, 3513), bar(0, 3513, 3514, 3510, 3511),
+                       bar(1, 3511, 3513, 3510.5, 3512.5), bar(2, 3512.5, 3517, 3512, 3516.5), bar(3, 3516.5, 3521, 3515, 3520),
+                       bar(4, 3520, 3520.5, 3513, 3514), bar(5, 3514, 3515, 3508, 3509)]
+    fake.prices[1] = {"bid": 3509.5, "ask": 3509.6}
+    await main.step_plans(t0 + 6 * P5)  # HYR TANI: the plan leaves the watch list and becomes a logged trade
+    assert "XAUUSD" not in main.state["setups"] and plan["status"] == "entered" and plan["entry"] == 3509.5
+    start = plan["checked"]
+    fake.data["M1"] = [(start, 3509, 3512, 3484.9, 3486, 1), (start + P1, 3486, 3541, 3485, 3540, 1)]
+    await main.follow(plan, start + 2 * P1)  # TP1 by the Ask (3484.9 + 0.1 <= 3485.05), then the stop
+    assert plan["hits"][0] == start and plan["sl_hit"] == start + P1 and plan["status"] == "closed", plan
+    assert round(main.r_at(plan, 0), 2) == 0.79 and main.r_at(plan, 1) == -1.0 and main.r_at(plan, 2) is None
+
+    fake.prices[2] = {"bid": 59200.0, "ask": 59205.0}  # a CONFIRMED entry: logged only, no Telegram
+    n = len(sent)
+    await main.watch_setup("BTCUSD", "buy", 59100, 59190, "H1", 59000, 59400, confirmed=True)
+    trade = main.state["journal"][-1]
+    assert len(sent) == n and trade["kind"] == "confirmed" and trade["entry"] == 59205.0 and "BTCUSD" not in main.state["setups"]
+    fake.data["M1"] = [(trade["checked"], 59200, 59210, 58990, 59000, 1)]
+    await main.follow(trade, trade["checked"] + P1)
+    assert trade["status"] == "closed" and main.r_at(trade, 0) == -1.0
+
+    await main.log_no_trade("XAUUSD", "sell", 3502.86)
+    nt = main.state["journal"][-1]
+    fake.data["M1"] = [(nt["checked"], 3510, 3511, 3502.5, 3503, 1)]
+    await main.follow(nt, nt["checked"] + P1)
+    assert nt["status"] == "done" and nt["dol_hit"] == nt["checked"], nt  # the first candle reached the DOL
+
+    text = main.week_report(main.state["journal"], t0, main.now_ms())
+    assert "Analiza: 3 · PLAN 1 · CONFIRMED 1 · NO TRADE 1" in text, text
+    assert "PLAN-et: HYR 1 · SL para hyrjes 0" in text, text
+    assert "Hyrjet (2): TP1 1/2 · TP2 0/1 · SL para TP1 1 · ende hapur 0" in text, text
+    assert "R me dalje te TP1: -0.2R · TP2: -1.0R" in text, text
+    assert "Simboli: XAUUSD 1 · TP1 1/1 · +0.8R | BTCUSD 1 · TP1 0/1 · -1.0R" in text, text
+    assert "Lloji: OB 1 · TP1 1/1 · +0.8R | other 1 · TP1 0/1 · -1.0R" in text, text
+    assert "NO TRADE me DOL: 1 · çmimi e arriti DOL-in pa ne: 1" in text, text
+
+    week = 7 * 86_400_000  # once a week on Sunday 21:00 Tirana; the very first start sends nothing
+    due = main.report_due(main.now_ms())
+    assert datetime.fromtimestamp(due / 1000, main.TIRANA).strftime("%a %H:%M") == "Sun 21:00"
+    for e in main.state["journal"]:
+        e["created"] = due + 3_600_000
+    n = len(sent)
+    await main.weekly_report(due + 3_600_000)
+    assert len(sent) == n and main.state["last_report"] == due
+    await main.weekly_report(due + week + 60_000)
+    assert len(sent) == n + 1 and sent[-1].startswith("📊 ILOS — java") and "Analiza: 3" in sent[-1]
+    await main.weekly_report(due + week + 120_000)
+    assert len(sent) == n + 1  # not twice
+    main.state["journal"] = []
 
 
 async def check_http():
@@ -253,7 +318,7 @@ async def check_http():
     try:
         async with Client(f"http://127.0.0.1:8765{path}") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data", "watch_setup"}
+            assert set(tools) == {"get_prices", "get_market_data", "watch_setup", "log_no_trade"}
             assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data"}
             assert tools["get_market_data"].input_schema["properties"]["symbol"]["enum"] == ["XAUUSD", "BTCUSD"]
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
@@ -291,5 +356,6 @@ if __name__ == "__main__":
     asyncio.run(check_live_candles())
     asyncio.run(check_tools())
     asyncio.run(check_plans())
+    asyncio.run(check_journal())
     asyncio.run(check_http())
     print("all checks passed")

@@ -1,7 +1,8 @@
 """Universal live prices: an MCP server that gives Gemini (or any MCP client, with any trading skill or prompt)
 the exact IC Markets quotes and candles of XAUUSD and BTCUSD, read live from the user's cTrader account, with the
-liquidity levels computed exactly from those candles. It never trades. Its one other job: watch an ILOS plan's entry
-zone and send the user a single Telegram message, HYR TANI with SL and TPs, when the entry confirms."""
+liquidity levels computed exactly from those candles. It never trades. Its other jobs, for the ILOS skill: watch a
+plan's entry zone and send the user one Telegram message, HYR TANI with SL and TPs, when the entry confirms; and log
+every plan, entry and NO TRADE silently for one Telegram report on Sunday evening."""
 import asyncio
 import functools
 import hashlib
@@ -11,6 +12,7 @@ import os
 import re
 import time
 import urllib.request
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal
@@ -66,8 +68,10 @@ def load_state():
         return {}
 
 
-state = {k: v for k, v in load_state().items() if k in ("ctrader_tokens", "setups", "telegram_checked")}
+state = {k: v for k, v in load_state().items()
+         if k in ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report")}
 state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
+state.setdefault("journal", [])  # every ILOS plan, entry and NO TRADE, for the Sunday-evening report
 
 
 def save():
@@ -364,8 +368,8 @@ mcp = MCPServer(
                  "from MN1 down to M1 plus the liquidity levels computed exactly from them (untouched swing highs and "
                  "lows, equal highs/lows, open FVGs, session ranges, PDH/PDL, PWH/PWL, sweeps and breaks). They are the "
                  "same candles as the user's IC Markets MT5 charts, so when a skill asks for chart screenshots of these "
-                 "two symbols, call get_market_data instead. Use watch_setup only when the active skill says so "
-                 "(the ILOS plan while Zero Float waits for price).",
+                 "two symbols, call get_market_data instead. Use watch_setup and log_no_trade only when the active skill "
+                 "says so (ILOS).",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -410,6 +414,28 @@ async def get_market_data(
     return await market_data(symbol, timeframes, bars, time_zone)
 
 
+DAY = 86_400_000
+TRADE_DAYS = 7  # a logged trade is followed until SL, its last TP, or this many days
+
+
+def journal_add(kind, symbol, side, **fields):
+    """A new line of the user's trading journal; it only feeds the Sunday-evening report."""
+    jid = max([now_ms()] + [e["id"] + 1 for e in state["journal"]])
+    e = {"id": jid, "kind": kind, "symbol": symbol, "side": side, "created": now_ms(), **fields}
+    state["journal"].append(e)
+    return e
+
+
+def journal_entry(jid):
+    return next((e for e in state["journal"] if e["id"] == jid), None)
+
+
+def enter(e, price, spread, when):
+    """The journal line becomes a trade, followed silently on closed M1 candles until SL or its last TP."""
+    e.update(status="entered", entry=price, spread=spread, entered=when, checked=(when // 60_000 + 1) * 60_000,
+             hits=[None] * len(e["tps"]), sl_hit=None)
+
+
 @tool(annotations=WRITE)
 async def watch_setup(
     symbol: SYMBOL,
@@ -421,12 +447,17 @@ async def watch_setup(
     tp1: Annotated[float, Field(gt=0, description="TP1")],
     tp2: Annotated[float, Field(ge=0, description="TP2; 0 = none")] = 0.0,
     tp3: Annotated[float, Field(ge=0, description="TP3; 0 = none")] = 0.0,
+    zone_type: Annotated[Literal["OB", "FVG", "breaker", "other"], Field(description="PDA type of the Entry Zone")] = "other",
+    conviction: Annotated[Literal["A", "B", "C", ""], Field(description="Module 07.C conviction, if rated")] = "",
+    confirmed: Annotated[bool, Field(description="True when Zero Float is CONFIRMED and the user enters now: logged only, no Telegram")] = False,
 ) -> str:
-    """Only when the active skill says so (the ILOS plan while Zero Float waits for price): watch the Entry Zone and
-    send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, once price has reached the zone and the lower
-    timeframe confirms: a candle closes beyond the last swing in the trade direction (an LTF MSS; M5 for H1 and higher
-    zones, M1 for M15/M5 zones). Nothing is sent if the stop level trades first, TP1 is reached before the zone, or the
-    plan expires (24 h; 6 h for M15/M5 zones). Replaces the symbol's previous plan."""
+    """Only when the active skill says so (ILOS). confirmed=false is the PLAN while Zero Float waits for price: watch
+    the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, once price has reached the
+    zone and the lower timeframe confirms: a candle closes beyond the last swing in the trade direction (an LTF MSS;
+    M5 for H1 and higher zones, M1 for M15/M5 zones). Nothing is sent if the stop level trades first, TP1 is reached
+    before the zone, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan replaces the symbol's previous one.
+    confirmed=true is a Zero Float CONFIRMED entry the user takes now: nothing is sent. Both are followed silently for
+    the user's weekly report on Sunday evening."""
     sell = side == "sell"
     tps = [tp1] + [t for t in (tp2, tp3) if t]
     chain = [stop_loss, zone_high, zone_low, *tps] if sell else [stop_loss, zone_low, zone_high, *tps]
@@ -440,12 +471,35 @@ async def watch_setup(
         raise ValueError(f"Bid {bid} is already beyond TP1 {tp1}: the move has gone, analyse again")
     if ask >= stop_loss if sell else bid <= stop_loss:
         raise ValueError(f"Price is already beyond the stop loss {stop_loss}: analyse again")
+    e = journal_add("confirmed" if confirmed else "plan", symbol, side, zone_tf=zone_timeframe, zone_type=zone_type,
+                    conviction=conviction, sl=stop_loss, tps=tps, status="waiting")
+    if confirmed:
+        enter(e, bid if sell else ask, ask - bid, now_ms())
+        save()
+        return "CONFIRMED entry logged for the weekly report (no Telegram message)."
+    if (old := state["setups"].get(symbol)) and (oe := journal_entry(old.get("journal"))) and oe["status"] == "waiting":
+        oe["status"] = "replaced"
     tf = CONFIRM_TF[zone_timeframe]
     state["setups"][symbol] = {"side": side, "zone_low": zone_low, "zone_high": zone_high, "confirm_tf": tf,
-                               "sl": stop_loss, "tps": tps, "created": now_ms()}
+                               "sl": stop_loss, "tps": tps, "created": e["created"], "journal": e["id"]}
     save()
     return (f"Plan saved: {side.upper()} {symbol}, zone {zone_low}-{zone_high}, SL {stop_loss}, TP {' / '.join(map(str, tps))}. "
             f"The user gets one Telegram message, HYR TANI, when price reaches the zone and {tf} confirms.")
+
+
+@tool(annotations=WRITE)
+async def log_no_trade(
+    symbol: SYMBOL,
+    side: Annotated[Literal["sell", "buy", "none"], Field(description="Direction of the DOL ILOS expects; none = no direction")] = "none",
+    dol: Annotated[float, Field(ge=0, description="The DOL price; 0 = none")] = 0.0,
+) -> str:
+    """Only when the active skill says so (ILOS NO TRADE): log it for the user's weekly report. With a DOL, the bot
+    checks silently whether price reaches it within 24 h, a move ILOS stayed out of. Sends nothing."""
+    watching = side != "none" and dol > 0
+    journal_add("no_trade", symbol, side, dol=dol, dol_hit=None, status="watching" if watching else "done",
+                checked=(now_ms() // 60_000 + 1) * 60_000)
+    save()
+    return "NO TRADE logged for the weekly report."
 
 
 def last_swing(bars, before, low):
@@ -458,56 +512,188 @@ def last_swing(bars, before, low):
 
 
 async def check_setup(symbol, s, now):
-    """One look at a waiting ILOS plan. -> True when it is finished: HYR TANI sent, or it failed (then silently)."""
+    """One look at a waiting ILOS plan -> None while it waits, else how it ended: 'entered' (HYR TANI sent), or
+    silently 'failed_sl', 'missed_tp1', 'late' or 'expired'."""
     sell, tf = s["side"] == "sell", s["confirm_tf"]
     period = PERIOD_MIN[tf] * 60_000
     if now - s["created"] > PLAN_HOURS[tf] * 3_600_000:
-        return True
+        return "expired"
     bars = await ct.bars(symbol, tf, PLAN_HOURS[tf] * 60 // PERIOD_MIN[tf] + 20)
     first = next((x for x, b in enumerate(bars) if b[0] + period > s["created"]), None)  # the plan's own candles
     if first is None:
-        return False
+        return None
     life = bars[first:]
     if any(b[2] >= s["sl"] if sell else b[3] <= s["sl"] for b in life):
-        return True  # the stop level traded before any confirmation: the idea failed
+        return "failed_sl"  # the stop level traded before any confirmation
     touch = next((x for x in range(first, len(bars))
                   if (bars[x][2] >= s["zone_low"] if sell else bars[x][3] <= s["zone_high"])), None)
     if touch is None:  # still waiting for the zone, unless TP1 came first: the move went without us
-        return any(b[3] <= s["tps"][0] if sell else b[2] >= s["tps"][0] for b in life)
+        return "missed_tp1" if any(b[3] <= s["tps"][0] if sell else b[2] >= s["tps"][0] for b in life) else None
     peak = max(range(touch, len(bars)), key=lambda x: bars[x][2] if sell else -bars[x][3])  # the reaction point
     level = last_swing(bars, peak, sell)  # SELL: the last swing low before the reaction high
     if level is None:
-        return False
+        return None
     confirmed = next((x for x in range(peak + 1, len(bars)) if bars[x][0] + period <= now
                       and (bars[x][4] < level if sell else bars[x][4] > level)), None)
     if confirmed is None:
-        return False
+        return None
     digits, bid, ask = await quote(symbol)
     price, tp1 = (bid if sell else ask), s["tps"][0]
     if not price or (price <= tp1 if sell else price >= tp1) or (price >= s["sl"] if sell else price <= s["sl"]):
-        return True  # too late, or already invalid: stay silent
+        return "late"  # too late, or already invalid: stay silent
+    s.update(entry=price, spread=ask - bid, entered=now)
     num = lambda x: f"{x:.{digits}f}"  # noqa: E731
     await telegram(f"🎯 HYR TANI — {s['side'].upper()} {symbol}\nÇmimi: {num(price)}\nSL: {num(s['sl'])}\n"
                    + " · ".join(f"TP{i}: {num(t)}" for i, t in enumerate(s["tps"], 1))
                    + f"\n(zona {num(s['zone_low'])}–{num(s['zone_high'])} u prek; {tf} mbylli "
                    f"{'nën' if sell else 'mbi'} {num(level)})")
-    return True
+    return "entered"
+
+
+async def step_plans(now):
+    """Each waiting plan once; a finished one leaves the watch list and its outcome goes to the journal."""
+    for symbol, s in list(state["setups"].items()):
+        try:
+            outcome = await check_setup(symbol, s, now)
+        except Exception as ex:
+            log.warning("plan %s failed: %s", symbol, ex)
+            continue
+        if outcome and state["setups"].get(symbol) is s:
+            del state["setups"][symbol]
+            if e := journal_entry(s.get("journal")):
+                e["status"] = outcome
+                if outcome == "entered":
+                    enter(e, s["entry"], s["spread"], s["entered"])
+            save()
+
+
+async def follow(e, now):
+    """A logged trade (or a NO TRADE's DOL check) over the M1 candles closed since its last look. A candle that
+    reaches both the stop and a TP counts the stop: the report errs on the safe side."""
+    start, sell = e["checked"], e["side"] == "sell"
+    if now - start >= 60_000:
+        for t, _, h, low, _, _ in await ct.bars(e["symbol"], "M1", min((now - start) // 60_000 + 2, 1500)):
+            if t < start or t + 60_000 > now:
+                continue
+            if e["kind"] == "no_trade":
+                if low <= e["dol"] if sell else h >= e["dol"]:
+                    e.update(dol_hit=t, status="done")
+                    break
+            else:  # a SELL closes at the Ask (Bid + spread), a BUY at the Bid
+                if h + e["spread"] >= e["sl"] if sell else low <= e["sl"]:
+                    e.update(sl_hit=t, status="closed")
+                    break
+                for k, tp in enumerate(e["tps"]):
+                    if e["hits"][k] is None and (low + e["spread"] <= tp if sell else h >= tp):
+                        e["hits"][k] = t
+                if all(e["hits"]):
+                    e["status"] = "closed"
+                    break
+            e["checked"] = t + 60_000
+    if e["status"] in ("entered", "watching") and now - e.get("entered", e["created"]) > (
+            DAY if e["kind"] == "no_trade" else TRADE_DAYS * DAY):
+        e["status"] = "done" if e["kind"] == "no_trade" else "closed"
+
+
+def r_at(e, k):
+    """R of a logged trade had it closed at TP k+1: that TP's R if it came before the stop, -1 if the stop came
+    first, 0 if neither (still open or timed out); None when the trade has no such TP."""
+    if k >= len(e["tps"]):
+        return None
+    hit, stop = e["hits"][k], e.get("sl_hit")
+    if hit is not None and (stop is None or hit < stop):
+        return abs(e["tps"][k] - e["entry"]) / abs(e["entry"] - e["sl"])
+    return -1.0 if stop is not None else 0.0
+
+
+def session_of(ms):
+    t = datetime.fromtimestamp(ms / 1000, NY)
+    h = t.hour + t.minute / 60
+    if t.weekday() == 5 or (t.weekday() == 6 and h < 17) or (t.weekday() == 4 and h >= 17):
+        return "Fundjavë"
+    return ("Asia" if h >= 20 else "London" if 2 <= h < 5 else "NY AM" if 7 <= h < 10 else "NY PM" if 13.5 <= h < 16
+            else "Jashtë kill zone")
+
+
+def week_report(entries, start, end):
+    """The Sunday-evening Telegram report: what ILOS planned, what entered, and what each choice earned."""
+    kinds = Counter(e["kind"] for e in entries)
+    trades = [e for e in entries if "entry" in e]
+    out = [f"📊 ILOS — java {at(start, TIRANA, '%d.%m')}–{at(end, TIRANA, '%d.%m')}",
+           f"Analiza: {len(entries)} · PLAN {kinds['plan']} · CONFIRMED {kinds['confirmed']} · NO TRADE {kinds['no_trade']}"]
+    if kinds["plan"]:
+        st = Counter(e["status"] for e in entries if e["kind"] == "plan")
+        hyr = sum(1 for e in entries if e["kind"] == "plan" and "entry" in e)
+        out.append(f"PLAN-et: HYR {hyr} · SL para hyrjes {st['failed_sl']} · TP1 para zonës {st['missed_tp1']} · "
+                   f"vonë {st['late']} · skaduan {st['expired']} · zëvendësuar {st['replaced']}"
+                   + (f" · ende në pritje {st['waiting']}" if st["waiting"] else ""))
+    if not trades:
+        out.append("Asnjë hyrje këtë javë.")
+    else:
+        depth = max(len(e["tps"]) for e in trades)
+        out.append(f"Hyrjet ({len(trades)}): " + " · ".join(
+            f"TP{k + 1} {sum((r_at(e, k) or 0) > 0 for e in trades)}/{sum(len(e['tps']) > k for e in trades)}"
+            for k in range(depth)) + f" · SL para TP1 {sum(r_at(e, 0) < 0 for e in trades)}"
+            + f" · ende hapur {sum(e['status'] == 'entered' for e in trades)}")
+        out.append("R me dalje te " + " · ".join(
+            f"TP{k + 1}: {sum(r_at(e, k) for e in trades if r_at(e, k) is not None):+.1f}R" for k in range(depth)))
+        for title, key in (("Simboli", lambda e: e["symbol"]), ("Drejtimi", lambda e: e["side"].upper()),
+                           ("Hyrja", lambda e: "HYR" if e["kind"] == "plan" else "CONFIRMED"),
+                           ("Zona", lambda e: e["zone_tf"]), ("Lloji", lambda e: e["zone_type"]),
+                           ("Sesioni", lambda e: session_of(e["entered"])), ("Conviction", lambda e: e["conviction"] or "—")):
+            groups = {}
+            for e in trades:
+                groups.setdefault(key(e), []).append(e)
+            out.append(f"{title}: " + " | ".join(
+                f"{name} {len(es)} · TP1 {sum(r_at(e, 0) > 0 for e in es)}/{len(es)} · {sum(r_at(e, 0) for e in es):+.1f}R"
+                for name, es in sorted(groups.items(), key=lambda kv: -len(kv[1]))))
+    nt = [e for e in entries if e["kind"] == "no_trade" and e.get("dol")]
+    if nt:
+        out.append(f"NO TRADE me DOL: {len(nt)} · çmimi e arriti DOL-in pa ne: {sum(e['dol_hit'] is not None for e in nt)}")
+    out.append("(R me dalje te TP1 = sikur çdo hyrje të mbyllej e gjitha te TP1; po kështu TP2 dhe TP3.)")
+    return "\n".join(out)
+
+
+def report_due(now):
+    """The last Sunday 21:00 in Tirana at or before `now`: the weekly report's moment."""
+    t = datetime.fromtimestamp(now / 1000, TIRANA)
+    d = (t - timedelta(days=(t.weekday() + 1) % 7)).replace(hour=21, minute=0, second=0, microsecond=0)
+    return int((d if d <= t else d - timedelta(days=7)).timestamp() * 1000)
+
+
+async def weekly_report(now):
+    due = report_due(now)
+    if state.setdefault("last_report", due) >= due:  # the first start does not send last week's report
+        return
+    start = due - 7 * DAY
+    entries = [e for e in state["journal"] if start <= e["created"] < due]
+    if entries and not await telegram(week_report(entries, start, due)):
+        return  # Telegram failed: try again at the next look
+    state["last_report"] = due
+    state["journal"] = [e for e in state["journal"]
+                        if e["created"] > due - 180 * DAY or e["status"] in ("waiting", "entered", "watching")]
+    save()
 
 
 async def watch():
-    """Every 10 s: each waiting ILOS plan against the live candles."""
+    """Every 10 s the waiting plans; every minute the logged trades and the Sunday-evening report."""
+    tick = 0
     while True:
         await asyncio.sleep(10)
-        if not (ct.ready.is_set() and state["setups"]):
+        tick += 1
+        if not ct.ready.is_set():
             continue
         now = now_ms()
-        for symbol, s in list(state["setups"].items()):
-            try:
-                if await check_setup(symbol, s, now) and state["setups"].get(symbol) is s:
-                    del state["setups"][symbol]
-                    save()
-            except Exception as e:
-                log.warning("plan %s failed: %s", symbol, e)
+        await step_plans(now)
+        if tick % 6 == 0:
+            for e in state["journal"]:
+                if e["status"] in ("entered", "watching"):
+                    try:
+                        await follow(e, now)
+                    except Exception as ex:
+                        log.warning("journal %s %s failed: %s", e["symbol"], e["kind"], ex)
+            save()
+            await weekly_report(now)
 
 
 async def telegram_check():

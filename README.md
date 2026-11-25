@@ -7,7 +7,12 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
 |---|---|
 | `get_prices` | Bid, Ask dhe spread tani për XAUUSD dhe BTCUSD, me orën UTC, Tiranë, New York dhe MT5 |
 | `get_market_data` | Qirinjtë (Bid OHLC + volum tik-esh) të XAUUSD ose BTCUSD, çmimin tani dhe nivelet LEVELS |
-| `watch_setup` | Vetëm për planin e ILOS-it: ndjek zonën dhe dërgon një mesazh në Telegram, **HYR TANI** me SL dhe TP1–TP3, kur çmimi prek zonën dhe M5 (M1 për zonat M15/M5) mbyllet përtej swing-ut të fundit |
+| `watch_setup` | Vetëm për ILOS-in. PLAN: ndjek zonën dhe dërgon një mesazh në Telegram, **HYR TANI** me SL dhe TP1–TP3, kur çmimi prek zonën dhe M5 (M1 për zonat M15/M5) mbyllet përtej swing-ut të fundit. CONFIRMED: vetëm e regjistron hyrjen |
+| `log_no_trade` | Vetëm për ILOS-in: regjistron NO TRADE-n dhe kontrollon në heshtje nëse çmimi arriti DOL-in brenda 24 orëve |
+
+Çdo PLAN, hyrje dhe NO TRADE shkon në një ditar. Hyrjet ndiqen në heshtje në M1 deri te SL-ja ose TP-ja e fundit, dhe
+**të dielën në 21:00** (ora e Tiranës) vjen një raport i vetëm në Telegram: TP1/TP2/TP3 dhe SL-të, R-ja me dalje te
+çdo TP, dhe ndarja sipas simbolit, drejtimit, zonës, llojit të zonës, sesionit dhe conviction-it.
 
 `get_market_data`:
 - **Timeframe-t:** MN1, W1, D1, H4, H1, M30, M15, M5, M1 (default: D1, H4, H1, M15, M5, M1).

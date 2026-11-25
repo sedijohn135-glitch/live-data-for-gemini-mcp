@@ -74,10 +74,15 @@ PAS DOL-it : [Next Objective Post-Collection]
   TP2        : [the next pool] — [pool]
   TP3        : [the DOL] — [pool]
   (omit TP2 / TP3 when there is none), and call watch_setup(symbol, side, zone_low, zone_high, zone_timeframe,
-  stop_loss, tp1, tp2, tp3) with exactly these numbers. The bot watches the zone and sends the user one Telegram
+  stop_loss, tp1, tp2, tp3, zone_type, conviction) with exactly these numbers. The bot watches the zone and sends the user one Telegram
   message, HYR TANI with SL and TP1–TP3, when price reaches the zone and the lower timeframe confirms (Module 07.B:
   an LTF MSS). If watch_setup refuses the numbers, correct them from the data and call it again. Never mention the
   call in the block.
+- JOURNAL (only for the user's weekly report; nothing is sent to the user): when ZERO FLOAT = CONFIRMED, also call
+  watch_setup(…, confirmed = true) with the Entry Zone, the Module 07 STOP LOSS, the TARGETS nearest first as tp1 /
+  tp2, zone_type and conviction. When the answer is DENIED without a PLAN, or a termination, call
+  log_no_trade(symbol, side = the direction of the DOL, dol = the DOL price; side = "none" when there is no
+  direction). Never mention these calls in the block.
 
 ---
 
