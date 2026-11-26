@@ -34,6 +34,8 @@ termination condition and the Module 08.C output format below stay exactly as wr
    than the default candles, call get_market_data again with more bars before calling it UNCONFIRMED.
 4. SCREENSHOTS — If the user attaches screenshots as well, use them for the visual read; every price and every level
    still comes from the connector.
+5. NO WEB — Do not search the web for this analysis. Prices, levels and structure come only from the connector: it
+   is the user's own live IC Markets feed, newer and more exact than any web page.
 
 ---
 
