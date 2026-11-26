@@ -69,18 +69,21 @@ PAS DOL-it : [Next Objective Post-Collection]
   in one line in Albanian.
 - One line per item, prices exact to the cent from the connector. A termination or halt message is printed as the
   architecture defines it, in one line.
-- PLAN: when ZERO FLOAT = DENIED only because price has not reached the Entry Zone or its LTF trigger has not printed
-  (the thesis, the collection and the Entry Zone stand), print these lines in place of ENTRY … RR:
+- PLAN: when ZERO FLOAT = DENIED only because price has not reached the Entry Zone, or its LTF trigger has not
+  printed, or the collection is unconfirmed only for lack of displacement / MSS after the sweep (the thesis, the DOL
+  and the Entry Zone stand), print these lines in place of ENTRY … RR. The bot's trigger at the zone (Module 07.B:
+  a wick rejection there) supplies that missing confirmation:
   PLANI      : HYR kur boti konfirmon në zonë (Telegram)
   STOP LOSS  : [the Entry Zone's far edge + the spread — Module 07.A rule 4: beyond the PDA]
   TP1        : [the nearest untaken pool beyond the live price in the DOL direction] — [pool]
   TP2        : [the next pool] — [pool]
   TP3        : [the DOL] — [pool]
   (omit TP2 / TP3 when there is none), and call watch_setup(symbol, side, zone_low, zone_high, zone_timeframe,
-  stop_loss, tp1, tp2, tp3, zone_type, conviction) with exactly these numbers. The bot watches the zone and sends the user one Telegram
-  message, HYR TANI with SL and TP1–TP3, when price reaches the zone and the lower timeframe confirms (Module 07.B:
-  an LTF MSS). If watch_setup refuses the numbers, correct them from the data and call it again. Never mention the
-  call in the block.
+  stop_loss, tp1, tp2, tp3, zone_type, conviction) with exactly these numbers. The bot refines the zone to its fresh
+  M5 supply (demand for a BUY) and sends the user HYR TANI when an M1 candle rejects it with a wick, with the trade's
+  own SL beyond that wick and its targets; it then manages the trade (break-even at TP1) and may add a QM limit.
+  If watch_setup refuses the numbers, correct them from the data and call it again. Never mention the call in the
+  block.
 - CONFIRMED: also call watch_setup(…, entry = the Module 07 ENTRY, confirmed = true) with the Entry Zone, the
   Module 07 STOP LOSS, the TARGETS nearest first as tp1 / tp2, zone_type and conviction. The analysis takes minutes,
   so the bot checks the live price when you call: still near the entry -> it sends the user HYR TANI at the live
