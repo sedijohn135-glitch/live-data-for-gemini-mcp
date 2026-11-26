@@ -397,7 +397,8 @@ def tool(fn=None, annotations=READ):
 @tool
 async def get_prices() -> str:
     """Exact live prices right now for XAUUSD (gold) and BTCUSD (bitcoin) from the user's IC Markets account:
-    bid, ask and spread, with the current time in UTC, Tirana, New York and MT5 server time."""
+    bid, ask and spread, with the current time in UTC, Tirana, New York and MT5 server time. Use this, never a
+    web search, for these prices."""
     now = now_ms()
     return "\n".join([f"IC Markets live quotes · {clock(now)}"] + [quote_line(s, *await quote(s)) for s in SYMBOLS])
 
@@ -411,10 +412,11 @@ async def get_market_data(
 ) -> str:
     """Live candles (Bid OHLC + tick volume) and the current quote of XAUUSD or BTCUSD from the user's IC Markets
     account, for any trading skill or chart analysis. They are the same candles as the IC Markets MT5 charts: use
-    this instead of chart screenshots. The newest candle of each timeframe is the one still forming, marked *.
-    A LEVELS section follows, computed exactly from these candles: day, week and session highs/lows, the New York
-    midnight open, and per D1/H4/H1/M15/M5 the untouched swing highs (BSL) and lows (SSL), equal highs/lows, open
-    FVGs and the last sweeps / breaks."""
+    this instead of chart screenshots, and never search the web for these prices or levels (web pages quote other
+    feeds, and older). The newest candle of each timeframe is the one still forming, marked *. A LEVELS section
+    follows, computed exactly from these candles: day, week and session highs/lows, the New York midnight open,
+    and per W1/D1/H4/H1/M15/M5 the untouched swing highs (BSL) and lows (SSL), equal highs/lows, open FVGs, order
+    blocks, breakers and the last sweeps / breaks."""
     return await market_data(symbol, timeframes, bars, time_zone)
 
 
