@@ -13,6 +13,7 @@ import re
 import time
 import urllib.request
 from collections import Counter
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal
@@ -23,6 +24,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
+from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 
 from ctrader import PERIOD_MIN, CTrader, CTraderError
@@ -328,7 +330,7 @@ def quote_line(symbol, digits, bid, ask):
     return f"{symbol}: Bid {num(bid)} · Ask {num(ask)} · Spread {num(ask - bid)} ({(ask - bid) / bid * 100:.3f}%)"
 
 
-async def market_data(symbol, timeframes, bars, zone):
+async def market_data(symbol, timeframes, bars, zone, levels=True):
     tfs = [t.strip().upper() for t in timeframes.split(",") if t.strip()]
     if bad := [t for t in tfs if t not in DEFAULT_BARS]:
         raise ValueError(f"Unknown timeframe {bad}. Use {','.join(DEFAULT_BARS)}")
@@ -358,6 +360,8 @@ async def market_data(symbol, timeframes, bars, zone):
         found[tf] = rows
         out += ["", f"## {tf} — {len(rows)} candles", "time,open,high,low,close,volume"]
         out += [f"{k},{num(o)},{num(h)},{num(l)},{num(c)},{v}{'*' if live else ''}" for k, o, h, l, c, v, live in rows]
+    if not levels:
+        return "\n".join(out)
     levels = day_levels(h1, now, num) if h1 else []
     for tf in LEVEL_TFS:
         if found.get(tf):
@@ -375,14 +379,21 @@ mcp = MCPServer(
                  "two symbols, call get_market_data instead. Use watch_setup and log_no_trade only when the active skill "
                  "says so (ILOS).",
 )
+# The same data with no method in it, for an AI that analyses on its own (/raw/<MCP_SECRET>): quotes and candles,
+# no LEVELS, no ICT words, no ILOS tools.
+raw = MCPServer(
+    "IC Markets Raw Data",
+    instructions="Live market data of XAUUSD (gold) and BTCUSD (bitcoin) from the user's IC Markets account: the "
+                 "current quotes and the candles, the same as the user's MT5 charts. Raw data only.",
+)
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
 SYMBOL = Annotated[Literal["XAUUSD", "BTCUSD"], Field(description="XAUUSD (gold) or BTCUSD (bitcoin)")]
 
 
-def tool(fn=None, annotations=READ):
-    """mcp.tool that tells the model WHY a call failed (MCP v2 hides the text of any exception but ToolError),
-    e.g. 'cTrader is not connected' or a bad timeframe."""
+def tool(fn=None, annotations=READ, on=None, name=None):
+    """mcp.tool (or the `on` server's) that tells the model WHY a call failed (MCP v2 hides the text of any
+    exception but ToolError), e.g. 'cTrader is not connected' or a bad timeframe."""
     def register(fn):
         @functools.wraps(fn)
         async def run(*args, **kwargs):
@@ -390,7 +401,7 @@ def tool(fn=None, annotations=READ):
                 return await fn(*args, **kwargs)
             except (ValueError, CTraderError) as e:
                 raise ToolError(str(e)) from e
-        return mcp.tool(annotations=annotations, structured_output=False)(run)
+        return (on or mcp).tool(name=name, annotations=annotations, structured_output=False)(run)
     return register(fn) if fn else register
 
 
@@ -879,6 +890,39 @@ async def warm_up():
             log.warning("warm-up %s: %s", s, e)
 
 
+@tool(on=raw, name="get_prices")
+async def raw_prices() -> str:
+    """Live quotes right now for XAUUSD (gold) and BTCUSD (bitcoin) from the user's IC Markets account: bid, ask
+    and spread, with the current time in UTC, Tirana, New York and MT5 server time."""
+    return await get_prices()
+
+
+@tool(on=raw, name="get_market_data")
+async def raw_market_data(
+    symbol: SYMBOL,
+    timeframes: Annotated[str, Field(description="Comma list from MN1,W1,D1,H4,H1,M30,M15,M5,M1")] = "D1,H4,H1,M15,M5,M1",
+    bars: Annotated[int, Field(ge=0, le=2000, description="Candles per timeframe; 0 = MN1 12, W1 26, D1 40, H4 60, H1 72, M30 96, M15 96, M5 144, M1 90")] = 0,
+    time_zone: Annotated[Literal["new_york", "mt5_server", "utc", "tirana"], Field(description="Clock of the candle times; mt5_server = the time axis of the MT5 charts")] = "new_york",
+) -> str:
+    """Live candles (Bid OHLC + tick volume) and the current quote of XAUUSD or BTCUSD from the user's IC Markets
+    account, the same candles as its MT5 charts. The newest candle of each timeframe is the one still forming,
+    marked *."""
+    return await market_data(symbol, timeframes, bars, time_zone, levels=False)
+
+
+def build_app(secret):
+    """The HTTP app: the ILOS connector at /mcp/<secret>, the raw one at /raw/<secret>, and /health."""
+    apps = [server.streamable_http_app(streamable_http_path=f"/{prefix}/{secret}", stateless_http=True,
+                                       json_response=True, host="0.0.0.0") for server, prefix in ((mcp, "mcp"), (raw, "raw"))]
+
+    @asynccontextmanager
+    async def lifespan(_):
+        async with apps[0].router.lifespan_context(apps[0]), apps[1].router.lifespan_context(apps[1]):
+            yield
+
+    return Starlette(routes=[r for a in apps for r in a.routes], lifespan=lifespan)
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request):
     return JSONResponse({"ctrader": "connected" if ct.ready.is_set() else "disconnected"})
@@ -894,8 +938,7 @@ async def main():
     cid = env("CTRADER_CLIENT_ID")  # not a secret (it appears in OAuth links); the shape explains auth failures
     log.info("cTrader client id %s…%s, %d chars, %s", cid[:6], cid[-3:], len(cid),
              "format ok" if re.fullmatch(r"\d+_[A-Za-z0-9]+", cid) else "UNEXPECTED format (expected 12345_abc…)")
-    app = mcp.streamable_http_app(streamable_http_path=f"/mcp/{secret}", stateless_http=True, json_response=True,
-                                  host="0.0.0.0")
+    app = build_app(secret)
     # access_log off: every request line would print the secret URL into the logs
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT", "8080")), access_log=False))
     tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check())]

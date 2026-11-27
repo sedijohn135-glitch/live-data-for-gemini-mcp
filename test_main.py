@@ -433,11 +433,12 @@ async def check_journal():
 
 
 async def check_http():
-    """The endpoint the Gemini connector calls: secret path, stateless JSON, any Host header (Railway domain)."""
+    """The endpoints the connectors call: secret path, stateless JSON, any Host header (Railway domain). /mcp/ for
+    ILOS (data, LEVELS, plans), /raw/ for an AI that analyses on its own (quotes and candles only)."""
     path = "/mcp/test-secret-0123456789"
     main.ct = FakeCT()
     main.ct.data["M15"] = series(P15, 10, main.now_ms() // P15 * P15)
-    app = main.mcp.streamable_http_app(streamable_http_path=path, stateless_http=True, json_response=True, host="0.0.0.0")
+    app = main.build_app("test-secret-0123456789")
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8765, log_level="warning"))
     task = asyncio.create_task(server.serve())
     while not server.started:
@@ -459,6 +460,14 @@ async def check_http():
                 ["new_york", "mt5_server", "utc", "tirana"]
             result = await client.call_tool("get_market_data", {"symbol": "XAUUSD", "timeframes": "H2"})
             assert result.is_error and "Unknown timeframe" in result.content[0].text, result.content[0].text
+        async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert set(tools) == {"get_prices", "get_market_data"} and all(t.annotations.read_only_hint for t in tools.values())
+            words = " ".join(t.description or "" for t in tools.values())
+            assert not any(w in words for w in ("ILOS", "FVG", "BSL", "liquidity", "LEVELS", "skill")), words
+            text = (await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})).content[0].text
+            assert "## M15 — 3 candles" in text and "LEVELS" not in text and "FVG" not in text, text
+            assert "XAUUSD: Bid" in (await client.call_tool("get_prices", {})).content[0].text
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
@@ -472,6 +481,8 @@ async def check_http():
 
         assert await asyncio.to_thread(post, path) == 200
         assert await asyncio.to_thread(post, "/mcp") == 404 and await asyncio.to_thread(post, "/mcp/wrong") == 404
+        assert await asyncio.to_thread(post, "/raw/test-secret-0123456789") == 200
+        assert await asyncio.to_thread(post, "/raw/wrong") == 404
     finally:
         server.should_exit = True
         await task

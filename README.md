@@ -61,7 +61,7 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
    serveri e rinovon vetë.
 4. **Settings → Networking → Generate Domain**.
 
-Linku për Gemini: `https://<domain>/mcp/<MCP_SECRET>`. Mos e ndaj: kushdo me të lexon çmimet (tregtim nuk bëhet
+Linku për Gemini: `https://<domain>/mcp/<MCP_SECRET>`. Për një AI që analizon vetë, pa asnjë metodë (p.sh. Claude), përdor `https://<domain>/raw/<MCP_SECRET>`: jep vetëm çmimet dhe qirinjtë, pa LEVELS dhe pa tool-et e ILOS-it. Mos e ndaj: kushdo me të lexon çmimet (tregtim nuk bëhet
 dot).
 
 ### 3. Gemini
