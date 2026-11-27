@@ -4,6 +4,7 @@ liquidity levels computed exactly from those candles. It never trades. Its other
 plan's entry zone and send the user one Telegram message, HYR TANI with SL and TPs, when the entry confirms; and log
 every plan, entry and NO TRADE silently for one Telegram report on Sunday evening."""
 import asyncio
+import difflib
 import functools
 import hashlib
 import json
@@ -383,8 +384,8 @@ mcp = MCPServer(
 # no LEVELS, no ICT words, no ILOS tools.
 raw = MCPServer(
     "IC Markets Raw Data",
-    instructions="Live market data of XAUUSD (gold) and BTCUSD (bitcoin) from the user's IC Markets account: the "
-                 "current quotes and the candles, the same as the user's MT5 charts. Raw data only.",
+    instructions="Live market data of any symbol of the user's IC Markets account (gold, crypto, forex, indices...): "
+                 "the current quotes and the candles, the same as the user's MT5 charts. Raw data only.",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -890,24 +891,43 @@ async def warm_up():
             log.warning("warm-up %s: %s", s, e)
 
 
+RAW_SYMBOL = Annotated[str, Field(description="Any symbol of the user's IC Markets account, named as there, "
+                                               "e.g. XAUUSD, BTCUSD, EURJPY, US30")]
+
+
+def account_symbol(name):
+    """The account's own name for `name` ("us 30" -> US30, "eur/jpy" -> EURJPY), or a ValueError naming the closest
+    ones, so the model can retry."""
+    key = name.strip().upper().replace("/", "").replace(" ", "")
+    if key in ct.symbols:
+        return key
+    if not ct.symbols:
+        raise ValueError("The IC Markets connection is starting; try again in a minute")
+    close = difflib.get_close_matches(key, list(ct.symbols), n=8, cutoff=0.5)
+    raise ValueError(f"{name} is not a symbol on this IC Markets account" + (f"; closest: {', '.join(close)}" if close else ""))
+
+
 @tool(on=raw, name="get_prices")
-async def raw_prices() -> str:
-    """Live quotes right now for XAUUSD (gold) and BTCUSD (bitcoin) from the user's IC Markets account: bid, ask
-    and spread, with the current time in UTC, Tirana, New York and MT5 server time."""
-    return await get_prices()
+async def raw_prices(
+    symbols: Annotated[str, Field(description="Comma list of symbols of the user's IC Markets account")] = "XAUUSD,BTCUSD",
+) -> str:
+    """Live quotes right now from the user's IC Markets account: bid, ask and spread of each symbol, with the
+    current time in UTC, Tirana, New York and MT5 server time."""
+    names = [account_symbol(x) for x in symbols.split(",") if x.strip()]
+    return "\n".join([f"IC Markets live quotes · {clock(now_ms())}"] + [quote_line(n, *await quote(n)) for n in names])
 
 
 @tool(on=raw, name="get_market_data")
 async def raw_market_data(
-    symbol: SYMBOL,
+    symbol: RAW_SYMBOL,
     timeframes: Annotated[str, Field(description="Comma list from MN1,W1,D1,H4,H1,M30,M15,M5,M1")] = "D1,H4,H1,M15,M5,M1",
     bars: Annotated[int, Field(ge=0, le=2000, description="Candles per timeframe; 0 = MN1 12, W1 26, D1 40, H4 60, H1 72, M30 96, M15 96, M5 144, M1 90")] = 0,
     time_zone: Annotated[Literal["new_york", "mt5_server", "utc", "tirana"], Field(description="Clock of the candle times; mt5_server = the time axis of the MT5 charts")] = "new_york",
 ) -> str:
-    """Live candles (Bid OHLC + tick volume) and the current quote of XAUUSD or BTCUSD from the user's IC Markets
-    account, the same candles as its MT5 charts. The newest candle of each timeframe is the one still forming,
-    marked *."""
-    return await market_data(symbol, timeframes, bars, time_zone, levels=False)
+    """Live candles (Bid OHLC + tick volume) and the current quote of any symbol of the user's IC Markets account
+    (gold, crypto, forex, indices...), the same candles as its MT5 charts. The newest candle of each timeframe is
+    the one still forming, marked *."""
+    return await market_data(account_symbol(symbol), timeframes, bars, time_zone, levels=False)
 
 
 def build_app(secret):

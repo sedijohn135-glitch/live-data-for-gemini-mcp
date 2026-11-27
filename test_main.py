@@ -468,6 +468,15 @@ async def check_http():
             text = (await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})).content[0].text
             assert "## M15 — 3 candles" in text and "LEVELS" not in text and "FVG" not in text, text
             assert "XAUUSD: Bid" in (await client.call_tool("get_prices", {})).content[0].text
+            main.ct.ids = {**main.ct.ids, "US30": 3}  # any symbol of the account, as the user names it
+            main.ct.symbols["US30"] = 3
+            main.ct.prices[3] = {"bid": 44000.5, "ask": 44002.5}
+            text = (await client.call_tool("get_market_data", {"symbol": "us 30", "timeframes": "M15", "bars": 3})).content[0].text
+            assert text.startswith("US30 — IC Markets live data") and "US30: Bid 44000.50" in text, text
+            text = (await client.call_tool("get_prices", {"symbols": "us30, xauusd"})).content[0].text
+            assert "US30: Bid" in text and "XAUUSD: Bid" in text, text
+            result = await client.call_tool("get_market_data", {"symbol": "EURJPY"})
+            assert result.is_error and "EURJPY is not a symbol on this IC Markets account" in result.content[0].text
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
