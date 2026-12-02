@@ -82,7 +82,8 @@ def load_state():
 
 
 state = {k: v for k, v in load_state().items()
-         if k in ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads")}
+         if k in ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads",
+                  "hybrid_report")}
 state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
 state.setdefault("journal", [])  # every ILOS plan, entry and NO TRADE, for the Sunday-evening report
 
@@ -982,9 +983,11 @@ async def sniper_context(
     Read-only. Prices are Bid (as the MT5 chart), points = price units; times are MT5 server time (New York + 7h),
     MM-DD HH:MM, candle open times; HH:MM alone = today. Closed candles only for ATR, swings, structure, displacement
     and statistics; the forming candle counts for filled / taken / touched.
-    - meta: bid, ask, spread, time, last_m1, market_open (last M1 candle <= 5 min old), window (ICT Asian range
-      02-07, Asia session 01-09, London KZ 09-12, London Silver Bullet 10-11, NY KZ 14-17, NY AM Silver Bullet
-      17-18, NY lunch 19-20, PM Silver Bullet 21-22), trading_day.
+    - meta: bid, ask, spread, time, last_m1, market_open (last M1 candle <= 5 min old), window = the V17 windows
+      now (ICT Asian range 02-07, Asia session 01-09, London OR 08:30-09, London KZ 09-12, London Silver Bullet
+      10-11, NY OR 14-14:30, NY KZ 14-17, NY AM Silver Bullet 17-18, NY lunch 19-20, PM OR 20:30-21, PM Silver
+      Bullet 21-22, Last Hour 22-23, ICT macro HH:MM = ±10 min around 09:33, 11:03, 15:00, 16:00, 17:00, 18:00,
+      20:20, 22:00, 22:15, 22:40, 22:50), trading_day.
     - atr: ATR14 (simple mean true range) of H1, M15, M5; ADR5 = mean range of the last 5 closed days.
     - levels: day open/high/low, midnight_open (open of the 07:00 candle), PDH/PDL, PWH/PWL, PMH/PML; sessions
       today (asian 02-07, london_kz 09-12, ny_kz 14-17; done=false while still running) and prev_ny_kz.
@@ -1023,8 +1026,9 @@ async def sniper_context(
       same per Asia session (01-09) / London KZ (09-12) / NY KZ (14-17) when it has >= 30 first tests.
     - news: high-impact USD events from 60 min ago to 180 min ahead (MT5 time), or news_status unavailable: then
       check the news elsewhere, never assume there are none.
-    - order_check (with check_order): untouched / filled (time) / first_test_missed (price came within 0.2 A of the
-      entry, then 0.5 A away without filling: cancel it) / expired (now is past expires_at)."""
+    - order_check (with check_order): untouched / filled (time) / first_test_missed (judged on closed M5 candles: one
+      came within 0.2 A of the entry, a later one 0.5 A away, without a fill: cancel it) / expired (now is past
+      expires_at)."""
     now = now_ms()
     order = check_order and (check_order.side, check_order.entry, mt5_input(check_order.placed_at, now),
                              mt5_input(check_order.expires_at, now))
@@ -1140,6 +1144,7 @@ async def main():
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT", "8080")), access_log=False))
     hybrid = SimpleNamespace(  # the hybrid mode shares this process's cTrader connection, candle cache and core/
         ready=ct.ready.is_set, quote=quote, news=hybrid_news, env=env, state=state, save=save, log_path=HYBRID_LOG,
+        telegram=telegram,
         candles=lambda symbol, tf, count: history(symbol, tf, count, None, now_ms()),
         snapshot=lambda symbol: sniper_json(symbol))
     tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(hybrid))]

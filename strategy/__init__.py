@@ -30,6 +30,9 @@ class Params:
     time_filter: str = "kz"  # on the fill time {kz, kz+07-09, all_day}
     bias: str = "none"  # {none, judas: only the day bias direction, dol: judas + counter-bias once its pool is taken}
     news: str = "tag"  # fills within 30 min of the US data times {tag, exclude}
+    first_test_tf: str = "M1"  # v1.1: M5 = the first test judged on closed M5 candles
+    bid_levels: bool = False  # v1.1: True = every level in Bid for both sides, MT5 prices = BUY entry + spread,
+    #                           SELL SL / TP + spread (v1: a BUY limit filled on the Ask at the Bid-level entry)
     spread: float = 0.15  # Ask = Bid + spread
     commission: float = 0.07  # points per round turn (USD 7 per lot of 100 oz)
     slippage: float = 0.05  # on stop exits

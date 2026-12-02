@@ -2,70 +2,72 @@
 server can reuse simulate() to record what price did after each live candidate."""
 import bisect
 
+import core
 from strategy import MIN, TIME_FILTERS, in_windows, news_tagged
 
+CANCELLED = {"first test missed": "first test missed", "expired": "expired", "tp touched": "tp touched",
+             "pending": "pending at data end"}
 
-def simulate(o, m1, k0, p):
+
+def simulate(o, m1, k0, p, news_times=None):
     """One order from M1 index k0 (the first candle after placement) -> its result dict.
-    Fills: BUY when Bid low + spread <= entry, SELL when Bid high >= entry, at the entry. Before the fill: cancel at
-    expiry, after a missed first test (within 0.2 A, then 0.5 A away), or on a TP touch (variant). Stops: BUY when
-    Bid low <= SL, SELL when Bid high + spread >= SL, plus slippage. Worst case in one candle: SL before TP, a fill
-    and an SL = a loss, and no TP in the fill candle."""
+    Pricing: v1 (p.bid_levels False) treats the BUY entry as an Ask price and SELL SL / TP as Ask prices; v1.1
+    (True) has every level in Bid for both sides, so a BUY fills when the Bid reaches the entry (MT5 price = entry +
+    spread) and SELL SL / TP trigger when the Bid reaches them (MT5 = + spread). The spread is paid in the price.
+    Before the fill (core.pending_limit): expiry, the first test (on M1 or closed M5 candles), the TP touch variant.
+    After it: stops plus slippage; worst case in one candle: SL before TP, a fill and an SL = a loss, no TP in the
+    fill candle. news_times: high-impact news (ms) for the ±30 min check, default the US data times."""
     buy, sp, a = o["side"] == "BUY", p.spread, o["a"]
     sgn, entry = (1 if buy else -1), o["entry"]
     res = {"id": o["id"], "side": o["side"], "placed_t": o["placed_t"], "fill_t": None, "exit_t": None, "r": None,
            "mae": None, "mae_a": None, "news": False}
-    near, fill = False, None
+    ask = 0.0 if p.bid_levels else sp  # added to the Bid where v1 compares Ask prices
     expiry = o["placed_t"] + p.expiry_min * MIN  # from the variant's params, not the detection cache
-    for k in range(k0, len(m1)):
-        t, _, hi, lo, _, _ = m1[k]
-        if t >= expiry:
-            return {**res, "status": "expired", "exit_t": t}
-        lo_, hi_ = (lo + sp, hi + sp) if buy else (lo, hi)  # the side of the book a limit fills on
-        if (lo_ <= entry) if buy else (hi_ >= entry):
-            fill = k
-            break
-        if p.tp_touch_cancel and ((hi >= o["tp"]) if buy else (lo + sp <= o["tp"])):
-            return {**res, "status": "tp touched", "exit_t": t}
-        if near and ((hi_ >= entry + 0.5 * a) if buy else (lo_ <= entry - 0.5 * a)):
-            return {**res, "status": "first test missed", "exit_t": t}
-        near = near or ((lo_ <= entry + 0.2 * a) if buy else (hi_ >= entry - 0.2 * a))
-    if fill is None:
-        return {**res, "status": "pending at data end"}
+    status, at = core.pending_limit(o["side"], entry, expiry, m1, k0, a, ask, o["tp"], p.tp_touch_cancel,
+                                    5 if p.first_test_tf == "M5" else 1)
+    if status != "filled":
+        return {**res, "status": CANCELLED[status], "exit_t": at}
+    fill = at
     t_fill = m1[fill][0]
-    res.update(fill_t=t_fill, news=news_tagged(t_fill))
+    tagged = news_tagged(t_fill) if news_times is None else any(abs(t_fill - n) <= 30 * MIN for n in news_times)
+    res.update(fill_t=t_fill, news=tagged)
     if not in_windows(t_fill, TIME_FILTERS[p.time_filter]):
         return {**res, "status": "fill outside the time filter", "fill_t": None}
-    if p.news == "exclude" and res["news"]:
+    if p.news == "exclude" and tagged:
         return {**res, "status": "news excluded", "fill_t": None}
 
-    risk = o["risk"] + p.commission + p.slippage  # 1R: entry to SL plus costs
+    cost = sp if p.bid_levels else 0.0  # v1.1: the spread is paid in the fill (BUY) or the exit (SELL) price
+    price = entry + cost if buy else entry  # what the fill cost
+    exit_add = 0.0 if buy else cost  # SELL exits at the Ask
+    risk = o["risk"] + cost + p.commission + p.slippage  # 1R: entry to SL plus costs
     stop, half, worst = o["sl"], None, entry
+    hit = lambda level, b: (b[2] >= level) if buy else (b[3] + ask <= level)  # noqa: E731  TP side
+    stopped = lambda level, b: (b[3] <= level) if buy else (b[2] + ask >= level)  # noqa: E731  SL side
     for k in range(fill, len(m1)):
-        t, _, hi, lo, _, _ = m1[k]
-        worst = min(worst, lo) if buy else max(worst, hi + sp)
-        if (lo <= stop) if buy else (hi + sp >= stop):
-            out = stop - sgn * p.slippage
-            pnl = (out - entry) * sgn
+        b = m1[k]
+        t = b[0]
+        worst = min(worst, b[3]) if buy else max(worst, b[2] + sp)
+        if stopped(stop, b):
+            out = stop - sgn * p.slippage + exit_add
             status = "SL" if half is None else "BE"
             break
         if k == fill:
             continue
-        if o.get("tp1") is not None and half is None and ((hi >= o["tp1"]) if buy else (lo + sp <= o["tp1"])):
-            half, stop = (o["tp1"] - entry) * sgn, entry  # 50% out at 1R, the rest to break-even
-            if (lo <= stop) if buy else (hi + sp >= stop):  # back at the entry in the same candle: worst case
-                out, status = stop - sgn * p.slippage, "BE"
-                pnl = (out - entry) * sgn
+        if o.get("tp1") is not None and half is None and hit(o["tp1"], b):
+            half = (o["tp1"] + exit_add - price) * sgn  # 50% out at 1R, the rest to break-even
+            stop = price if buy else price - exit_add  # the SL moved to the fill price
+            if stopped(stop, b):  # back at the entry in the same candle: worst case
+                out, status = stop - sgn * p.slippage + exit_add, "BE"
                 break
-        if (hi >= o["tp"]) if buy else (lo + sp <= o["tp"]):
-            out, status = o["tp"], "TP"
-            pnl = (out - entry) * sgn
+        if hit(o["tp"], b):
+            out, status = o["tp"] + exit_add, "TP"
             break
     else:
         return {**res, "status": "open at data end"}
+    pnl = (out - price) * sgn
     if half is not None:
         pnl = 0.5 * half + 0.5 * pnl
-    mae = max(0.0, (entry - worst) * sgn)
+    mae = max(0.0, (price - worst) * sgn)
     return {**res, "status": status, "exit_t": t, "exit": out, "r": (pnl - p.commission) / risk,
             "mae": mae, "mae_a": mae / a}
 

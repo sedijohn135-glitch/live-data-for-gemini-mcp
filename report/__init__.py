@@ -198,3 +198,53 @@ def write(rep, results, lab, pick, bounds):
         "solid #ddd;padding:4px 8px;text-align:right}th{background:#f3f4f6}img{max-width:100%}@media(prefers-color-scheme:dark)"
         "{body{background:#111;color:#eee}th{background:#222}td,th{border-color:#333}}</style>" + html + "</html>")
     return OUT / "REPORT.md"
+
+
+def write_check(rep, res, split):
+    """The one-run check of a fixed configuration -> report/out/v<version>/REPORT.md and report.html."""
+    out = OUT / f"v{rep['version']}"
+    out.mkdir(parents=True, exist_ok=True)
+    md = [f"# Kontroll: strategjia {rep['name']} — një ekzekutim, pa tuning\n",
+          f"Të njëjtat 24 muaj si Phase 1: in-sample {rep['data']['in_sample'][0]} → {rep['data']['in_sample'][1]} "
+          f"({rep['data']['days_is']} ditë tregtimi), out-of-sample → {rep['data']['out_of_sample'][1]} "
+          f"({rep['data']['days_oos']} ditë). Asnjë variant dhe asnjë zgjedhje: vetëm konfigurimi i `config.yaml`.\n",
+          "**Konfigurimi:** " + ", ".join(f"`{k}={v}`" for k, v in rep["params"].items()) + "\n",
+          "## Rezultati", table(HEAD, [row_of("in-sample", rep["in_sample"]), row_of("out-of-sample", rep["out_of_sample"])]), "",
+          "![equity](equity.png)", "", "Si mbaruan urdhrat:\n",
+          table(["", "in-sample", "out-of-sample"],
+                [[k, rep["in_sample"]["statuses"].get(k, 0), rep["out_of_sample"]["statuses"].get(k, 0)]
+                 for k in sorted(set(rep["in_sample"]["statuses"]) | set(rep["out_of_sample"]["statuses"]))]), "",
+          "## Float (MAE), out-of-sample",
+          table(["", "p50", "p75", "p90", "max"],
+                [[k, *rep["out_of_sample"].get(k, {}).values()] for k in ("mae_winners_pts", "mae_losers_pts", "mae_winners_atr", "mae_losers_atr")]), ""]
+    for title, key in (("BUY / SELL", "direction"), ("Sipas dritareve V17 të orës së mbushjes (një trade mund të jetë në disa)", "windows")):
+        md.append(f"## {title}")
+        for part in ("in_sample", "out_of_sample"):
+            md += [f"**{part.replace('_', '-')}**\n", table(["", "trades", "win %", "expectancy R", "total R"],
+                   [[k, v["trades"], v["win%"], v["expectancy"], v["total_R"]] for k, v in rep[f"{part}_{key}"].items()]), ""]
+    md.append("## Shembujt e referencës")
+    for ex in rep["reference"]:
+        md.append(f"**{ex['example']})** {ex['expected']}\n")
+        if ex["found"]:
+            md.append(f"- U gjet: pool {', '.join(ex['pools'])}; X {ex['x']}; CHoCH {ex['choch']}; zona {ex['zone']}; "
+                      f"limit (Bid) {ex['entry']} (SL {ex['sl']}, TP {ex['tp']}) më {ex['placed']}; rezultati: {ex['result']}"
+                      f"{' më ' + ex['fill'] if ex['fill'] else ''}{' ' + format(ex['r'], '+.2f') + 'R' if ex['r'] is not None else ''}.\n")
+        else:
+            md.append("- Nuk u gjet me këtë X. Sweep-et e asaj dite me këtë X dhe si mbaruan:\n")
+            md += [f"  - {s['pools']} breach {s['breach']}, X {s['x']}, CHoCH {s['choch']}: **{s['ended']}** ({s['at']})"
+                   for s in ex["sweeps"]] or ["  - asnjë sweep me këtë X"]
+            md.append("")
+    md += ["## Sweep-et", table(["si mbaroi", "sa"], sorted(rep["sweeps"].items(), key=lambda kv: -kv[1]))]
+    equity_chart(out / "equity.png", res, split, f"{rep['name']}: R kumulative")
+    (out / "REPORT.md").write_text("\n".join(md) + "\n")
+    (out / "results.json").write_text(json.dumps(rep, indent=1, default=str))
+    html = markdown.markdown("\n".join(md), extensions=["tables"]).replace(
+        'src="equity.png"', f'src="data:image/png;base64,{base64.b64encode((out / "equity.png").read_bytes()).decode()}"')
+    (out / "report.html").write_text(
+        "<!doctype html><html lang='sq'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>Kontroll {rep['name']}</title><style>body{{font:15px/1.5 system-ui,sans-serif;max-width:1000px;margin:auto;"
+        "padding:16px;color:#111;background:#fff}table{border-collapse:collapse;display:block;overflow-x:auto;font-size:13px}"
+        "td,th{border:1px solid #ddd;padding:4px 8px;text-align:right}th{background:#f3f4f6}img{max-width:100%}"
+        "@media(prefers-color-scheme:dark){body{background:#111;color:#eee}th{background:#222}td,th{border-color:#333}}</style>"
+        + html + "</html>")
+    return out / "REPORT.md"

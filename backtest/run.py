@@ -196,16 +196,20 @@ def trading_days(m5, start, end):
     return len({core.bucket(b[0], "D1") for b in m5 if start <= b[0] < end})
 
 
+def periods(lab):
+    """In-sample = the first 16 months of data, out-of-sample = the rest: (month1, is_start, is_end, oos_end)."""
+    month1 = month_start(lab.m5[0][0])  # the first month of data (2024-12: the market opened Monday 12-02)
+    split = month1
+    for _ in range(IN_SAMPLE_MONTHS):
+        split = (split + timedelta(days=32)).replace(day=1)
+    return month1, core.ny_ms(month1), core.ny_ms(split), lab.m5[-1][0] + 5 * MIN
+
+
 def main():
     m1 = load("M1")
     first = datetime.fromtimestamp(m1.t.iloc[0] / 1000, timezone.utc)
     lab = Lab(m1)
-    t_start, t_end = lab.m5[0][0], lab.m5[-1][0] + 5 * MIN
-    month1 = month_start(t_start)  # the first month of data (2024-12: the market opened Monday 12-02)
-    split = month1
-    for _ in range(IN_SAMPLE_MONTHS):
-        split = (split + timedelta(days=32)).replace(day=1)
-    is_start, is_end, oos_end = core.ny_ms(month1), core.ny_ms(split), t_end
+    month1, is_start, is_end, oos_end = periods(lab)
     days_is, days_oos = trading_days(lab.m5, is_start, is_end), trading_days(lab.m5, is_end, oos_end)
     print(f"M1 {len(lab.m1)} · M5 {len(lab.m5)} · in-sample {core.when(is_start)} → {core.when(is_end)} ({days_is} days) · "
           f"out-of-sample → {core.when(oos_end)} ({days_oos} days)", flush=True)
@@ -312,5 +316,40 @@ def reference_examples(orders, trace, res):
     return out
 
 
+def grouped(res, start, end, keys_of):
+    """R per group of the trades placed in [start, end); keys_of(result) -> the groups it belongs to."""
+    groups = {}
+    for r in res:
+        if r.get("r") is not None and start <= r["placed_t"] < end:
+            for key in keys_of(r):
+                groups.setdefault(key, []).append(r["r"])
+    return {k: {"trades": len(v), "win%": round(100 * sum(x > 0 for x in v) / len(v), 1),
+                "expectancy": round(sum(v) / len(v), 3), "total_R": round(sum(v), 1)} for k, v in sorted(groups.items())}
+
+
+def check(name):
+    """ONE run of the configuration in config.yaml (no variants, no selection): in-sample / out-of-sample, BUY /
+    SELL, the V17 windows of the fill time and the reference examples. Writes report/out/v<version>/."""
+    import live  # config.yaml -> Params
+    p, version = live.params(), live.VERSION
+    lab = Lab(load("M1"))
+    _, is_start, is_end, oos_end = periods(lab)
+    res, found, stats = lab.run(p)
+    trace = lab.orders(p)[2]
+    days = {"in_sample": trading_days(lab.m5, is_start, is_end), "out_of_sample": trading_days(lab.m5, is_end, oos_end)}
+    spans = {"in_sample": (is_start, is_end), "out_of_sample": (is_end, oos_end)}
+    rep = {"name": name, "version": version, "params": asdict(p), "sweeps": dict(stats),
+           "data": {"in_sample": [core.when(is_start), core.when(is_end)], "out_of_sample": [core.when(is_end), core.when(oos_end)],
+                    "days_is": days["in_sample"], "days_oos": days["out_of_sample"]}}
+    for part, (a, b) in spans.items():
+        rep[part] = metrics(res, a, b, days[part])
+        rep[f"{part}_direction"] = grouped(res, a, b, lambda r: [r["side"]])
+        rep[f"{part}_windows"] = grouped(res, a, b, lambda r: core.windows_at(r["fill_t"]) or ["jashtë dritareve V17"])
+    rep["reference"] = reference_examples(found, trace, {r["id"]: r for r in res})
+    from report import write_check
+    print(f"report: {write_check(rep, res, is_end)}")
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+    check("v1.1 (config.yaml)") if sys.argv[1:] == ["check"] else main()

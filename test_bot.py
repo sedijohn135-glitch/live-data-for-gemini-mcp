@@ -51,8 +51,9 @@ def check_engine():
     assert sim(s, [(99.9, 99), (100, 99.5), (101.85, 100)])["status"] == "SL"  # 101.85 + 0.2 >= 102
     assert sim(s, [(99.9, 99), (100, 99.5), (101.7, 100), (99, 95.7)])["status"] == "TP"  # Ask 95.9 <= 96
     # first test only: within 0.2 A (0.8) of the entry, then 0.5 A (2) away without filling -> cancel
-    assert sim(order(), [(101, 100.5), (102.5, 100.6)])["status"] == "first test missed"
-    assert sim(order(), [(103, 101), (101, 100.5), (102.5, 101)])["status"] == "first test missed"
+    # (a test candle counts once it has closed, i.e. when the next candle starts)
+    assert sim(order(), [(101, 100.5), (102.5, 100.6), (102, 101.5)])["status"] == "first test missed"
+    assert sim(order(), [(103, 101), (101, 100.5), (102.5, 101), (102, 101.5)])["status"] == "first test missed"
     assert sim(order(), [(105, 101), (102.1, 101.5)])["status"] == "pending at data end"  # never came near
     two = strategy.Params(spread=0.2, expiry_min=2)  # the expiry comes from the params (detections are cached)
     assert sim(order(), [(101, 100.9), (101, 100.9), (101, 99)], two)["status"] == "expired"
@@ -113,7 +114,7 @@ def check_prefilter():
     assert "sent already" in live.prefilter(o, T0, {"events": []}, [], [o["id"]], cfg, p)
     lunch = core.ny_ms(datetime(2026, 12, 2, 19, 10))
     assert live.prefilter({**o, "placed_t": lunch, "expiry_t": lunch + 120 * core.MIN}, lunch, {"events": []}, [], [], cfg, p) == "NY lunch"
-    night = core.ny_ms(datetime(2026, 12, 2, 22, 0))
+    night = core.ny_ms(datetime(2026, 12, 2, 23, 10))  # v1.1 all_day: 23:00-01:00 is off
     assert "window" in live.prefilter({**o, "placed_t": night, "expiry_t": night + 60 * core.MIN}, night, {"events": []}, [], [], cfg, p)
     text = live.payload("c1", {"entry": 1}, {"meta": {}, "pdas": {"M1": ["x" * 70_000]}})
     assert len(text) <= 65_536 and json.loads(text)["context"] == {"meta": {}}
@@ -171,7 +172,12 @@ def check_step():
     body = sent[0][2]
     assert body["candidate_id"] == "XAUUSD-1202-1545-BUY" and body["context"] == {"meta": {"symbol": "XAUUSD"}}
     cand = body["candidate"]
-    assert (cand["entry"], cand["fvg"]["zone"], cand["placed"]) == (3645.42, [3639.91, 3645.42], "12-02 15:45 MT5 (14:45 Tirana)")
+    assert cand["strategy_version"] == "1.1" and cand["fvg"]["zone"] == [3639.91, 3645.42]
+    assert cand["placed"] == "12-02 15:45 MT5 (14:45 Tirana)" and cand["expires"] == "12-02 17:45 MT5 (16:45 Tirana)"
+    bid, mt5 = cand["bid_levels"], cand["mt5"]
+    assert 3646.1 < bid["entry"] < 3646.4, bid  # 0.10 ATR14(M15) before the zone top 3645.42
+    assert abs(mt5["entry"] - (bid["entry"] + 0.30)) <= 0.011 and (mt5["sl"], mt5["tp"]) == (bid["sl"], bid["tp"])  # BUY: entry + spread
+    assert "NY KZ" in cand["windows"] and "ICT macro 16:00" in cand["windows_until_expiry"] and cand["news_blackout"] == []
     asyncio.run(live.step(d, core.ny_ms(datetime(2026, 12, 2, 15, 55))))
     assert len(sent) == 1  # never twice
     asyncio.run(live.step(d, core.ny_ms(datetime(2026, 12, 2, 17, 30))))
@@ -179,8 +185,85 @@ def check_step():
     assert [e["event"] for e in events if e["candidate_id"] == "XAUUSD-1202-1545-BUY"] == ["candidate", "fire", "outcome"]
     outcome = events[-1]
     assert (outcome["status"], outcome["fill"]) == ("TP", "12-02 16:20"), outcome
+    assert {e["strategy_version"] for e in events} == {"1.1"} and all("ms" in e for e in events)
     total, samples = d.state["spreads"]["15"]  # the hour-of-day spread table: 15:50 and 15:55
     assert samples == 2 and round(total, 6) == 0.6
+
+
+def check_v11_pricing():
+    """v1.1: every level in Bid for both sides; the spread is paid once in the price, so BUY and SELL are mirrors."""
+    p11 = strategy.Params(spread=0.2, commission=0.0, slippage=0.05, bid_levels=True, first_test_tf="M5")
+    assert sim(order(), [(101, 100.5), (101, 100.0), (105, 101)], p11)["fill_t"] == T0 + core.MIN  # the Bid at 100
+    assert sim(order(), [(101, 100.5), (101, 100.01)], p11)["fill_t"] is None
+    assert sim(order(), [(101, 100.5), (101, 100.0)])["fill_t"] is None  # v1: the BUY needed the Bid at 99.8
+    sell = order("SELL", 100, 102, 96)
+    assert sim(sell, [(99.5, 99), (100, 99.5)], p11)["fill_t"] == T0 + core.MIN
+    assert round(sim(order(), [(101, 100.5), (100.5, 97.9)], p11)["r"], 6) == -1.0  # a stop = 1R on both sides
+    assert round(sim(sell, [(99.5, 99), (102.1, 99.5)], p11)["r"], 6) == -1.0
+    assert sim(sell, [(99.5, 99), (100, 99.5), (101.9, 100)], p11)["status"] == "open at data end"  # SL 102 on the Bid
+    assert sim(sell, [(99.5, 99), (100, 99.5), (101.9, 100)])["status"] == "SL"  # v1: on the Ask, 101.9 + 0.2
+    buy_r = sim(order(), [(101, 99.9), (102, 100.5), (104, 101)], p11)["r"]
+    sell_r = sim(sell, [(100.1, 99), (99.5, 98), (99, 96)], p11)["r"]
+    assert round(buy_r, 6) == round(sell_r, 6) == round(3.8 / 2.25, 6), (buy_r, sell_r)  # 2R minus the spread
+    assert live.mt5_prices(sell, 0.2, p11) == {"entry": 100.0, "sl": 102.2, "tp": 96.2, "tp1_half": None, "spread_used": 0.2}
+    assert live.mt5_prices(order(), 0.2, p11)["entry"] == 100.2
+
+
+def check_first_test_m5():
+    """v1.1: the first test is judged on closed M5 candles; v1 judged every M1 candle."""
+    p11 = strategy.Params(spread=0.2, commission=0.0, bid_levels=True, first_test_tf="M5")
+    near_and_away = [(101, 100.6), (102.5, 101)] + [(101.5, 101)] * 3 + [(101, 99.9)]  # one M5 candle, then a fill
+    assert sim(order(), near_and_away, p11)["fill_t"] == T0 + 5 * core.MIN
+    assert sim(order(), near_and_away)["status"] == "first test missed"  # v1 on M1
+    later = [(101, 100.6)] + [(101.5, 101)] * 4 + [(102.5, 101)] + [(101.5, 101)] * 4 + [(101, 99.9)]
+    r = sim(order(), later, p11)  # near in the 1st M5 candle, 0.5 A away in the 2nd: cancelled at its close
+    assert (r["status"], r["exit_t"]) == ("first test missed", T0 + 10 * core.MIN), r
+    # the operator's example c (v1 reference setup, first test on M5): the 3645.42 limit fills 16:20, TP 3660.79 at 16:45
+    m5, m15, h1 = tc.load("M5"), tc.load("M15"), tc.load("H1")
+    p = strategy.Params(fvg_tf="M15", time_filter="kz+07-09", first_test_tf="M5")
+    c = {o["id"]: o for o in strategy.detect(m5, m15, h1, p)}["BUY-12-02 15:05"]
+    r = simulate(c, m5, bisect.bisect_left([b[0] for b in m5], c["placed_t"]), p)  # M5 stands in for M1
+    assert (round(c["tp"], 2), r["status"], core.when(r["fill_t"]), core.when(r["exit_t"])) == \
+        (3660.79, "TP", "12-02 16:20", "12-02 16:45"), r
+
+
+def check_weekly():
+    """Monday's Telegram summary from hybrid.jsonl: accepted / rejected / all, and by window."""
+    start, end = T0 - 86_400_000, T0 + 86_400_000
+    nykz = {"windows": ["NY KZ"]}
+    lines = [{"event": "candidate", "candidate_id": c, "ms": T0, "strategy_version": "1.1", "candidate": nykz} for c in "abcd"]
+    lines += [{"event": "candidate", "candidate_id": "old", "ms": T0 - 5 * 86_400_000, "candidate": nykz},  # weeks before
+              {"event": "fire", "candidate_id": "a", "ok": True}, {"event": "fire", "candidate_id": "b", "ok": True},
+              {"event": "fire", "candidate_id": "c", "ok": True},
+              {"event": "claude answer", "candidate_id": "a", "text": "ORDER: BUY LIMIT · ENTRY 3646.53"},
+              {"event": "claude answer", "candidate_id": "b", "text": "NO TRADE: lajme"},
+              {"event": "outcome", "candidate_id": "a", "r": 1.9}, {"event": "outcome", "candidate_id": "b", "r": -1.0},
+              {"event": "outcome", "candidate_id": "d", "r": 1.0}, {"event": "outcome", "candidate_id": "old", "r": 5}]
+    text = live.weekly_text(lines, start, end)
+    for want in ("raporti javor (v1.1)", "Kandidatë: 4 · te Claude: 3 · të ndalur nga boti: 1",
+                 "Claude: pranoi 1 · refuzoi 1 · pa përgjigje 1", "Pa rezultat ende: 1",
+                 "✅ Të pranuarit: 1 kandidatë · 1 trade · +1.9R · fitore 100%",
+                 "❌ Të refuzuarit: 1 kandidatë · 1 trade · -1.0R · fitore 0%",
+                 "Σ Të gjithë: 4 kandidatë · 3 trade · +1.9R · fitore 67%",
+                 "• NY KZ: 4 · pranuar +1.9R · refuzuar -1.0R · të gjithë +1.9R"):
+        assert want in text, (want, text)
+    sent, state = [], {}
+    log_path = Path(tempfile.mkdtemp()) / "hybrid.jsonl"
+    log_path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+
+    async def telegram(msg):
+        sent.append(msg)
+        return True
+
+    d = SimpleNamespace(state=state, save=lambda: None, log_path=log_path, telegram=telegram)
+    wednesday = int(datetime(2026, 12, 2, 12, 0, tzinfo=live.TIRANA).timestamp() * 1000)
+    asyncio.run(live.weekly(d, wednesday))  # just deployed: the first report waits for Monday
+    monday = int(datetime(2026, 12, 7, 8, 5, tzinfo=live.TIRANA).timestamp() * 1000)
+    asyncio.run(live.weekly(d, monday - 10 * core.MIN))  # Monday 07:55: not yet
+    assert sent == []
+    asyncio.run(live.weekly(d, monday))
+    asyncio.run(live.weekly(d, monday + 5 * core.MIN))  # once
+    assert len(sent) == 1 and "30.11 08:00 → 07.12 08:00" in sent[0] and "Kandidatë: 4" in sent[0], sent
 
 
 if __name__ == "__main__":
@@ -190,4 +273,7 @@ if __name__ == "__main__":
     check_prefilter()
     check_fire()
     check_step()
+    check_v11_pricing()
+    check_first_test_m5()
+    check_weekly()
     print("bot checks passed")

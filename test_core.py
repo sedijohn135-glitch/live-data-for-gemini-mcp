@@ -84,16 +84,23 @@ def check_zero_float():
 
 
 def check_order():
-    bars = candles([(105, 106, 104, 105), (104, 104.5, 102.1, 103), (103, 106, 103, 105.5), (104, 104, 101.9, 102)], 1)
-    a5 = [10.0] * len(bars)  # B = 2, RV = 5
-    placed, expires = bars[0][0], bars[-1][0] + core.MIN
-    status = lambda side, entry, now=expires - 1: core.order_status(side, entry, placed, expires, bars, 4, a5, 0.2, now)  # noqa: E731
+    """check_order: the first test is judged on closed M5 candles (here 5-minute candles: each one is closed once
+    the next one starts); fills on every candle, the forming one too."""
+    bars = candles([(105, 106, 104, 105), (104, 104.5, 102.1, 103), (103, 106, 103, 105.5), (104, 104, 101.9, 102),
+                    (102, 102.5, 101.95, 102)])
+    placed, expires = bars[0][0], bars[-1][0] + 5 * core.MIN
+    status = lambda side, entry, now=expires - 1: core.order_status(side, entry, placed, expires, bars, 10.0, 0.2, now)  # noqa: E731
     assert status("BUY", 101.5)["status"] == "untouched"  # Ask low 102.3 within 2 of 101.5, never 5 away
-    assert status("BUY", 100.5)["status"] == "first_test_missed"  # Ask 102.3 within 2, then the high 106.2 >= 105.5
-    assert status("BUY", 102.2) == {"status": "filled", "t": "12-02 00:03"}  # Ask = 101.9 + 0.2
+    assert status("BUY", 100.5) == {"status": "first_test_missed", "t": "12-02 00:15", "rule": "cancel the order"}
+    assert status("BUY", 102.2) == {"status": "filled", "t": "12-02 00:15"}  # Ask = 101.9 + 0.2
     assert status("BUY", 101.5, expires)["status"] == "expired"
     assert status("SELL", 106)["status"] == "filled" and status("SELL", 109)["status"] == "untouched"
     assert status("SELL", 107)["status"] == "first_test_missed"  # high 106 within 2, then the low 101.9 <= 102
+    # on M1: the approach and the bounce inside ONE M5 candle are not a missed test; the fill comes in the next one
+    m1 = candles([(104, 104.5, 103.5, 104), (103, 103.5, 100.6, 101), (101, 106, 101, 105.5), (105, 105, 104, 104.5),
+                  (104, 104.2, 103, 103.5), (103, 103.2, 102, 102.5), (102, 102.2, 99.7, 100)], 1)
+    assert core.order_status("BUY", 100, m1[0][0], m1[0][0] + 60 * core.MIN, m1, 10.0, 0.2, m1[-1][0]) == \
+        {"status": "filled", "t": "12-02 00:06"}
 
 
 def check_real_candles():
@@ -119,11 +126,23 @@ def check_real_candles():
     assert any(z["zone"] == [3639.91, 3645.42] and z["status"] == "inverted" for z in out["pdas"]["M15"])
 
 
+def check_windows():
+    """The V17 windows, MT5 time, with the ICT macros ±10 min."""
+    at = lambda h, m: core.windows_at(core.ny_ms(datetime(2026, 12, 2, h, m)))  # noqa: E731
+    assert at(8, 45) == ["Asia session", "London OR"]
+    assert at(9, 30) == ["London KZ", "ICT macro 09:33"] and at(9, 22) == ["London KZ"]
+    assert at(14, 10) == ["NY OR", "NY KZ"]
+    assert "PM OR" in at(20, 35) and "ICT macro 20:20" not in at(20, 35) and "ICT macro 20:20" in at(20, 29)
+    assert at(22, 45) == ["Last Hour", "ICT macro 22:40", "ICT macro 22:50"] and at(19, 30) == ["NY lunch"]
+    assert at(23, 30) == []
+
+
 if __name__ == "__main__":
     check_fvg()
     check_swings()
     check_day_bias()
     check_zero_float()
     check_order()
+    check_windows()
     check_real_candles()
     print("core checks passed")

@@ -10,8 +10,13 @@ from zoneinfo import ZoneInfo
 
 NY = ZoneInfo("America/New_York")
 MIN = 60_000
-WINDOWS = (("ICT Asian range", 2, 7), ("Asia session", 1, 9), ("London KZ", 9, 12), ("London Silver Bullet", 10, 11),
-           ("NY KZ", 14, 17), ("NY AM Silver Bullet", 17, 18), ("NY lunch", 19, 20), ("PM Silver Bullet", 21, 22))
+MACROS = ("09:33", "11:03", "15:00", "16:00", "17:00", "18:00", "20:20", "22:00", "22:15", "22:40", "22:50")  # ICT, MT5
+# The V17 windows, MT5 time, in minutes of the day [from, to): context, never a filter by themselves.
+WINDOWS = tuple((name, int(a * 60), int(b * 60)) for name, a, b in (
+    ("ICT Asian range", 2, 7), ("Asia session", 1, 9), ("London OR", 8.5, 9), ("London KZ", 9, 12),
+    ("London Silver Bullet", 10, 11), ("NY OR", 14, 14.5), ("NY KZ", 14, 17), ("NY AM Silver Bullet", 17, 18),
+    ("NY lunch", 19, 20), ("PM OR", 20.5, 21), ("PM Silver Bullet", 21, 22), ("Last Hour", 22, 23))) + tuple(
+    (f"ICT macro {m}", int(m[:2]) * 60 + int(m[3:]) - 10, int(m[:2]) * 60 + int(m[3:]) + 10) for m in MACROS)
 ZF_WINDOWS = (("Asia", 1, 9), ("London", 9, 12), ("NY", 14, 17))  # zero-float split: Asia session, London KZ, NY KZ
 OFFSETS = (-0.20, -0.15, -0.10, -0.07, -0.05, -0.03, 0, 0.05, 0.10, 0.15, 0.20)  # entry offsets e/A
 PDA_BARS = 500  # newest candles per timeframe searched for PDAs and structure
@@ -60,8 +65,9 @@ def when(ms):
 
 
 def windows_at(ms):
-    hour = server_time(ms).hour
-    return [name for name, a, b in WINDOWS if a <= hour < b]
+    s = server_time(ms)
+    minute = s.hour * 60 + s.minute
+    return [name for name, a, b in WINDOWS if a <= minute < b]
 
 
 def true_range(bars, i):
@@ -349,22 +355,47 @@ def zero_float(m5, m15, a_now, start=0):
     return {**out, "by_window": split}
 
 
-def order_status(side, entry, placed, expires, bars, closed, a5, spread, now):
-    """Pending limit since `placed` (ms) on candles (M1, or M5 when M1 does not reach back): filled (BUY when the
-    Ask = Bid + spread reaches the entry, SELL when the Bid does) / first_test_missed (came within B = 0.2 ATR14(M15)
-    of the entry, then RV = 0.5 ATR away without filling: cancel) / expired / untouched."""
-    sgn = 1 if side == "BUY" else -1
-    near = False
-    for x, b in enumerate(bars):
-        if b[0] < placed or b[0] >= expires:
-            continue
-        lo, hi = (b[3] + spread, b[2] + spread) if sgn > 0 else (b[3], b[2])
-        a = a5[x] or 0
-        if (lo <= entry) if sgn > 0 else (hi >= entry):
-            return {"status": "filled", "t": when(b[0])}
-        if near and ((hi >= entry + 0.5 * a) if sgn > 0 else (lo <= entry - 0.5 * a)):
-            return {"status": "first_test_missed", "t": when(b[0]), "rule": "cancel the order"}
-        near = near or ((lo <= entry + 0.2 * a) if sgn > 0 else (hi >= entry - 0.2 * a))
+def pending_limit(side, entry, expires, m1, k0, a, ask_offset, tp=None, tp_touch=False, test_minutes=5):
+    """A resting limit on M1 candles from index k0 (the first candle after placement). Fills: BUY when Bid low +
+    ask_offset <= entry (ask_offset = the spread for an MT5 order price, 0 for a Bid-level entry), SELL when Bid high
+    >= entry. First test only, judged on CLOSED candles of test_minutes: one that came within 0.2 a of the entry
+    without filling, then a later one 0.5 a away from it -> cancelled at that candle's close. tp_touch: cancel when
+    the TP trades first (SELL TP on the Bid + ask_offset).
+    -> (status, M1 index of the fill or ms): filled / first test missed / expired / tp touched / pending."""
+    buy, span = side == "BUY", test_minutes * MIN
+    near, cell, c_hi, c_lo = False, None, 0.0, 0.0
+    for k in range(k0, len(m1)):
+        t, _, hi, lo, _, _ = m1[k]
+        if cell is not None and t // span != cell:  # a test candle closed without a fill
+            if near and ((c_hi >= entry + 0.5 * a) if buy else (c_lo <= entry - 0.5 * a)):
+                return "first test missed", (cell + 1) * span
+            near = near or ((c_lo <= entry + 0.2 * a) if buy else (c_hi >= entry - 0.2 * a))
+            cell = None
+        if t >= expires:
+            return "expired", t
+        lo_, hi_ = (lo + ask_offset, hi + ask_offset) if buy else (lo, hi)
+        if (lo_ <= entry) if buy else (hi_ >= entry):
+            return "filled", k
+        if tp_touch and tp is not None and ((hi >= tp) if buy else (lo + ask_offset <= tp)):
+            return "tp touched", t
+        if cell is None:
+            cell, c_hi, c_lo = t // span, hi_, lo_
+        else:
+            c_hi, c_lo = max(c_hi, hi_), min(c_lo, lo_)
+    return "pending", None
+
+
+def order_status(side, entry, placed, expires, bars, a, spread, now):
+    """check_order: a pending MT5 limit since `placed` (ms) on M1 candles (M5 when M1 does not reach back), the
+    forming one included: filled (BUY when the Ask = Bid + spread reaches the entry, SELL when the Bid does) /
+    first_test_missed (judged on closed M5 candles: within B = 0.2 ATR14(M15) of the entry, then RV = 0.5 ATR away
+    without filling: cancel) / expired / untouched."""
+    k0 = bisect.bisect_left([b[0] for b in bars], placed)
+    status, at = pending_limit(side, entry, expires, bars, k0, a, spread)
+    if status == "filled":
+        return {"status": "filled", "t": when(bars[at][0])}
+    if status == "first test missed":
+        return {"status": "first_test_missed", "t": when(at), "rule": "cancel the order"}
     return {"status": "expired" if now >= expires else "untouched"}
 
 
@@ -632,8 +663,8 @@ def context(m1, m5, m15, h1, bid, ask, now, digits=2, lookback_days=20, range_mu
         side, entry, placed, expires = order
         base = "M1" if f["M1"].bars and f["M1"].bars[0][0] <= placed else "M5"
         bars = f[base].bars
-        out["order_check"] = {**order_status(side, entry, placed, expires, bars, f[base].closed,
-                                             atr_known(bars, f["M15"].c), ask - bid, now), "candles": base}
+        a_placed = atr_known([(placed,)], f["M15"].c)[0] or a["M15"]  # ATR14(M15) known when the order was placed
+        out["order_check"] = {**order_status(side, entry, placed, expires, bars, a_placed, ask - bid, now), "candles": base}
     return out
 
 

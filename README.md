@@ -47,23 +47,41 @@ Lajmet vijnë nga kalendari publik i ForexFactory (`NEWS_URL`, ose `off`); kur n
 Boti punon brenda këtij serveri, pa shërbim të dytë në Railway. **Nuk vendos asnjë urdhër:** kodi i urdhrave nuk
 ekziston dhe `config.yaml` ka `trading.enabled: false`.
 
-**Strategjia v1** (`strategy/`, mbi `core/`), e njëjta në backtest dhe live:
+**Strategjia v1.1** (`strategy/` mbi `core/`, `config.yaml`) është e njëjta në backtest dhe live:
 1. Merret një pool likuiditeti: PDH/PDL, Asian, London KZ, NY KZ i mëparshëm, swing M15 ose EQH/EQL.
 2. Një mbyllje M5 thyen swing-un e kundërt para X-it (CHoCH), brenda 12 qirinjve, me një qiri displacement.
-3. Limit-i vendoset te buza e FVG-së së parë të pambushur.
+3. Limit-i vendoset **0.10×ATR(M15) para** buzës së afërt të FVG-së së parë të pambushur (M15), kurrë më thellë.
 4. SL vendoset përtej skajit të largët të FVG-së, TP në 2R.
-5. Urdhri anulohet kur skadon, ose kur testi i parë kalon pa e mbushur.
+5. Të gjitha nivelet llogariten në **Bid** për të dyja anët. Për MT5: BUY hyrja + spread; SELL SL dhe TP + spread.
+6. **Testi i parë** gjykohet me qirinj M5 të mbyllur: një M5 erdhi brenda 0.2×ATR pa e mbushur, një M5 më vonë u
+   largua 0.5×ATR, dhe atëherë limit-i anulohet. Limit-i anulohet edhe kur skadon (120 min).
+7. Asnjë mbushje ±30 min nga lajmet USD me impakt të lartë.
+8. Koha: çdo orë përveç NY Lunch (19–20 MT5) dhe 23:00–01:00. Dritaret V17 janë kontekst, jo filtër:
+   - London OR, NY OR, PM OR dhe Last Hour;
+   - macro-t ICT ±10 min;
+   - kill zone-t dhe Silver Bullet-et.
+
+   Ato dalin te kandidati dhe te `meta.window`.
 
 **Modi hibrid (§6H)** kontrollon në çdo mbyllje M5. Kur gjen një kandidat, e filtron:
-- duhet të mund të mbushet brenda një dritareje (kill zone);
+- duhet të mund të mbushet brenda orarit;
 - jo në NY lunch;
 - asnjë lajm i fortë ±30 min;
 - maksimum 6 në ditë, 20 min pushim mes tyre, një herë për sweep.
 
-Pastaj zgjon task-un tënd të Claude-it me kandidatin dhe një `get_sniper_context`. Claude e kontrollon dhe ta dërgon
-në Telegram me tool-in **`send_telegram`** (vetëm te chat-i yt, maksimum 20 mesazhe në orë). Çdo kandidat, thirrje,
-përgjigje e Claude-it dhe çfarë bëri çmimi pas saj shkruhen te `/data/hybrid.jsonl`. Boti regjistron edhe spread-in
-live sipas orës (`/raw/<MCP_SECRET>/spreads`).
+Pastaj zgjon task-un tënd të Claude-it me kandidatin: nivelet Bid, çmimet MT5, dritaret V17 dhe dritaret e lajmeve ku
+nuk duhet mbushje. Me të shkon edhe një `get_sniper_context`. Claude e kontrollon dhe ta dërgon në Telegram me tool-in
+**`send_telegram`** (vetëm te chat-i yt, maksimum 20 mesazhe në orë).
+
+Çdo kandidat, thirrje, përgjigje e Claude-it dhe çfarë bëri çmimi pas saj shkruhen te `/data/hybrid.jsonl`, me
+`strategy_version`. Boti regjistron edhe spread-in live sipas orës (`/raw/<MCP_SECRET>/spreads`).
+
+**Çdo të hënë në 08:00 (ora e Durrësit)** vjen në Telegram raporti i javës:
+- sa kandidatë pati, sa pranoi dhe sa refuzoi Claude;
+- R-ja e të pranuarve, e të refuzuarve dhe e të gjithëve;
+- e njëjta ndarje sipas dritareve V17.
+
+Raporti i parë vjen të hënën pas deploy-it.
 
 **Si ta lidhësh Claude-in (një herë):**
 1. Hap **claude.ai/code/routines** → scheduled task i ri: modeli Opus, konektori **IC Markets Raw Data**. Ngjit
@@ -77,6 +95,8 @@ live sipas orës (`/raw/<MCP_SECRET>/spreads`).
    Të dhënat vijnë nga cTrader përmes serverit, ruhen në Parquet te `backtest/data/` dhe shkarkimi rifillon aty ku u ndal.
 3. Nis backtest-in: `RAW_URL=… python -m backtest.run`.
 4. Raporti del te `report/out/REPORT.md` dhe `report/out/report.html`.
+5. Për një kontroll të vetëm të konfigurimit të `config.yaml` (pa variante, pa zgjedhje), nis
+   `python -m backtest.run check`. Raporti del te `report/out/v<versioni>/`.
 
 Raporti përmban:
 - tabelën e çdo varianti (in-sample);

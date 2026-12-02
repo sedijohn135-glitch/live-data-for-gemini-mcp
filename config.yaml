@@ -3,19 +3,22 @@
 trading:
   enabled: false
 
-# Strategy v1 as the live detector runs it. Until the Phase 1 backtest picks a variant on in-sample data, this is
-# the setup of the operator's reference examples (§5): FVG M15, SL beyond the FVG far edge, fills KZ + 07:00-09:00.
+# Strategy v1.1 as the live detector runs it: v1 plus the operator's 5 changes after Phase 1 (no tuning on the data).
+# FVG M15 and SL beyond the FVG far edge as in v1's live configuration (the reference examples).
 strategy:
+  version: "1.1"
   fvg_tf: M15          # M5 | M15
-  e: 0.0               # entry shift into the zone, x ATR14(M15)
+  e: -0.10             # 0.10 x ATR14(M15) BEFORE the near edge of the zone, never deeper
   expiry_min: 120
   tp_touch_cancel: false
   sl_mode: fvg         # fvg | x
   sl_max: 1.5          # x ATR14(M15)
   exit: A              # A: TP 2R | B: 50% at 1R, BE, rest 3R | C: nearest opposing pool >= 1.5R
-  time_filter: kz+07-09  # kz | kz+07-09 | all_day
+  time_filter: all_day # V17: any hour except NY lunch 19-20 and 23:00-01:00 MT5; the windows are context
   bias: none           # none | judas | dol
-  news: tag            # tag | exclude
+  news: exclude        # no fills within 30 min of high-impact USD news
+  first_test_tf: M5    # the first test judged on closed M5 candles
+  bid_levels: true     # every level in Bid; MT5 prices: BUY entry + spread, SELL SL / TP + spread
   spread: 0.15         # backtest only: live uses the current spread
   commission: 0.07     # points per round turn (USD 7 per lot of 100 oz)
   slippage: 0.05
