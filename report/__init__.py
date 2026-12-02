@@ -1,0 +1,200 @@
+"""Phase 1 report (docs/TASK_bot.md §5): Markdown + HTML with charts, written to report/out/. Text in Albanian."""
+import base64
+import bisect
+import json
+from pathlib import Path
+
+import markdown
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+import core  # noqa: E402
+
+OUT = Path(__file__).parent / "out"
+MIN = core.MIN
+
+
+def table(head, body):
+    return "\n".join(["| " + " | ".join(map(str, head)) + " |", "|" + "---|" * len(head)]
+                     + ["| " + " | ".join("" if x is None else str(x) for x in row) + " |" for row in body])
+
+
+def row_of(name, m):
+    return [name, m["trades"], m.get("trades_per_day", ""), m.get("win%", ""), m.get("expectancy", ""),
+            m.get("profit_factor", ""), m.get("max_dd_R", ""), m.get("longest_losing_streak", ""),
+            m.get("positive_months%", ""), m.get("fill%", ""), m.get("total_R", "")]
+
+
+HEAD = ["variant", "trades", "trades/day", "win %", "expectancy R", "PF", "max DD R", "losing streak", "% months +",
+        "fill %", "total R"]
+
+
+def equity_chart(path, res, split, title):
+    trades = sorted((r for r in res if r.get("r") is not None), key=lambda r: r["fill_t"])
+    xs, ys, cum = [], [], 0.0
+    for r in trades:
+        cum += r["r"]
+        xs.append(core.server_time(r["fill_t"]))
+        ys.append(cum)
+    fig, ax = plt.subplots(figsize=(10, 3.6))
+    ax.plot(xs, ys, color="#2563eb", lw=1.4)
+    ax.axvline(core.server_time(split), color="#dc2626", ls="--", lw=1)
+    ax.text(core.server_time(split), max(ys or [0]), "  out-of-sample", color="#dc2626", va="top", fontsize=9)
+    ax.axhline(0, color="#888", lw=0.6)
+    ax.set_title(title, fontsize=11)
+    ax.set_ylabel("R kumulative")
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def months_chart(path, months, title):
+    fig, ax = plt.subplots(figsize=(10, 3.2))
+    keys = list(months)
+    ax.bar(keys, [months[k] for k in keys], color=["#16a34a" if months[k] > 0 else "#dc2626" for k in keys])
+    ax.axhline(0, color="#888", lw=0.6)
+    ax.set_title(title, fontsize=11)
+    ax.set_ylabel("R")
+    ax.tick_params(axis="x", rotation=60, labelsize=8)
+    ax.grid(axis="y", alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def mae_chart(path, res):
+    trades = [r for r in res if r.get("r") is not None]
+    fig, ax = plt.subplots(figsize=(10, 3.2))
+    bins = [x / 10 for x in range(0, 21)]
+    ax.hist([min(r["mae_a"], 2) for r in trades if r["r"] > 0], bins=bins, alpha=0.7, color="#16a34a", label="fitues")
+    ax.hist([min(r["mae_a"], 2) for r in trades if r["r"] <= 0], bins=bins, alpha=0.6, color="#dc2626", label="humbës")
+    ax.set_xlabel("MAE (float) në njësi ATR14(M15), e prerë te 2")
+    ax.set_ylabel("trade")
+    ax.legend()
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def trade_chart(path, o, r, m5, t5):
+    """M5 candles around one trade: the FVG, entry / SL / TP, the fill and the exit."""
+    a = bisect.bisect_left(t5, o["x_t"] - 30 * MIN)
+    end = (r.get("exit_t") or o["expiry_t"]) + 30 * MIN
+    b = min(bisect.bisect_left(t5, end), a + 160)
+    bars = m5[a:b]
+    fig, ax = plt.subplots(figsize=(9, 4))
+    for i, (t, op, hi, lo, cl, _) in enumerate(bars):
+        color = "#16a34a" if cl >= op else "#dc2626"
+        ax.vlines(i, lo, hi, color=color, lw=0.8)
+        ax.add_patch(plt.Rectangle((i - 0.35, min(op, cl)), 0.7, max(abs(cl - op), 0.01), color=color))
+    idx = lambda ms: bisect.bisect_left([x[0] for x in bars], ms)  # noqa: E731
+    ax.axhspan(o["fvg"]["lo"], o["fvg"]["hi"], color="#facc15", alpha=0.25, label=f"FVG {o['fvg']['tf']}")
+    for level, color, name in ((o["entry"], "#2563eb", "entry"), (o["sl"], "#dc2626", "SL"), (o["tp"], "#16a34a", "TP")):
+        ax.axhline(level, color=color, lw=1, ls="--", label=f"{name} {level:.2f}")
+    ax.plot(idx(o["x_t"]), o["x"], marker="o", color="black", ms=5)
+    ax.annotate("X", (idx(o["x_t"]), o["x"]), textcoords="offset points", xytext=(4, -10 if o["side"] == "BUY" else 6))
+    ax.axvline(idx(o["placed_t"]), color="#6b7280", lw=0.8)
+    if r.get("fill_t"):
+        ax.axvline(idx(r["fill_t"]), color="#2563eb", lw=0.8)
+    ticks = list(range(0, len(bars), max(1, len(bars) // 8)))
+    ax.set_xticks(ticks, [core.when(bars[i][0])[6:] for i in ticks], fontsize=8)
+    ax.set_title(f"{o['side']} {core.when(o['placed_t'])[:5]} · {', '.join(o['pools'][:2])} · {r['status']} "
+                 f"{r['r']:+.2f}R", fontsize=10)
+    ax.legend(fontsize=7, loc="best")
+    ax.grid(alpha=0.2)
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+def write(rep, results, lab, pick, bounds):
+    OUT.mkdir(exist_ok=True)
+    is_start, is_end, oos_end = bounds
+    p, res, orders, _ = results[pick]
+    by_id = {o["id"]: o for o in orders}
+    md = ["# Phase 1 — backtest-i i strategjisë v1 (XAUUSD)\n",
+          f"Të dhënat: {rep['data']['m1']:,} qirinj M1 (Bid) nga cTrader Open API, ora MT5. In-sample "
+          f"{rep['data']['in_sample'][0]} → {rep['data']['in_sample'][1]} ({rep['data']['days_is']} ditë tregtimi), "
+          f"out-of-sample → {rep['data']['out_of_sample'][1]} ({rep['data']['days_oos']} ditë). Kostot: spread "
+          f"{p.spread}, komision {p.commission} pikë/round turn, slippage {p.slippage} në stop. 1R = hyrja→SL + kostot.\n"]
+    if "aggregation_check" in rep:
+        a = rep["aggregation_check"]
+        md += ["## Kontrolli i qirinjve", f"M5/M15/H1 të ndërtuar nga M1 kundrejt qirinjve të API-së, kampioni {a['sample']}:\n",
+               table(["TF", "API", "të përputhur", "OHLC ndryshe", "mungojnë në M1"],
+                     [[tf, v["api"], v["matched"], v["mismatched"], v["missing_in_m1"]] for tf, v in a.items() if tf != "sample"]), ""]
+    md += ["## Zgjedhja", rep["rule"], "",
+           "### Të gjitha variantet e testuara — vetëm in-sample",
+           table(HEAD, [row_of(n, v["in_sample"]) for n, v in rep["variants"].items()]), "",
+           f"**Zgjodhi rregulli:** `{pick}`.\n"]
+    oos = rep["oos"]
+    md += ["## Out-of-sample (një herë)", table(HEAD, [row_of(pick, oos)]), "",
+           "### Porta për Phase 2",
+           table(["kushti", "vlera", "duhet", "kaloi"], [[n, v, need, "PO" if ok else "JO"] for n, v, need, ok in rep["gate"]]),
+           "", f"**Porta: {'KALOI' if all(x[3] for x in rep['gate']) else 'NUK KALOI'}.**\n"]
+    eq_png, mo_png, mae_png = OUT / "equity.png", OUT / "months.png", OUT / "mae.png"
+    equity_chart(eq_png, res, is_end, f"{pick}: R kumulative (in-sample + out-of-sample)")
+    all_months = {}
+    for r in res:
+        if r.get("r") is not None:
+            k = f"{core.server_time(r['fill_t']):%Y-%m}"
+            all_months[k] = all_months.get(k, 0) + r["r"]
+    months_chart(mo_png, dict(sorted(all_months.items())), f"{pick}: R për muaj")
+    mae_chart(mae_png, [r for r in res if is_end <= r["placed_t"]] or res)
+    md += ["![equity](equity.png)", "![months](months.png)", "", "## Float (MAE)",
+           "Sa shkoi çmimi kundër hyrjes ndërsa trade-i ishte hapur (out-of-sample):\n",
+           table(["", "p50", "p75", "p90", "max"],
+                 [[k, *oos.get(k, {}).values()] for k in ("mae_winners_pts", "mae_losers_pts", "mae_winners_atr", "mae_losers_atr")]),
+           "", "![mae](mae.png)", ""]
+    for part in ("in_sample", "out_of_sample"):
+        md.append(f"## Ndarjet — {part.replace('_', '-')}")
+        for name, groups in rep["splits"][part].items():
+            md += [f"**{name}**\n", table(["", "trades", "win %", "expectancy R", "total R"],
+                                          [[k, v["trades"], v["win%"], v["expectancy"], v["total_R"]] for k, v in groups.items()]), ""]
+    md += ["## Ndjeshmëria ndaj spread-it",
+           table(["spread", "IS expectancy", "IS PF", "OOS expectancy", "OOS PF", "OOS trades"],
+                 [[sp, v["in_sample"].get("expectancy"), v["in_sample"].get("profit_factor"), v["out_of_sample"].get("expectancy"),
+                   v["out_of_sample"].get("profit_factor"), v["out_of_sample"]["trades"]] for sp, v in rep["spread"].items()]), "",
+           "## Walk-forward (4 blloqe × 6 muaj)",
+           "Blloku 1 nuk ka të dhëna para tij; blloqet 2–4 zgjedhin variantin me të njëjtin rregull mbi gjithë të dhënat para bllokut.\n",
+           table(["blloku", f"`{pick}` expectancy", "trades", "zgjedhja WF", "WF expectancy", "WF trades"],
+                 [[w["block"], w["selected_result"].get("expectancy"), w["selected_result"]["trades"], w.get("walk_forward_pick", "—"),
+                   w.get("walk_forward_result", {}).get("expectancy", "—"), w.get("walk_forward_result", {}).get("trades", "—")]
+                  for w in rep["walk_forward"]]), "",
+           "## Shembujt e referencës (FVG M15, SL te skaji i largët, KZ + 07:00–09:00)"]
+    for ex in rep["reference"]:
+        md.append(f"**{ex['example']})** {ex['expected']}\n")
+        if ex["found"]:
+            md.append(f"- U gjet: pool {', '.join(ex['pools'])}; X {ex['x']}; CHoCH {ex['choch']}; zona {ex['zone']}; "
+                      f"limit {ex['entry']} (SL {ex['sl']}, TP {ex['tp']}) më {ex['placed']}; rezultati: {ex['result']}"
+                      f"{' më ' + ex['fill'] if ex['fill'] else ''}{' ' + format(ex['r'], '+.2f') + 'R' if ex['r'] is not None else ''}.\n")
+        else:
+            md.append("- Nuk u gjet me këtë X. Sweep-et e asaj dite me këtë X dhe si mbaruan:\n")
+            md += [f"  - {s['pools']} breach {s['breach']}, X {s['x']}, CHoCH {s['choch']}: **{s['ended']}** ({s['at']})" for s in ex["sweeps"]] or ["  - asnjë sweep me këtë X"]
+            md.append("")
+    trades = sorted((r for r in res if r.get("r") is not None), key=lambda r: r["fill_t"])
+    picks = [trades[i * (len(trades) - 1) // 19] for i in range(20)] if len(trades) >= 20 else trades
+    md.append(f"## 20 trade shembull ({pick})")
+    t5 = [b[0] for b in lab.m5]
+    for k, r in enumerate(picks):
+        name = f"trade_{k + 1:02d}.png"
+        trade_chart(OUT / name, by_id[r["id"]], r, lab.m5, t5)
+        md.append(f"![{name}]({name})")
+    notes = Path(__file__).parent / "notes.md"  # the conclusions, written after reading the numbers
+    if notes.exists():
+        md.insert(md.index(f"## 20 trade shembull ({pick})"), notes.read_text())
+    (OUT / "REPORT.md").write_text("\n".join(md) + "\n")
+    (OUT / "results.json").write_text(json.dumps({k: v for k, v in rep.items() if k != "examples"}, indent=1, default=str))
+    html = markdown.markdown("\n".join(md), extensions=["tables"])
+    for png in OUT.glob("*.png"):  # self-contained HTML
+        html = html.replace(f'src="{png.name}"', f'src="data:image/png;base64,{base64.b64encode(png.read_bytes()).decode()}"')
+    (OUT / "report.html").write_text(
+        "<!doctype html><html lang='sq'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Phase 1 backtest</title><style>body{font:15px/1.5 system-ui,sans-serif;max-width:1000px;margin:auto;padding:16px;"
+        "color:#111;background:#fff}table{border-collapse:collapse;display:block;overflow-x:auto;font-size:13px}td,th{border:1px "
+        "solid #ddd;padding:4px 8px;text-align:right}th{background:#f3f4f6}img{max-width:100%}@media(prefers-color-scheme:dark)"
+        "{body{background:#111;color:#eee}th{background:#222}td,th{border-color:#333}}</style>" + html + "</html>")
+    return OUT / "REPORT.md"

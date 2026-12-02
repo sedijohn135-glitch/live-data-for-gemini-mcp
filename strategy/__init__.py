@@ -97,9 +97,9 @@ def pool_events(days, m15):
     return out, index, starts
 
 
-def detect(m5, m15, h1, p=Params(), spread=None, stats=None):
+def detect(m5, m15, h1, p=Params(), spread=None, stats=None, trace=None):
     """Closed M5 / M15 / H1 candles -> the orders strategy v1 places, oldest first. spread: the live spread (default
-    p.spread). stats: a Counter that gets why each sweep ended without an order."""
+    p.spread). stats: a Counter of how each sweep ended; trace: a list that gets every ended sweep."""
     spread = p.spread if spread is None else spread
     stats = Counter() if stats is None else stats
     n = len(m5)
@@ -273,5 +273,9 @@ def detect(m5, m15, h1, p=Params(), spread=None, stats=None):
             if end:
                 stats[end] += 1
                 sweeps[trade] = None
+                if trace is not None:
+                    trace.append({"end": end, "at": tc, "side": trade, "pools": [f"{x['name']} {x['p']:.2f}" for x in s["pools"]],
+                                  "breach_t": t5[s["breach"]], "x": s["x"], "x_t": t5[s["xj"]],
+                                  "choch_t": t5[s["choch"]] if "choch" in s else None})
 
     return orders

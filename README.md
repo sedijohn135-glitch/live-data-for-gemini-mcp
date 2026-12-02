@@ -43,6 +43,50 @@ Përkufizimet janë te paketa `core/`, e njëjta që do të përdorë boti, që 
 Lajmet vijnë nga kalendari publik i ForexFactory (`NEWS_URL`, ose `off`); kur nuk lexohet, JSON-i thotë
 `news_status: unavailable`, kurrë "s'ka lajme".
 
+## Boti snajper XAUUSD (`docs/TASK_bot.md`)
+Boti punon brenda këtij serveri, pa shërbim të dytë në Railway. **Nuk vendos asnjë urdhër:** kodi i urdhrave nuk
+ekziston dhe `config.yaml` ka `trading.enabled: false`.
+
+**Strategjia v1** (`strategy/`, mbi `core/`), e njëjta në backtest dhe live:
+1. Merret një pool likuiditeti: PDH/PDL, Asian, London KZ, NY KZ i mëparshëm, swing M15 ose EQH/EQL.
+2. Një mbyllje M5 thyen swing-un e kundërt para X-it (CHoCH), brenda 12 qirinjve, me një qiri displacement.
+3. Limit-i vendoset te buza e FVG-së së parë të pambushur.
+4. SL vendoset përtej skajit të largët të FVG-së, TP në 2R.
+5. Urdhri anulohet kur skadon, ose kur testi i parë kalon pa e mbushur.
+
+**Modi hibrid (§6H)** kontrollon në çdo mbyllje M5. Kur gjen një kandidat, e filtron:
+- duhet të mund të mbushet brenda një dritareje (kill zone);
+- jo në NY lunch;
+- asnjë lajm i fortë ±30 min;
+- maksimum 6 në ditë, 20 min pushim mes tyre, një herë për sweep.
+
+Pastaj zgjon task-un tënd të Claude-it me kandidatin dhe një `get_sniper_context`. Claude e kontrollon dhe ta dërgon
+në Telegram me tool-in **`send_telegram`** (vetëm te chat-i yt, maksimum 20 mesazhe në orë). Çdo kandidat, thirrje,
+përgjigje e Claude-it dhe çfarë bëri çmimi pas saj shkruhen te `/data/hybrid.jsonl`. Boti regjistron edhe spread-in
+live sipas orës (`/raw/<MCP_SECRET>/spreads`).
+
+**Si ta lidhësh Claude-in (një herë):**
+1. Hap **claude.ai/code/routines** → scheduled task i ri: modeli Opus, konektori **IC Markets Raw Data**. Ngjit
+   prompt-in e seksionit 6H te `docs/TASK_bot.md`.
+2. Shto një **API trigger**. Kopjo URL-në dhe token-in `sk-ant-oat01-…`: tregohet vetëm një herë.
+3. Në Railway → Variables shto `CLAUDE_TASK_URL` dhe `CLAUDE_TASK_TOKEN`. Pa to, kandidatët vetëm regjistrohen.
+
+**Phase 1, backtest-i, që bëhet offline, jo në Railway:**
+1. Instalo: `pip install -r requirements-backtest.txt`.
+2. Shkarko 24 muaj M1 me `RAW_URL=https://<domain>/raw/<MCP_SECRET> python -m backtest.download 24`.
+   Të dhënat vijnë nga cTrader përmes serverit, ruhen në Parquet te `backtest/data/` dhe shkarkimi rifillon aty ku u ndal.
+3. Nis backtest-in: `RAW_URL=… python -m backtest.run`.
+4. Raporti del te `report/out/REPORT.md` dhe `report/out/report.html`.
+
+Raporti përmban:
+- tabelën e çdo varianti (in-sample);
+- variantin e zgjedhur me rregullin e deklaruar që më parë dhe rezultatin e tij out-of-sample, të ekzekutuar një herë;
+- portën për Phase 2, float-in (MAE), ndarjet dhe spread-in;
+- walk-forward-in, shembujt e referencës dhe 20 trade në grafik.
+
+**Phase 2 (demo) dhe Phase 3 (live)** nuk janë ndërtuar. Phase 2 fillon vetëm kur shkruan "go Phase 2", dhe vetëm
+nëse porta kalon.
+
 ## Përdorimi në Gemini
 - Me çdo skill: `@emri-i-skill-it @IC Markets Live Data XAUUSD`.
 - Me çdo prompt: `@IC Markets Live Data sa është ari tani?`.
@@ -75,6 +119,7 @@ Lajmet vijnë nga kalendari publik i ForexFactory (`NEWS_URL`, ose `off`); kur n
    | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë; bosh = llogaria e parë **live** |
    | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | për HYR TANI: token-i nga @BotFather, ID-ja nga @userinfobot |
    | `NEWS_URL` | opsionale: kalendari i lajmeve për `get_sniper_context` (default: ForexFactory; `off` = pa lajme) |
+   | `CLAUDE_TASK_URL`, `CLAUDE_TASK_TOKEN` | për modin hibrid: URL-ja dhe token-i i API trigger-it të scheduled task-ut të Claude-it |
 
 3. **Attach Volume** me mount path `/data`. Aty ruhet token-i i rinovuar: cTrader e ndryshon çdo ~30 ditë dhe
    serveri e rinovon vetë.
@@ -90,6 +135,6 @@ Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an
 Kontroll i shpejtë i serverit: `https://<domain>/health`.
 
 ## Test
-`pip install -r requirements.txt && python test_main.py && python test_core.py` (pa llogari cTrader).
+`pip install -r requirements.txt && python test_main.py && python test_core.py && python test_bot.py` (pa llogari cTrader).
 `test_core.py` kontrollon përkufizimet me qirinj sintetikë dhe me qirinjtë realë XAUUSD të 01–02 dhjetorit te
 `fixtures/`.

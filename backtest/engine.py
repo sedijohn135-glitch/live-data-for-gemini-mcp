@@ -2,7 +2,7 @@
 server can reuse simulate() to record what price did after each live candidate."""
 import bisect
 
-from strategy import TIME_FILTERS, in_windows, news_tagged
+from strategy import MIN, TIME_FILTERS, in_windows, news_tagged
 
 
 def simulate(o, m1, k0, p):
@@ -16,9 +16,10 @@ def simulate(o, m1, k0, p):
     res = {"id": o["id"], "side": o["side"], "placed_t": o["placed_t"], "fill_t": None, "exit_t": None, "r": None,
            "mae": None, "mae_a": None, "news": False}
     near, fill = False, None
+    expiry = o["placed_t"] + p.expiry_min * MIN  # from the variant's params, not the detection cache
     for k in range(k0, len(m1)):
         t, _, hi, lo, _, _ = m1[k]
-        if t >= o["expiry_t"]:
+        if t >= expiry:
             return {**res, "status": "expired", "exit_t": t}
         lo_, hi_ = (lo + sp, hi + sp) if buy else (lo, hi)  # the side of the book a limit fills on
         if (lo_ <= entry) if buy else (hi_ >= entry):

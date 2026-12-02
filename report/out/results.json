@@ -1,0 +1,3042 @@
+{
+ "data": {
+  "m1": 708205,
+  "first_utc": "2024-12-01 23:02",
+  "in_sample": [
+   "12-01 00:00",
+   "04-01 00:00"
+  ],
+  "out_of_sample": [
+   "04-01 00:00",
+   "12-02 19:40"
+  ],
+  "days_is": 342,
+  "days_oos": 175
+ },
+ "rule": "Pre-declared selection rule: on the in-sample months only, the tested combination with the highest expectancy in R among those with at least 150 trades. Stage 1 = the default and each variant alone; stage 2 = one combination: for every setting, the variant that beat the default's in-sample expectancy (with >= 150 trades), the best one when several did. The pick runs once on the out-of-sample months.",
+ "variants": {
+  "default": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 656,
+    "trades": 115,
+    "statuses": {
+     "expired": 153,
+     "TP": 40,
+     "fill outside the time filter": 206,
+     "SL": 75,
+     "first test missed": 172,
+     "daily limit": 10
+    },
+    "trades_per_day": 0.34,
+    "win%": 34.8,
+    "avg_R": 0.001,
+    "expectancy": 0.001,
+    "total_R": 0.1,
+    "profit_factor": 1.0,
+    "max_dd_R": 25.0,
+    "longest_losing_streak": 10,
+    "positive_months%": 43.8,
+    "months": {
+     "2024-12": -0.6,
+     "2025-01": -4.4,
+     "2025-02": -6.0,
+     "2025-03": -0.7,
+     "2025-04": -4.0,
+     "2025-05": 2.8,
+     "2025-06": -0.3,
+     "2025-07": 0.4,
+     "2025-08": -3.3,
+     "2025-09": -0.2,
+     "2025-10": -4.0,
+     "2025-11": 1.8,
+     "2025-12": 5.4,
+     "2026-01": 9.6,
+     "2026-02": 0.9,
+     "2026-03": 2.9
+    },
+    "equity_0.5%": 0.998,
+    "equity_max_dd%": 11.9,
+    "fill%": 17.5,
+    "mae_winners_pts": {
+     "p50": 1.13,
+     "p75": 2.53,
+     "p90": 4.27,
+     "max": 12.22
+    },
+    "mae_losers_pts": {
+     "p50": 3.18,
+     "p75": 5.0,
+     "p90": 6.65,
+     "max": 14.38
+    },
+    "mae_winners_atr": {
+     "p50": 0.25,
+     "p75": 0.41,
+     "p90": 0.64,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.75,
+     "p75": 1.05,
+     "p90": 1.36,
+     "max": 2.41
+    },
+    "news_tagged": 58
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 956,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "FVG M15": {
+   "params": {
+    "fvg_tf": "M15",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 447,
+    "trades": 82,
+    "statuses": {
+     "SL": 54,
+     "expired": 107,
+     "first test missed": 119,
+     "fill outside the time filter": 135,
+     "TP": 28,
+     "daily limit": 4
+    },
+    "trades_per_day": 0.24,
+    "win%": 34.1,
+    "avg_R": -0.016,
+    "expectancy": -0.016,
+    "total_R": -1.3,
+    "profit_factor": 0.98,
+    "max_dd_R": 14.3,
+    "longest_losing_streak": 13,
+    "positive_months%": 43.8,
+    "months": {
+     "2024-12": -0.4,
+     "2025-01": -1.3,
+     "2025-02": -1.1,
+     "2025-03": -6.2,
+     "2025-04": -5.0,
+     "2025-05": 3.9,
+     "2025-06": 1.6,
+     "2025-07": 0.4,
+     "2025-08": -2.2,
+     "2025-09": 4.6,
+     "2025-10": -1.0,
+     "2025-11": -3.1,
+     "2025-12": 1.8,
+     "2026-01": 5.8,
+     "2026-02": 0.9,
+     "2026-03": -0.1
+    },
+    "equity_0.5%": 0.992,
+    "equity_max_dd%": 6.9,
+    "fill%": 18.3,
+    "mae_winners_pts": {
+     "p50": 1.56,
+     "p75": 3.07,
+     "p90": 5.5,
+     "max": 16.68
+    },
+    "mae_losers_pts": {
+     "p50": 3.68,
+     "p75": 6.46,
+     "p90": 11.02,
+     "max": 19.01
+    },
+    "mae_winners_atr": {
+     "p50": 0.29,
+     "p75": 0.4,
+     "p90": 0.68,
+     "max": 0.72
+    },
+    "mae_losers_atr": {
+     "p50": 0.84,
+     "p75": 1.21,
+     "p90": 1.45,
+     "max": 1.94
+    },
+    "news_tagged": 37
+   },
+   "sweeps": {
+    "no CHoCH": 2592,
+    "no displacement": 1643,
+    "no unfilled FVG": 355,
+    "order": 653,
+    "SL too far": 66,
+    "SL too close": 24,
+    "price inside the zone": 2
+   }
+  },
+  "e -0.10": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": -0.1,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 685,
+    "trades": 132,
+    "statuses": {
+     "expired": 145,
+     "first test missed": 156,
+     "TP": 49,
+     "fill outside the time filter": 243,
+     "SL": 83,
+     "daily limit": 9
+    },
+    "trades_per_day": 0.39,
+    "win%": 37.1,
+    "avg_R": 0.078,
+    "expectancy": 0.078,
+    "total_R": 10.3,
+    "profit_factor": 1.12,
+    "max_dd_R": 23.9,
+    "longest_losing_streak": 13,
+    "positive_months%": 62.5,
+    "months": {
+     "2024-12": 1.4,
+     "2025-01": -8.0,
+     "2025-02": -3.2,
+     "2025-03": -3.4,
+     "2025-04": -3.1,
+     "2025-05": -1.1,
+     "2025-06": 1.7,
+     "2025-07": 0.4,
+     "2025-08": 0.3,
+     "2025-09": 1.7,
+     "2025-10": -3.0,
+     "2025-11": 4.8,
+     "2025-12": 3.7,
+     "2026-01": 8.5,
+     "2026-02": 5.7,
+     "2026-03": 3.8
+    },
+    "equity_0.5%": 1.05,
+    "equity_max_dd%": 11.4,
+    "fill%": 19.3,
+    "mae_winners_pts": {
+     "p50": 1.16,
+     "p75": 2.29,
+     "p90": 4.07,
+     "max": 9.86
+    },
+    "mae_losers_pts": {
+     "p50": 3.8,
+     "p75": 5.8,
+     "p90": 7.48,
+     "max": 17.09
+    },
+    "mae_winners_atr": {
+     "p50": 0.23,
+     "p75": 0.42,
+     "p90": 0.63,
+     "max": 1.1
+    },
+    "mae_losers_atr": {
+     "p50": 0.83,
+     "p75": 1.13,
+     "p90": 1.4,
+     "max": 2.51
+    },
+    "news_tagged": 71
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 995,
+    "no unfilled FVG": 62,
+    "SL too far": 55,
+    "price inside the zone": 7
+   }
+  },
+  "e +0.10": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.1,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 520,
+    "trades": 94,
+    "statuses": {
+     "expired": 123,
+     "TP": 32,
+     "first test missed": 144,
+     "fill outside the time filter": 155,
+     "SL": 62,
+     "daily limit": 4
+    },
+    "trades_per_day": 0.27,
+    "win%": 34.0,
+    "avg_R": -0.023,
+    "expectancy": -0.023,
+    "total_R": -2.1,
+    "profit_factor": 0.97,
+    "max_dd_R": 22.0,
+    "longest_losing_streak": 8,
+    "positive_months%": 37.5,
+    "months": {
+     "2024-12": 4.1,
+     "2025-01": -4.2,
+     "2025-02": -3.0,
+     "2025-03": 0.1,
+     "2025-04": -3.0,
+     "2025-05": 4.7,
+     "2025-06": -2.2,
+     "2025-07": -1.5,
+     "2025-08": -2.2,
+     "2025-09": 1.5,
+     "2025-10": -4.0,
+     "2025-11": -1.0,
+     "2025-12": -3.1,
+     "2026-01": 6.8,
+     "2026-02": -2.1,
+     "2026-03": 6.8
+    },
+    "equity_0.5%": 0.987,
+    "equity_max_dd%": 10.6,
+    "fill%": 18.1,
+    "mae_winners_pts": {
+     "p50": 1.28,
+     "p75": 2.8,
+     "p90": 4.06,
+     "max": 7.08
+    },
+    "mae_losers_pts": {
+     "p50": 3.22,
+     "p75": 4.7,
+     "p90": 6.01,
+     "max": 27.08
+    },
+    "mae_winners_atr": {
+     "p50": 0.25,
+     "p75": 0.44,
+     "p90": 0.59,
+     "max": 0.9
+    },
+    "mae_losers_atr": {
+     "p50": 0.77,
+     "p75": 1.06,
+     "p90": 1.31,
+     "max": 1.86
+    },
+    "news_tagged": 49
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 757,
+    "no unfilled FVG": 62,
+    "SL too close": 256,
+    "SL too far": 37,
+    "price inside the zone": 7
+   }
+  },
+  "e +0.25": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.25,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 367,
+    "trades": 64,
+    "statuses": {
+     "expired": 99,
+     "first test missed": 96,
+     "TP": 19,
+     "fill outside the time filter": 108,
+     "SL": 45
+    },
+    "trades_per_day": 0.19,
+    "win%": 29.7,
+    "avg_R": -0.143,
+    "expectancy": -0.143,
+    "total_R": -9.1,
+    "profit_factor": 0.8,
+    "max_dd_R": 21.4,
+    "longest_losing_streak": 10,
+    "positive_months%": 37.5,
+    "months": {
+     "2024-12": 0.8,
+     "2025-01": -3.1,
+     "2025-02": -1.0,
+     "2025-03": -5.1,
+     "2025-04": -3.0,
+     "2025-05": 2.8,
+     "2025-06": -5.0,
+     "2025-07": -0.5,
+     "2025-08": -2.2,
+     "2025-09": -0.2,
+     "2025-10": 0.9,
+     "2025-11": 3.8,
+     "2025-12": -1.0,
+     "2026-01": 3.8,
+     "2026-02": -2.0,
+     "2026-03": 1.9
+    },
+    "equity_0.5%": 0.954,
+    "equity_max_dd%": 10.2,
+    "fill%": 17.4,
+    "mae_winners_pts": {
+     "p50": 1.1,
+     "p75": 2.2,
+     "p90": 3.16,
+     "max": 4.52
+    },
+    "mae_losers_pts": {
+     "p50": 2.89,
+     "p75": 3.59,
+     "p90": 5.46,
+     "max": 11.59
+    },
+    "mae_winners_atr": {
+     "p50": 0.26,
+     "p75": 0.39,
+     "p90": 0.6,
+     "max": 0.75
+    },
+    "mae_losers_atr": {
+     "p50": 0.75,
+     "p75": 0.91,
+     "p90": 1.23,
+     "max": 1.71
+    },
+    "news_tagged": 35
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 530,
+    "SL too close": 494,
+    "no unfilled FVG": 62,
+    "SL too far": 26,
+    "price inside the zone": 7
+   }
+  },
+  "expiry 60": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 60,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 656,
+    "trades": 105,
+    "statuses": {
+     "expired": 201,
+     "TP": 35,
+     "fill outside the time filter": 188,
+     "SL": 70,
+     "first test missed": 154,
+     "daily limit": 8
+    },
+    "trades_per_day": 0.31,
+    "win%": 33.3,
+    "avg_R": -0.037,
+    "expectancy": -0.037,
+    "total_R": -3.9,
+    "profit_factor": 0.94,
+    "max_dd_R": 27.6,
+    "longest_losing_streak": 9,
+    "positive_months%": 37.5,
+    "months": {
+     "2024-12": -0.6,
+     "2025-01": -6.1,
+     "2025-02": -5.0,
+     "2025-03": -2.4,
+     "2025-04": -4.0,
+     "2025-05": 2.8,
+     "2025-06": 0.7,
+     "2025-07": -0.5,
+     "2025-08": -2.3,
+     "2025-09": -2.1,
+     "2025-10": -1.0,
+     "2025-11": -0.1,
+     "2025-12": 3.5,
+     "2026-01": 9.6,
+     "2026-02": 0.9,
+     "2026-03": 2.9
+    },
+    "equity_0.5%": 0.978,
+    "equity_max_dd%": 13.0,
+    "fill%": 16.0,
+    "mae_winners_pts": {
+     "p50": 1.27,
+     "p75": 2.96,
+     "p90": 4.15,
+     "max": 8.47
+    },
+    "mae_losers_pts": {
+     "p50": 3.37,
+     "p75": 5.02,
+     "p90": 6.61,
+     "max": 14.38
+    },
+    "mae_winners_atr": {
+     "p50": 0.29,
+     "p75": 0.44,
+     "p90": 0.62,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.75,
+     "p75": 1.05,
+     "p90": 1.31,
+     "max": 2.41
+    },
+    "news_tagged": 53
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 956,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "expiry 240": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 240,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 656,
+    "trades": 119,
+    "statuses": {
+     "fill outside the time filter": 217,
+     "TP": 42,
+     "expired": 124,
+     "SL": 77,
+     "first test missed": 186,
+     "daily limit": 10
+    },
+    "trades_per_day": 0.35,
+    "win%": 35.3,
+    "avg_R": 0.014,
+    "expectancy": 0.014,
+    "total_R": 1.7,
+    "profit_factor": 1.02,
+    "max_dd_R": 22.5,
+    "longest_losing_streak": 11,
+    "positive_months%": 43.8,
+    "months": {
+     "2024-12": -0.6,
+     "2025-01": -3.7,
+     "2025-02": -6.0,
+     "2025-03": -0.7,
+     "2025-04": -4.0,
+     "2025-05": 2.8,
+     "2025-06": -0.3,
+     "2025-07": 0.4,
+     "2025-08": -1.5,
+     "2025-09": -0.2,
+     "2025-10": -4.0,
+     "2025-11": 1.8,
+     "2025-12": 5.4,
+     "2026-01": 9.6,
+     "2026-02": 0.9,
+     "2026-03": 1.9
+    },
+    "equity_0.5%": 1.006,
+    "equity_max_dd%": 10.8,
+    "fill%": 18.1,
+    "mae_winners_pts": {
+     "p50": 1.13,
+     "p75": 2.29,
+     "p90": 4.14,
+     "max": 12.22
+    },
+    "mae_losers_pts": {
+     "p50": 3.16,
+     "p75": 4.95,
+     "p90": 6.63,
+     "max": 14.38
+    },
+    "mae_winners_atr": {
+     "p50": 0.27,
+     "p75": 0.45,
+     "p90": 0.68,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.75,
+     "p75": 1.05,
+     "p90": 1.36,
+     "max": 2.41
+    },
+    "news_tagged": 58
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 956,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "TP-touch cancel": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": true,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 656,
+    "trades": 58,
+    "statuses": {
+     "tp touched": 363,
+     "TP": 18,
+     "fill outside the time filter": 139,
+     "first test missed": 93,
+     "SL": 40,
+     "expired": 2,
+     "daily limit": 1
+    },
+    "trades_per_day": 0.17,
+    "win%": 31.0,
+    "avg_R": -0.095,
+    "expectancy": -0.095,
+    "total_R": -5.5,
+    "profit_factor": 0.86,
+    "max_dd_R": 22.5,
+    "longest_losing_streak": 16,
+    "positive_months%": 31.2,
+    "months": {
+     "2024-12": 2.7,
+     "2025-01": -6.0,
+     "2025-02": -2.0,
+     "2025-03": -3.1,
+     "2025-04": -2.0,
+     "2025-05": 0.0,
+     "2025-06": -2.0,
+     "2025-07": -1.2,
+     "2025-08": 0.0,
+     "2025-09": -2.1,
+     "2025-10": -0.0,
+     "2025-11": 1.9,
+     "2025-12": 0.8,
+     "2026-01": 6.7,
+     "2026-02": 0.9,
+     "2026-03": -0.0
+    },
+    "equity_0.5%": 0.972,
+    "equity_max_dd%": 10.7,
+    "fill%": 8.8,
+    "mae_winners_pts": {
+     "p50": 1.78,
+     "p75": 3.57,
+     "p90": 4.4,
+     "max": 6.52
+    },
+    "mae_losers_pts": {
+     "p50": 4.19,
+     "p75": 5.62,
+     "p90": 7.1,
+     "max": 14.38
+    },
+    "mae_winners_atr": {
+     "p50": 0.32,
+     "p75": 0.54,
+     "p90": 0.74,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.97,
+     "p75": 1.23,
+     "p90": 1.43,
+     "max": 2.41
+    },
+    "news_tagged": 31
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 956,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "SL beyond X": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "x",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 339,
+    "trades": 51,
+    "statuses": {
+     "expired": 93,
+     "SL": 38,
+     "fill outside the time filter": 107,
+     "first test missed": 86,
+     "TP": 13,
+     "daily limit": 2
+    },
+    "trades_per_day": 0.15,
+    "win%": 25.5,
+    "avg_R": -0.254,
+    "expectancy": -0.254,
+    "total_R": -13.0,
+    "profit_factor": 0.66,
+    "max_dd_R": 18.1,
+    "longest_losing_streak": 11,
+    "positive_months%": 25.0,
+    "months": {
+     "2024-12": -1.1,
+     "2025-01": 1.8,
+     "2025-02": -3.0,
+     "2025-03": -3.1,
+     "2025-04": -3.0,
+     "2025-05": -2.0,
+     "2025-06": -3.0,
+     "2025-07": -0.1,
+     "2025-08": -0.1,
+     "2025-09": -0.1,
+     "2025-10": 0.9,
+     "2025-11": -2.0,
+     "2025-12": 0.9,
+     "2026-01": 4.9,
+     "2026-02": -2.0,
+     "2026-03": -2.0
+    },
+    "equity_0.5%": 0.936,
+    "equity_max_dd%": 8.7,
+    "fill%": 15.0,
+    "mae_winners_pts": {
+     "p50": 1.54,
+     "p75": 2.34,
+     "p90": 4.76,
+     "max": 7.09
+    },
+    "mae_losers_pts": {
+     "p50": 5.51,
+     "p75": 7.44,
+     "p90": 10.19,
+     "max": 27.33
+    },
+    "mae_winners_atr": {
+     "p50": 0.33,
+     "p75": 0.65,
+     "p90": 1.01,
+     "max": 1.2
+    },
+    "mae_losers_atr": {
+     "p50": 1.29,
+     "p75": 1.57,
+     "p90": 1.72,
+     "max": 2.17
+    },
+    "news_tagged": 24
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "SL too far": 555,
+    "no unfilled FVG": 62,
+    "order": 491,
+    "price inside the zone": 7,
+    "SL not beyond the entry": 4
+   }
+  },
+  "SL max 2.0 ATR": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 2.0,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 670,
+    "trades": 120,
+    "statuses": {
+     "expired": 154,
+     "TP": 41,
+     "fill outside the time filter": 212,
+     "SL": 79,
+     "first test missed": 174,
+     "daily limit": 10
+    },
+    "trades_per_day": 0.35,
+    "win%": 34.2,
+    "avg_R": -0.016,
+    "expectancy": -0.016,
+    "total_R": -1.9,
+    "profit_factor": 0.98,
+    "max_dd_R": 26.1,
+    "longest_losing_streak": 10,
+    "positive_months%": 43.8,
+    "months": {
+     "2024-12": 1.3,
+     "2025-01": -4.4,
+     "2025-02": -6.0,
+     "2025-03": -0.7,
+     "2025-04": -6.0,
+     "2025-05": 2.8,
+     "2025-06": -0.3,
+     "2025-07": -0.6,
+     "2025-08": -3.3,
+     "2025-09": -0.2,
+     "2025-10": -4.0,
+     "2025-11": 1.8,
+     "2025-12": 5.4,
+     "2026-01": 8.6,
+     "2026-02": 0.9,
+     "2026-03": 2.9
+    },
+    "equity_0.5%": 0.988,
+    "equity_max_dd%": 12.4,
+    "fill%": 17.9,
+    "mae_winners_pts": {
+     "p50": 1.12,
+     "p75": 2.42,
+     "p90": 4.2,
+     "max": 12.22
+    },
+    "mae_losers_pts": {
+     "p50": 3.43,
+     "p75": 5.2,
+     "p90": 7.2,
+     "max": 14.38
+    },
+    "mae_winners_atr": {
+     "p50": 0.27,
+     "p75": 0.41,
+     "p90": 0.63,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.79,
+     "p75": 1.1,
+     "p90": 1.45,
+     "max": 2.41
+    },
+    "news_tagged": 61
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 979,
+    "no unfilled FVG": 62,
+    "SL too far": 19,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "exit B": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "B",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 656,
+    "trades": 115,
+    "statuses": {
+     "expired": 153,
+     "BE": 38,
+     "TP": 16,
+     "fill outside the time filter": 206,
+     "SL": 61,
+     "first test missed": 172,
+     "daily limit": 10
+    },
+    "trades_per_day": 0.34,
+    "win%": 47.0,
+    "avg_R": -0.123,
+    "expectancy": -0.123,
+    "total_R": -14.2,
+    "profit_factor": 0.77,
+    "max_dd_R": 23.9,
+    "longest_losing_streak": 5,
+    "positive_months%": 37.5,
+    "months": {
+     "2024-12": -3.4,
+     "2025-01": -5.7,
+     "2025-02": -3.1,
+     "2025-03": 2.1,
+     "2025-04": -4.0,
+     "2025-05": 1.3,
+     "2025-06": -3.1,
+     "2025-07": -0.9,
+     "2025-08": -0.5,
+     "2025-09": -0.2,
+     "2025-10": -4.0,
+     "2025-11": 1.8,
+     "2025-12": 2.5,
+     "2026-01": 3.7,
+     "2026-02": 0.8,
+     "2026-03": -1.6
+    },
+    "equity_0.5%": 0.93,
+    "equity_max_dd%": 11.3,
+    "fill%": 17.5,
+    "mae_winners_pts": {
+     "p50": 1.13,
+     "p75": 2.09,
+     "p90": 3.55,
+     "max": 14.38
+    },
+    "mae_losers_pts": {
+     "p50": 3.18,
+     "p75": 4.85,
+     "p90": 6.41,
+     "max": 9.95
+    },
+    "mae_winners_atr": {
+     "p50": 0.23,
+     "p75": 0.36,
+     "p90": 0.61,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.73,
+     "p75": 1.04,
+     "p90": 1.29,
+     "max": 1.96
+    },
+    "news_tagged": 58
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 956,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "exit C": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "C",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 552,
+    "trades": 94,
+    "statuses": {
+     "expired": 131,
+     "SL": 75,
+     "TP": 19,
+     "fill outside the time filter": 170,
+     "first test missed": 150,
+     "daily limit": 7
+    },
+    "trades_per_day": 0.27,
+    "win%": 20.2,
+    "avg_R": -0.103,
+    "expectancy": -0.103,
+    "total_R": -9.7,
+    "profit_factor": 0.87,
+    "max_dd_R": 25.0,
+    "longest_losing_streak": 15,
+    "positive_months%": 31.2,
+    "months": {
+     "2024-12": -3.8,
+     "2025-01": -1.0,
+     "2025-02": -5.0,
+     "2025-03": 0.9,
+     "2025-04": -1.0,
+     "2025-05": -3.0,
+     "2025-06": -6.0,
+     "2025-07": 2.0,
+     "2025-08": -1.8,
+     "2025-09": -2.1,
+     "2025-10": -3.0,
+     "2025-11": -0.7,
+     "2025-12": 5.0,
+     "2026-01": 8.2,
+     "2026-02": 2.5,
+     "2026-03": -0.9
+    },
+    "equity_0.5%": 0.949,
+    "equity_max_dd%": 12.0,
+    "fill%": 17.0,
+    "mae_winners_pts": {
+     "p50": 1.5,
+     "p75": 3.25,
+     "p90": 6.14,
+     "max": 12.22
+    },
+    "mae_losers_pts": {
+     "p50": 2.97,
+     "p75": 4.9,
+     "p90": 6.65,
+     "max": 13.29
+    },
+    "mae_winners_atr": {
+     "p50": 0.33,
+     "p75": 0.51,
+     "p90": 0.84,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.65,
+     "p75": 0.93,
+     "p90": 1.3,
+     "max": 2.41
+    },
+    "news_tagged": 48
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 799,
+    "no unfilled FVG": 62,
+    "no opposing pool at 1.5R": 157,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "time KZ+07-09": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz+07-09",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 656,
+    "trades": 148,
+    "statuses": {
+     "expired": 148,
+     "TP": 54,
+     "fill outside the time filter": 170,
+     "SL": 94,
+     "first test missed": 170,
+     "daily limit": 20
+    },
+    "trades_per_day": 0.43,
+    "win%": 36.5,
+    "avg_R": 0.051,
+    "expectancy": 0.051,
+    "total_R": 7.5,
+    "profit_factor": 1.08,
+    "max_dd_R": 27.1,
+    "longest_losing_streak": 12,
+    "positive_months%": 62.5,
+    "months": {
+     "2024-12": -2.6,
+     "2025-01": -5.4,
+     "2025-02": -7.0,
+     "2025-03": -3.7,
+     "2025-04": 0.7,
+     "2025-05": 2.8,
+     "2025-06": 1.5,
+     "2025-07": 0.1,
+     "2025-08": -1.6,
+     "2025-09": 0.6,
+     "2025-10": -4.0,
+     "2025-11": 1.7,
+     "2025-12": 7.3,
+     "2026-01": 13.4,
+     "2026-02": 0.9,
+     "2026-03": 2.8
+    },
+    "equity_0.5%": 1.034,
+    "equity_max_dd%": 12.7,
+    "fill%": 22.6,
+    "mae_winners_pts": {
+     "p50": 1.16,
+     "p75": 2.6,
+     "p90": 4.41,
+     "max": 12.22
+    },
+    "mae_losers_pts": {
+     "p50": 3.16,
+     "p75": 5.02,
+     "p90": 6.79,
+     "max": 15.09
+    },
+    "mae_winners_atr": {
+     "p50": 0.26,
+     "p75": 0.42,
+     "p90": 0.66,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.74,
+     "p75": 1.02,
+     "p90": 1.3,
+     "max": 2.41
+    },
+    "news_tagged": 58
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 956,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "time all day": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "all_day",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 656,
+    "trades": 283,
+    "statuses": {
+     "expired": 134,
+     "TP": 90,
+     "SL": 193,
+     "daily limit": 71,
+     "first test missed": 154,
+     "fill outside the time filter": 14
+    },
+    "trades_per_day": 0.83,
+    "win%": 31.8,
+    "avg_R": -0.084,
+    "expectancy": -0.084,
+    "total_R": -23.8,
+    "profit_factor": 0.88,
+    "max_dd_R": 49.7,
+    "longest_losing_streak": 16,
+    "positive_months%": 43.8,
+    "months": {
+     "2024-12": -4.6,
+     "2025-01": -12.8,
+     "2025-02": -9.4,
+     "2025-03": -3.9,
+     "2025-04": 2.4,
+     "2025-05": 2.5,
+     "2025-06": 5.0,
+     "2025-07": -3.2,
+     "2025-08": -4.0,
+     "2025-09": 3.8,
+     "2025-10": -10.1,
+     "2025-11": -1.4,
+     "2025-12": 1.2,
+     "2026-01": 6.4,
+     "2026-02": -1.2,
+     "2026-03": 5.7
+    },
+    "equity_0.5%": 0.882,
+    "equity_max_dd%": 22.3,
+    "fill%": 43.1,
+    "mae_winners_pts": {
+     "p50": 1.26,
+     "p75": 2.6,
+     "p90": 4.34,
+     "max": 12.36
+    },
+    "mae_losers_pts": {
+     "p50": 3.16,
+     "p75": 5.62,
+     "p90": 8.11,
+     "max": 30.89
+    },
+    "mae_winners_atr": {
+     "p50": 0.28,
+     "p75": 0.45,
+     "p90": 0.71,
+     "max": 1.26
+    },
+    "mae_losers_atr": {
+     "p50": 0.73,
+     "p75": 0.99,
+     "p90": 1.21,
+     "max": 2.41
+    },
+    "news_tagged": 60
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 956,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "bias Judas": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "judas",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 41,
+    "trades": 9,
+    "statuses": {
+     "first test missed": 12,
+     "TP": 2,
+     "fill outside the time filter": 10,
+     "SL": 7,
+     "expired": 10
+    },
+    "trades_per_day": 0.03,
+    "win%": 22.2,
+    "avg_R": -0.367,
+    "expectancy": -0.367,
+    "total_R": -3.3,
+    "profit_factor": 0.53,
+    "max_dd_R": 5.0,
+    "longest_losing_streak": 5,
+    "positive_months%": 6.2,
+    "months": {
+     "2024-12": 1.7,
+     "2025-01": -1.0,
+     "2025-02": 0.0,
+     "2025-03": 0.0,
+     "2025-04": 0.0,
+     "2025-05": 0.0,
+     "2025-06": 0.0,
+     "2025-07": 0.0,
+     "2025-08": -3.0,
+     "2025-09": -1.0,
+     "2025-10": 0.0,
+     "2025-11": -0.0,
+     "2025-12": 0.0,
+     "2026-01": 0.0,
+     "2026-02": 0.0,
+     "2026-03": 0.0
+    },
+    "equity_0.5%": 0.983,
+    "equity_max_dd%": 2.5,
+    "fill%": 22.0,
+    "mae_winners_pts": {
+     "p50": 0.43,
+     "p75": 0.55,
+     "p90": 0.61,
+     "max": 0.66
+    },
+    "mae_losers_pts": {
+     "p50": 2.47,
+     "p75": 2.89,
+     "p90": 5.76,
+     "max": 9.95
+    },
+    "mae_winners_atr": {
+     "p50": 0.16,
+     "p75": 0.22,
+     "p90": 0.26,
+     "max": 0.29
+    },
+    "mae_losers_atr": {
+     "p50": 0.46,
+     "p75": 0.81,
+     "p90": 1.07,
+     "max": 1.3
+    },
+    "news_tagged": 7
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "against the day bias": 900,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "order": 56,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "bias DOL": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "dol",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 68,
+    "trades": 13,
+    "statuses": {
+     "expired": 17,
+     "first test missed": 18,
+     "TP": 3,
+     "fill outside the time filter": 20,
+     "SL": 10
+    },
+    "trades_per_day": 0.04,
+    "win%": 23.1,
+    "avg_R": -0.334,
+    "expectancy": -0.334,
+    "total_R": -4.3,
+    "profit_factor": 0.57,
+    "max_dd_R": 8.0,
+    "longest_losing_streak": 8,
+    "positive_months%": 12.5,
+    "months": {
+     "2024-12": 1.7,
+     "2025-01": -2.0,
+     "2025-02": 0.0,
+     "2025-03": 0.0,
+     "2025-04": 0.0,
+     "2025-05": 0.0,
+     "2025-06": -2.0,
+     "2025-07": 0.0,
+     "2025-08": -3.0,
+     "2025-09": -1.0,
+     "2025-10": 2.0,
+     "2025-11": -0.0,
+     "2025-12": 0.0,
+     "2026-01": 0.0,
+     "2026-02": 0.0,
+     "2026-03": 0.0
+    },
+    "equity_0.5%": 0.978,
+    "equity_max_dd%": 3.9,
+    "fill%": 19.1,
+    "mae_winners_pts": {
+     "p50": 0.66,
+     "p75": 1.29,
+     "p90": 1.66,
+     "max": 1.91
+    },
+    "mae_losers_pts": {
+     "p50": 2.89,
+     "p75": 5.37,
+     "p90": 8.32,
+     "max": 9.95
+    },
+    "mae_winners_atr": {
+     "p50": 0.29,
+     "p75": 0.3,
+     "p90": 0.31,
+     "max": 0.32
+    },
+    "mae_losers_atr": {
+     "p50": 0.81,
+     "p75": 1.09,
+     "p90": 1.33,
+     "max": 1.69
+    },
+    "news_tagged": 11
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "against the day bias": 870,
+    "order": 86,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "news excluded": {
+   "params": {
+    "fvg_tf": "M5",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz",
+    "bias": "none",
+    "news": "exclude",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 656,
+    "trades": 57,
+    "statuses": {
+     "expired": 154,
+     "news excluded": 59,
+     "fill outside the time filter": 209,
+     "first test missed": 173,
+     "SL": 34,
+     "TP": 23,
+     "daily limit": 4
+    },
+    "trades_per_day": 0.17,
+    "win%": 40.4,
+    "avg_R": 0.16,
+    "expectancy": 0.16,
+    "total_R": 9.1,
+    "profit_factor": 1.27,
+    "max_dd_R": 12.9,
+    "longest_losing_streak": 9,
+    "positive_months%": 43.8,
+    "months": {
+     "2024-12": -4.0,
+     "2025-01": -1.1,
+     "2025-02": -4.0,
+     "2025-03": 1.5,
+     "2025-04": -1.0,
+     "2025-05": -1.0,
+     "2025-06": 3.7,
+     "2025-07": 2.4,
+     "2025-08": -1.3,
+     "2025-09": -1.0,
+     "2025-10": -3.0,
+     "2025-11": -2.0,
+     "2025-12": 3.6,
+     "2026-01": 11.6,
+     "2026-02": 1.9,
+     "2026-03": 2.9
+    },
+    "equity_0.5%": 1.045,
+    "equity_max_dd%": 6.3,
+    "fill%": 8.7,
+    "mae_winners_pts": {
+     "p50": 1.27,
+     "p75": 2.74,
+     "p90": 5.93,
+     "max": 12.22
+    },
+    "mae_losers_pts": {
+     "p50": 2.96,
+     "p75": 4.01,
+     "p90": 5.94,
+     "max": 13.29
+    },
+    "mae_winners_atr": {
+     "p50": 0.27,
+     "p75": 0.44,
+     "p90": 0.69,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.75,
+     "p75": 1.02,
+     "p90": 1.28,
+     "max": 2.41
+    },
+    "news_tagged": 0
+   },
+   "sweeps": {
+    "no CHoCH": 2629,
+    "no displacement": 1653,
+    "order": 956,
+    "no unfilled FVG": 62,
+    "SL too far": 42,
+    "price inside the zone": 7,
+    "SL too close": 52
+   }
+  },
+  "reference (live config)": {
+   "params": {
+    "fvg_tf": "M15",
+    "e": 0.0,
+    "expiry_min": 120,
+    "tp_touch_cancel": false,
+    "sl_mode": "fvg",
+    "sl_max": 1.5,
+    "exit": "A",
+    "time_filter": "kz+07-09",
+    "bias": "none",
+    "news": "tag",
+    "spread": 0.15,
+    "commission": 0.07,
+    "slippage": 0.05
+   },
+   "in_sample": {
+    "orders": 447,
+    "trades": 99,
+    "statuses": {
+     "SL": 69,
+     "expired": 105,
+     "first test missed": 116,
+     "fill outside the time filter": 116,
+     "TP": 30,
+     "daily limit": 11
+    },
+    "trades_per_day": 0.29,
+    "win%": 30.3,
+    "avg_R": -0.128,
+    "expectancy": -0.128,
+    "total_R": -12.7,
+    "profit_factor": 0.82,
+    "max_dd_R": 21.3,
+    "longest_losing_streak": 15,
+    "positive_months%": 31.2,
+    "months": {
+     "2024-12": -0.4,
+     "2025-01": -3.3,
+     "2025-02": -3.1,
+     "2025-03": -8.2,
+     "2025-04": -6.0,
+     "2025-05": 3.9,
+     "2025-06": 1.6,
+     "2025-07": -0.6,
+     "2025-08": -1.5,
+     "2025-09": 6.6,
+     "2025-10": -3.0,
+     "2025-11": -3.1,
+     "2025-12": 2.7,
+     "2026-01": 4.8,
+     "2026-02": -3.1,
+     "2026-03": -0.1
+    },
+    "equity_0.5%": 0.936,
+    "equity_max_dd%": 10.1,
+    "fill%": 22.1,
+    "mae_winners_pts": {
+     "p50": 1.56,
+     "p75": 3.1,
+     "p90": 5.45,
+     "max": 16.68
+    },
+    "mae_losers_pts": {
+     "p50": 3.83,
+     "p75": 6.27,
+     "p90": 10.74,
+     "max": 19.01
+    },
+    "mae_winners_atr": {
+     "p50": 0.29,
+     "p75": 0.42,
+     "p90": 0.67,
+     "max": 0.72
+    },
+    "mae_losers_atr": {
+     "p50": 0.88,
+     "p75": 1.19,
+     "p90": 1.43,
+     "max": 1.94
+    },
+    "news_tagged": 36
+   },
+   "sweeps": {
+    "no CHoCH": 2592,
+    "no displacement": 1643,
+    "no unfilled FVG": 355,
+    "order": 653,
+    "SL too far": 66,
+    "SL too close": 24,
+    "price inside the zone": 2
+   }
+  }
+ },
+ "aggregation_check": {
+  "M5": {
+   "api": 2703,
+   "matched": 2703,
+   "mismatched": 0,
+   "missing_in_m1": 0
+  },
+  "M15": {
+   "api": 901,
+   "matched": 901,
+   "mismatched": 0,
+   "missing_in_m1": 0
+  },
+  "H1": {
+   "api": 226,
+   "matched": 226,
+   "mismatched": 0,
+   "missing_in_m1": 0
+  },
+  "sample": "2026-11-16 \u2192 2026-11-30 (UTC)"
+ },
+ "selected": "time all day",
+ "oos": {
+  "orders": 300,
+  "trades": 133,
+  "statuses": {
+   "expired": 59,
+   "first test missed": 72,
+   "TP": 46,
+   "SL": 87,
+   "daily limit": 31,
+   "fill outside the time filter": 5
+  },
+  "trades_per_day": 0.76,
+  "win%": 34.6,
+  "avg_R": 0.01,
+  "expectancy": 0.01,
+  "total_R": 1.3,
+  "profit_factor": 1.01,
+  "max_dd_R": 21.6,
+  "longest_losing_streak": 9,
+  "positive_months%": 44.4,
+  "months": {
+   "2026-04": -0.2,
+   "2026-05": 2.6,
+   "2026-06": 10.3,
+   "2026-07": 7.3,
+   "2026-08": -9.2,
+   "2026-09": -9.2,
+   "2026-10": 3.2,
+   "2026-11": -3.3,
+   "2026-12": -0.1
+  },
+  "equity_0.5%": 1.003,
+  "equity_max_dd%": 10.4,
+  "fill%": 44.3,
+  "mae_winners_pts": {
+   "p50": 1.81,
+   "p75": 2.88,
+   "p90": 4.53,
+   "max": 16.04
+  },
+  "mae_losers_pts": {
+   "p50": 5.38,
+   "p75": 7.6,
+   "p90": 10.94,
+   "max": 27.0
+  },
+  "mae_winners_atr": {
+   "p50": 0.3,
+   "p75": 0.43,
+   "p90": 0.62,
+   "max": 1.07
+  },
+  "mae_losers_atr": {
+   "p50": 0.84,
+   "p75": 1.19,
+   "p90": 1.45,
+   "max": 1.96
+  },
+  "news_tagged": 23
+ },
+ "gate": [
+  [
+   "expectancy (R/trade)",
+   0.01,
+   ">= +0.15",
+   false
+  ],
+  [
+   "profit factor",
+   1.01,
+   ">= 1.25",
+   false
+  ],
+  [
+   "trades",
+   133,
+   ">= 100",
+   true
+  ],
+  [
+   "max drawdown (R)",
+   21.6,
+   "<= 15",
+   false
+  ],
+  [
+   "positive months %",
+   44.4,
+   ">= 60",
+   false
+  ]
+ ],
+ "splits": {
+  "in_sample": {
+   "window": {
+    "07-09": {
+     "trades": 31,
+     "win%": 45.2,
+     "expectancy": 0.302,
+     "total_R": 9.4
+    },
+    "London KZ 09-12": {
+     "trades": 32,
+     "win%": 37.5,
+     "expectancy": 0.073,
+     "total_R": 2.3
+    },
+    "NY KZ 14-17": {
+     "trades": 71,
+     "win%": 32.4,
+     "expectancy": -0.067,
+     "total_R": -4.8
+    },
+    "other": {
+     "trades": 149,
+     "win%": 27.5,
+     "expectancy": -0.206,
+     "total_R": -30.7
+    }
+   },
+   "direction": {
+    "BUY": {
+     "trades": 109,
+     "win%": 25.7,
+     "expectancy": -0.262,
+     "total_R": -28.6
+    },
+    "SELL": {
+     "trades": 174,
+     "win%": 35.6,
+     "expectancy": 0.028,
+     "total_R": 4.8
+    }
+   },
+   "pool": {
+    "Asian": {
+     "trades": 20,
+     "win%": 35.0,
+     "expectancy": 0.0,
+     "total_R": 0.0
+    },
+    "EQH/EQL": {
+     "trades": 81,
+     "win%": 34.6,
+     "expectancy": -0.007,
+     "total_R": -0.6
+    },
+    "London KZ": {
+     "trades": 17,
+     "win%": 41.2,
+     "expectancy": 0.185,
+     "total_R": 3.1
+    },
+    "M15 swing": {
+     "trades": 137,
+     "win%": 30.7,
+     "expectancy": -0.114,
+     "total_R": -15.6
+    },
+    "PDH/PDL": {
+     "trades": 18,
+     "win%": 27.8,
+     "expectancy": -0.203,
+     "total_R": -3.7
+    },
+    "prev NY KZ": {
+     "trades": 10,
+     "win%": 10.0,
+     "expectancy": -0.706,
+     "total_R": -7.1
+    }
+   },
+   "day bias": {
+    "BEARISH": {
+     "trades": 12,
+     "win%": 41.7,
+     "expectancy": 0.181,
+     "total_R": 2.2
+    },
+    "BULLISH": {
+     "trades": 22,
+     "win%": 13.6,
+     "expectancy": -0.603,
+     "total_R": -13.3
+    },
+    "UNCLEAR": {
+     "trades": 249,
+     "win%": 32.9,
+     "expectancy": -0.051,
+     "total_R": -12.7
+    }
+   },
+   "news-tagged": {
+    "no": {
+     "trades": 223,
+     "win%": 33.2,
+     "expectancy": -0.044,
+     "total_R": -9.8
+    },
+    "yes": {
+     "trades": 60,
+     "win%": 26.7,
+     "expectancy": -0.232,
+     "total_R": -13.9
+    }
+   }
+  },
+  "out_of_sample": {
+   "window": {
+    "07-09": {
+     "trades": 10,
+     "win%": 20.0,
+     "expectancy": -0.414,
+     "total_R": -4.1
+    },
+    "London KZ 09-12": {
+     "trades": 11,
+     "win%": 9.1,
+     "expectancy": -0.735,
+     "total_R": -8.1
+    },
+    "NY KZ 14-17": {
+     "trades": 28,
+     "win%": 32.1,
+     "expectancy": -0.063,
+     "total_R": -1.8
+    },
+    "other": {
+     "trades": 84,
+     "win%": 40.5,
+     "expectancy": 0.182,
+     "total_R": 15.3
+    }
+   },
+   "direction": {
+    "BUY": {
+     "trades": 78,
+     "win%": 23.1,
+     "expectancy": -0.324,
+     "total_R": -25.3
+    },
+    "SELL": {
+     "trades": 55,
+     "win%": 50.9,
+     "expectancy": 0.483,
+     "total_R": 26.6
+    }
+   },
+   "pool": {
+    "Asian": {
+     "trades": 7,
+     "win%": 14.3,
+     "expectancy": -0.584,
+     "total_R": -4.1
+    },
+    "EQH/EQL": {
+     "trades": 21,
+     "win%": 42.9,
+     "expectancy": 0.256,
+     "total_R": 5.4
+    },
+    "London KZ": {
+     "trades": 16,
+     "win%": 31.2,
+     "expectancy": -0.085,
+     "total_R": -1.4
+    },
+    "M15 swing": {
+     "trades": 74,
+     "win%": 32.4,
+     "expectancy": -0.057,
+     "total_R": -4.2
+    },
+    "PDH/PDL": {
+     "trades": 11,
+     "win%": 54.5,
+     "expectancy": 0.597,
+     "total_R": 6.6
+    },
+    "prev NY KZ": {
+     "trades": 4,
+     "win%": 25.0,
+     "expectancy": -0.254,
+     "total_R": -1.0
+    }
+   },
+   "day bias": {
+    "BEARISH": {
+     "trades": 5,
+     "win%": 0.0,
+     "expectancy": -1.0,
+     "total_R": -5.0
+    },
+    "BULLISH": {
+     "trades": 5,
+     "win%": 40.0,
+     "expectancy": 0.155,
+     "total_R": 0.8
+    },
+    "UNCLEAR": {
+     "trades": 123,
+     "win%": 35.8,
+     "expectancy": 0.045,
+     "total_R": 5.5
+    }
+   },
+   "news-tagged": {
+    "no": {
+     "trades": 110,
+     "win%": 36.4,
+     "expectancy": 0.062,
+     "total_R": 6.8
+    },
+    "yes": {
+     "trades": 23,
+     "win%": 26.1,
+     "expectancy": -0.24,
+     "total_R": -5.5
+    }
+   }
+  }
+ },
+ "spread": {
+  "0.1": {
+   "in_sample": {
+    "orders": 642,
+    "trades": 279,
+    "statuses": {
+     "expired": 125,
+     "TP": 89,
+     "SL": 190,
+     "daily limit": 72,
+     "first test missed": 153,
+     "fill outside the time filter": 13
+    },
+    "trades_per_day": 0.82,
+    "win%": 31.9,
+    "avg_R": -0.083,
+    "expectancy": -0.083,
+    "total_R": -23.2,
+    "profit_factor": 0.88,
+    "max_dd_R": 46.1,
+    "longest_losing_streak": 15,
+    "positive_months%": 43.8,
+    "months": {
+     "2024-12": -4.7,
+     "2025-01": -11.8,
+     "2025-02": -9.5,
+     "2025-03": -4.9,
+     "2025-04": 2.4,
+     "2025-05": 2.5,
+     "2025-06": 5.0,
+     "2025-07": -2.2,
+     "2025-08": -1.3,
+     "2025-09": 4.8,
+     "2025-10": -10.1,
+     "2025-11": -3.3,
+     "2025-12": 2.1,
+     "2026-01": 6.3,
+     "2026-02": -1.2,
+     "2026-03": 2.7
+    },
+    "equity_0.5%": 0.885,
+    "equity_max_dd%": 20.9,
+    "fill%": 43.5,
+    "mae_winners_pts": {
+     "p50": 1.21,
+     "p75": 2.37,
+     "p90": 4.18,
+     "max": 12.17
+    },
+    "mae_losers_pts": {
+     "p50": 3.18,
+     "p75": 5.62,
+     "p90": 8.22,
+     "max": 30.89
+    },
+    "mae_winners_atr": {
+     "p50": 0.27,
+     "p75": 0.42,
+     "p90": 0.7,
+     "max": 1.24
+    },
+    "mae_losers_atr": {
+     "p50": 0.73,
+     "p75": 0.99,
+     "p90": 1.2,
+     "max": 2.41
+    },
+    "news_tagged": 59
+   },
+   "out_of_sample": {
+    "orders": 298,
+    "trades": 132,
+    "statuses": {
+     "expired": 58,
+     "first test missed": 72,
+     "TP": 45,
+     "SL": 87,
+     "daily limit": 31,
+     "fill outside the time filter": 5
+    },
+    "trades_per_day": 0.75,
+    "win%": 34.1,
+    "avg_R": -0.005,
+    "expectancy": -0.005,
+    "total_R": -0.7,
+    "profit_factor": 0.99,
+    "max_dd_R": 20.6,
+    "longest_losing_streak": 8,
+    "positive_months%": 44.4,
+    "months": {
+     "2026-04": -0.2,
+     "2026-05": 1.6,
+     "2026-06": 8.4,
+     "2026-07": 7.3,
+     "2026-08": -9.2,
+     "2026-09": -8.2,
+     "2026-10": 3.2,
+     "2026-11": -3.3,
+     "2026-12": -0.2
+    },
+    "equity_0.5%": 0.993,
+    "equity_max_dd%": 9.9,
+    "fill%": 44.3,
+    "mae_winners_pts": {
+     "p50": 1.74,
+     "p75": 2.86,
+     "p90": 4.64,
+     "max": 16.04
+    },
+    "mae_losers_pts": {
+     "p50": 5.38,
+     "p75": 7.54,
+     "p90": 10.94,
+     "max": 27.0
+    },
+    "mae_winners_atr": {
+     "p50": 0.29,
+     "p75": 0.44,
+     "p90": 0.62,
+     "max": 1.06
+    },
+    "mae_losers_atr": {
+     "p50": 0.83,
+     "p75": 1.19,
+     "p90": 1.45,
+     "max": 1.96
+    },
+    "news_tagged": 24
+   }
+  },
+  "0.15": {
+   "in_sample": {
+    "orders": 656,
+    "trades": 283,
+    "statuses": {
+     "expired": 134,
+     "TP": 90,
+     "SL": 193,
+     "daily limit": 71,
+     "first test missed": 154,
+     "fill outside the time filter": 14
+    },
+    "trades_per_day": 0.83,
+    "win%": 31.8,
+    "avg_R": -0.084,
+    "expectancy": -0.084,
+    "total_R": -23.8,
+    "profit_factor": 0.88,
+    "max_dd_R": 49.7,
+    "longest_losing_streak": 16,
+    "positive_months%": 43.8,
+    "months": {
+     "2024-12": -4.6,
+     "2025-01": -12.8,
+     "2025-02": -9.4,
+     "2025-03": -3.9,
+     "2025-04": 2.4,
+     "2025-05": 2.5,
+     "2025-06": 5.0,
+     "2025-07": -3.2,
+     "2025-08": -4.0,
+     "2025-09": 3.8,
+     "2025-10": -10.1,
+     "2025-11": -1.4,
+     "2025-12": 1.2,
+     "2026-01": 6.4,
+     "2026-02": -1.2,
+     "2026-03": 5.7
+    },
+    "equity_0.5%": 0.882,
+    "equity_max_dd%": 22.3,
+    "fill%": 43.1,
+    "mae_winners_pts": {
+     "p50": 1.26,
+     "p75": 2.6,
+     "p90": 4.34,
+     "max": 12.36
+    },
+    "mae_losers_pts": {
+     "p50": 3.16,
+     "p75": 5.62,
+     "p90": 8.11,
+     "max": 30.89
+    },
+    "mae_winners_atr": {
+     "p50": 0.28,
+     "p75": 0.45,
+     "p90": 0.71,
+     "max": 1.26
+    },
+    "mae_losers_atr": {
+     "p50": 0.73,
+     "p75": 0.99,
+     "p90": 1.21,
+     "max": 2.41
+    },
+    "news_tagged": 60
+   },
+   "out_of_sample": {
+    "orders": 300,
+    "trades": 133,
+    "statuses": {
+     "expired": 59,
+     "first test missed": 72,
+     "TP": 46,
+     "SL": 87,
+     "daily limit": 31,
+     "fill outside the time filter": 5
+    },
+    "trades_per_day": 0.76,
+    "win%": 34.6,
+    "avg_R": 0.01,
+    "expectancy": 0.01,
+    "total_R": 1.3,
+    "profit_factor": 1.01,
+    "max_dd_R": 21.6,
+    "longest_losing_streak": 9,
+    "positive_months%": 44.4,
+    "months": {
+     "2026-04": -0.2,
+     "2026-05": 2.6,
+     "2026-06": 10.3,
+     "2026-07": 7.3,
+     "2026-08": -9.2,
+     "2026-09": -9.2,
+     "2026-10": 3.2,
+     "2026-11": -3.3,
+     "2026-12": -0.1
+    },
+    "equity_0.5%": 1.003,
+    "equity_max_dd%": 10.4,
+    "fill%": 44.3,
+    "mae_winners_pts": {
+     "p50": 1.81,
+     "p75": 2.88,
+     "p90": 4.53,
+     "max": 16.04
+    },
+    "mae_losers_pts": {
+     "p50": 5.38,
+     "p75": 7.6,
+     "p90": 10.94,
+     "max": 27.0
+    },
+    "mae_winners_atr": {
+     "p50": 0.3,
+     "p75": 0.43,
+     "p90": 0.62,
+     "max": 1.07
+    },
+    "mae_losers_atr": {
+     "p50": 0.84,
+     "p75": 1.19,
+     "p90": 1.45,
+     "max": 1.96
+    },
+    "news_tagged": 23
+   }
+  },
+  "0.2": {
+   "in_sample": {
+    "orders": 674,
+    "trades": 288,
+    "statuses": {
+     "expired": 144,
+     "SL": 200,
+     "TP": 88,
+     "daily limit": 75,
+     "first test missed": 154,
+     "fill outside the time filter": 13
+    },
+    "trades_per_day": 0.84,
+    "win%": 30.6,
+    "avg_R": -0.119,
+    "expectancy": -0.119,
+    "total_R": -34.3,
+    "profit_factor": 0.83,
+    "max_dd_R": 56.4,
+    "longest_losing_streak": 17,
+    "positive_months%": 37.5,
+    "months": {
+     "2024-12": -6.5,
+     "2025-01": -12.7,
+     "2025-02": -10.4,
+     "2025-03": -3.8,
+     "2025-04": -0.6,
+     "2025-05": 1.5,
+     "2025-06": 5.0,
+     "2025-07": -3.1,
+     "2025-08": -3.9,
+     "2025-09": 3.9,
+     "2025-10": -13.1,
+     "2025-11": -1.4,
+     "2025-12": 1.2,
+     "2026-01": 6.4,
+     "2026-02": -2.3,
+     "2026-03": 5.7
+    },
+    "equity_0.5%": 0.837,
+    "equity_max_dd%": 24.9,
+    "fill%": 42.7,
+    "mae_winners_pts": {
+     "p50": 1.31,
+     "p75": 2.53,
+     "p90": 4.41,
+     "max": 12.36
+    },
+    "mae_losers_pts": {
+     "p50": 3.17,
+     "p75": 5.62,
+     "p90": 8.2,
+     "max": 30.89
+    },
+    "mae_winners_atr": {
+     "p50": 0.29,
+     "p75": 0.48,
+     "p90": 0.72,
+     "max": 1.28
+    },
+    "mae_losers_atr": {
+     "p50": 0.74,
+     "p75": 0.99,
+     "p90": 1.23,
+     "max": 2.41
+    },
+    "news_tagged": 64
+   },
+   "out_of_sample": {
+    "orders": 301,
+    "trades": 133,
+    "statuses": {
+     "expired": 59,
+     "first test missed": 73,
+     "TP": 46,
+     "SL": 87,
+     "daily limit": 31,
+     "fill outside the time filter": 5
+    },
+    "trades_per_day": 0.76,
+    "win%": 34.6,
+    "avg_R": 0.01,
+    "expectancy": 0.01,
+    "total_R": 1.3,
+    "profit_factor": 1.02,
+    "max_dd_R": 21.6,
+    "longest_losing_streak": 8,
+    "positive_months%": 44.4,
+    "months": {
+     "2026-04": -0.2,
+     "2026-05": 2.6,
+     "2026-06": 10.4,
+     "2026-07": 6.3,
+     "2026-08": -9.2,
+     "2026-09": -8.2,
+     "2026-10": 3.2,
+     "2026-11": -3.3,
+     "2026-12": -0.1
+    },
+    "equity_0.5%": 1.003,
+    "equity_max_dd%": 10.4,
+    "fill%": 44.2,
+    "mae_winners_pts": {
+     "p50": 1.93,
+     "p75": 3.11,
+     "p90": 4.86,
+     "max": 16.04
+    },
+    "mae_losers_pts": {
+     "p50": 5.38,
+     "p75": 7.59,
+     "p90": 10.94,
+     "max": 27.0
+    },
+    "mae_winners_atr": {
+     "p50": 0.31,
+     "p75": 0.48,
+     "p90": 0.65,
+     "max": 1.08
+    },
+    "mae_losers_atr": {
+     "p50": 0.85,
+     "p75": 1.2,
+     "p90": 1.45,
+     "max": 1.96
+    },
+    "news_tagged": 23
+   }
+  },
+  "0.3": {
+   "in_sample": {
+    "orders": 684,
+    "trades": 287,
+    "statuses": {
+     "expired": 146,
+     "SL": 203,
+     "TP": 84,
+     "first test missed": 161,
+     "daily limit": 78,
+     "fill outside the time filter": 12
+    },
+    "trades_per_day": 0.84,
+    "win%": 29.3,
+    "avg_R": -0.154,
+    "expectancy": -0.154,
+    "total_R": -44.1,
+    "profit_factor": 0.78,
+    "max_dd_R": 65.2,
+    "longest_losing_streak": 17,
+    "positive_months%": 37.5,
+    "months": {
+     "2024-12": -4.4,
+     "2025-01": -11.7,
+     "2025-02": -13.3,
+     "2025-03": -3.8,
+     "2025-04": -1.6,
+     "2025-05": 1.5,
+     "2025-06": 6.1,
+     "2025-07": -5.7,
+     "2025-08": -9.5,
+     "2025-09": 3.9,
+     "2025-10": -13.1,
+     "2025-11": -3.4,
+     "2025-12": 3.1,
+     "2026-01": 5.4,
+     "2026-02": -3.3,
+     "2026-03": 5.7
+    },
+    "equity_0.5%": 0.797,
+    "equity_max_dd%": 28.1,
+    "fill%": 42.0,
+    "mae_winners_pts": {
+     "p50": 1.41,
+     "p75": 3.05,
+     "p90": 5.12,
+     "max": 12.37
+    },
+    "mae_losers_pts": {
+     "p50": 3.31,
+     "p75": 5.59,
+     "p90": 8.35,
+     "max": 30.96
+    },
+    "mae_winners_atr": {
+     "p50": 0.32,
+     "p75": 0.48,
+     "p90": 0.79,
+     "max": 1.32
+    },
+    "mae_losers_atr": {
+     "p50": 0.78,
+     "p75": 1.02,
+     "p90": 1.29,
+     "max": 2.41
+    },
+    "news_tagged": 63
+   },
+   "out_of_sample": {
+    "orders": 309,
+    "trades": 137,
+    "statuses": {
+     "expired": 64,
+     "first test missed": 72,
+     "TP": 48,
+     "SL": 89,
+     "daily limit": 30,
+     "fill outside the time filter": 6
+    },
+    "trades_per_day": 0.78,
+    "win%": 35.0,
+    "avg_R": 0.024,
+    "expectancy": 0.024,
+    "total_R": 3.3,
+    "profit_factor": 1.04,
+    "max_dd_R": 21.7,
+    "longest_losing_streak": 8,
+    "positive_months%": 55.6,
+    "months": {
+     "2026-04": 3.6,
+     "2026-05": 2.6,
+     "2026-06": 10.4,
+     "2026-07": 0.5,
+     "2026-08": -8.3,
+     "2026-09": -8.2,
+     "2026-10": 5.2,
+     "2026-11": -2.3,
+     "2026-12": -0.1
+    },
+    "equity_0.5%": 1.013,
+    "equity_max_dd%": 10.4,
+    "fill%": 44.3,
+    "mae_winners_pts": {
+     "p50": 2.0,
+     "p75": 3.09,
+     "p90": 5.53,
+     "max": 16.04
+    },
+    "mae_losers_pts": {
+     "p50": 5.38,
+     "p75": 7.4,
+     "p90": 10.01,
+     "max": 27.0
+    },
+    "mae_winners_atr": {
+     "p50": 0.33,
+     "p75": 0.51,
+     "p90": 0.68,
+     "max": 1.13
+    },
+    "mae_losers_atr": {
+     "p50": 0.85,
+     "p75": 1.17,
+     "p90": 1.44,
+     "max": 1.96
+    },
+    "news_tagged": 21
+   }
+  }
+ },
+ "walk_forward": [
+  {
+   "block": "12-01 \u2192 06-01",
+   "selected": "time all day",
+   "selected_result": {
+    "orders": 248,
+    "trades": 103,
+    "statuses": {
+     "expired": 60,
+     "TP": 27,
+     "SL": 76,
+     "daily limit": 29,
+     "first test missed": 50,
+     "fill outside the time filter": 6
+    },
+    "trades_per_day": 0.81,
+    "win%": 26.2,
+    "avg_R": -0.251,
+    "expectancy": -0.251,
+    "total_R": -25.8,
+    "profit_factor": 0.66,
+    "max_dd_R": 40.8,
+    "longest_losing_streak": 16,
+    "positive_months%": 33.3,
+    "months": {
+     "2024-12": -4.6,
+     "2025-01": -12.8,
+     "2025-02": -9.4,
+     "2025-03": -3.9,
+     "2025-04": 2.4,
+     "2025-05": 2.5
+    },
+    "equity_0.5%": 0.877,
+    "equity_max_dd%": 18.5,
+    "fill%": 41.5,
+    "mae_winners_pts": {
+     "p50": 1.27,
+     "p75": 2.13,
+     "p90": 3.6,
+     "max": 5.37
+    },
+    "mae_losers_pts": {
+     "p50": 2.25,
+     "p75": 3.69,
+     "p90": 6.12,
+     "max": 13.29
+    },
+    "mae_winners_atr": {
+     "p50": 0.32,
+     "p75": 0.55,
+     "p90": 0.8,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.79,
+     "p75": 1.06,
+     "p90": 1.21,
+     "max": 2.41
+    },
+    "news_tagged": 24
+   }
+  },
+  {
+   "block": "06-01 \u2192 12-01",
+   "selected": "time all day",
+   "selected_result": {
+    "orders": 245,
+    "trades": 107,
+    "statuses": {
+     "TP": 34,
+     "daily limit": 29,
+     "expired": 40,
+     "SL": 73,
+     "first test missed": 63,
+     "fill outside the time filter": 6
+    },
+    "trades_per_day": 0.82,
+    "win%": 31.8,
+    "avg_R": -0.092,
+    "expectancy": -0.092,
+    "total_R": -9.9,
+    "profit_factor": 0.86,
+    "max_dd_R": 18.7,
+    "longest_losing_streak": 10,
+    "positive_months%": 33.3,
+    "months": {
+     "2025-06": 5.0,
+     "2025-07": -3.2,
+     "2025-08": -4.0,
+     "2025-09": 3.8,
+     "2025-10": -10.1,
+     "2025-11": -1.4
+    },
+    "equity_0.5%": 0.95,
+    "equity_max_dd%": 9.1,
+    "fill%": 43.7,
+    "mae_winners_pts": {
+     "p50": 1.08,
+     "p75": 1.55,
+     "p90": 2.51,
+     "max": 3.61
+    },
+    "mae_losers_pts": {
+     "p50": 3.03,
+     "p75": 5.31,
+     "p90": 7.8,
+     "max": 15.09
+    },
+    "mae_winners_atr": {
+     "p50": 0.21,
+     "p75": 0.37,
+     "p90": 0.61,
+     "max": 1.26
+    },
+    "mae_losers_atr": {
+     "p50": 0.7,
+     "p75": 0.92,
+     "p90": 1.28,
+     "max": 1.96
+    },
+    "news_tagged": 21
+   },
+   "walk_forward_pick": "time all day",
+   "walk_forward_result": {
+    "orders": 245,
+    "trades": 107,
+    "statuses": {
+     "TP": 34,
+     "daily limit": 29,
+     "expired": 40,
+     "SL": 73,
+     "first test missed": 63,
+     "fill outside the time filter": 6
+    },
+    "trades_per_day": 0.82,
+    "win%": 31.8,
+    "avg_R": -0.092,
+    "expectancy": -0.092,
+    "total_R": -9.9,
+    "profit_factor": 0.86,
+    "max_dd_R": 18.7,
+    "longest_losing_streak": 10,
+    "positive_months%": 33.3,
+    "months": {
+     "2025-06": 5.0,
+     "2025-07": -3.2,
+     "2025-08": -4.0,
+     "2025-09": 3.8,
+     "2025-10": -10.1,
+     "2025-11": -1.4
+    },
+    "equity_0.5%": 0.95,
+    "equity_max_dd%": 9.1,
+    "fill%": 43.7,
+    "mae_winners_pts": {
+     "p50": 1.08,
+     "p75": 1.55,
+     "p90": 2.51,
+     "max": 3.61
+    },
+    "mae_losers_pts": {
+     "p50": 3.03,
+     "p75": 5.31,
+     "p90": 7.8,
+     "max": 15.09
+    },
+    "mae_winners_atr": {
+     "p50": 0.21,
+     "p75": 0.37,
+     "p90": 0.61,
+     "max": 1.26
+    },
+    "mae_losers_atr": {
+     "p50": 0.7,
+     "p75": 0.92,
+     "p90": 1.28,
+     "max": 1.96
+    },
+    "news_tagged": 21
+   },
+   "min_trades": 56
+  },
+  {
+   "block": "12-01 \u2192 06-01",
+   "selected": "time all day",
+   "selected_result": {
+    "orders": 229,
+    "trades": 100,
+    "statuses": {
+     "first test missed": 60,
+     "expired": 46,
+     "SL": 61,
+     "TP": 39,
+     "fill outside the time filter": 3,
+     "daily limit": 20
+    },
+    "trades_per_day": 0.79,
+    "win%": 39.0,
+    "avg_R": 0.143,
+    "expectancy": 0.143,
+    "total_R": 14.3,
+    "profit_factor": 1.23,
+    "max_dd_R": 9.3,
+    "longest_losing_streak": 9,
+    "positive_months%": 66.7,
+    "months": {
+     "2025-12": 1.2,
+     "2026-01": 6.4,
+     "2026-02": -1.2,
+     "2026-03": 5.7,
+     "2026-04": -0.2,
+     "2026-05": 2.6
+    },
+    "equity_0.5%": 1.071,
+    "equity_max_dd%": 4.6,
+    "fill%": 43.7,
+    "mae_winners_pts": {
+     "p50": 2.55,
+     "p75": 4.32,
+     "p90": 8.21,
+     "max": 15.28
+    },
+    "mae_losers_pts": {
+     "p50": 5.6,
+     "p75": 7.9,
+     "p90": 14.01,
+     "max": 30.89
+    },
+    "mae_winners_atr": {
+     "p50": 0.28,
+     "p75": 0.5,
+     "p90": 0.78,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.69,
+     "p75": 0.91,
+     "p90": 1.2,
+     "max": 1.57
+    },
+    "news_tagged": 16
+   },
+   "walk_forward_pick": "time all day",
+   "walk_forward_result": {
+    "orders": 229,
+    "trades": 100,
+    "statuses": {
+     "first test missed": 60,
+     "expired": 46,
+     "SL": 61,
+     "TP": 39,
+     "fill outside the time filter": 3,
+     "daily limit": 20
+    },
+    "trades_per_day": 0.79,
+    "win%": 39.0,
+    "avg_R": 0.143,
+    "expectancy": 0.143,
+    "total_R": 14.3,
+    "profit_factor": 1.23,
+    "max_dd_R": 9.3,
+    "longest_losing_streak": 9,
+    "positive_months%": 66.7,
+    "months": {
+     "2025-12": 1.2,
+     "2026-01": 6.4,
+     "2026-02": -1.2,
+     "2026-03": 5.7,
+     "2026-04": -0.2,
+     "2026-05": 2.6
+    },
+    "equity_0.5%": 1.071,
+    "equity_max_dd%": 4.6,
+    "fill%": 43.7,
+    "mae_winners_pts": {
+     "p50": 2.55,
+     "p75": 4.32,
+     "p90": 8.21,
+     "max": 15.28
+    },
+    "mae_losers_pts": {
+     "p50": 5.6,
+     "p75": 7.9,
+     "p90": 14.01,
+     "max": 30.89
+    },
+    "mae_winners_atr": {
+     "p50": 0.28,
+     "p75": 0.5,
+     "p90": 0.78,
+     "max": 1.0
+    },
+    "mae_losers_atr": {
+     "p50": 0.69,
+     "p75": 0.91,
+     "p90": 1.2,
+     "max": 1.57
+    },
+    "news_tagged": 16
+   },
+   "min_trades": 112
+  },
+  {
+   "block": "06-01 \u2192 12-01",
+   "selected": "time all day",
+   "selected_result": {
+    "orders": 227,
+    "trades": 103,
+    "statuses": {
+     "SL": 68,
+     "TP": 35,
+     "first test missed": 52,
+     "expired": 46,
+     "fill outside the time filter": 4,
+     "daily limit": 22
+    },
+    "trades_per_day": 0.79,
+    "win%": 34.0,
+    "avg_R": -0.009,
+    "expectancy": -0.009,
+    "total_R": -0.9,
+    "profit_factor": 0.99,
+    "max_dd_R": 21.6,
+    "longest_losing_streak": 9,
+    "positive_months%": 50.0,
+    "months": {
+     "2026-06": 10.3,
+     "2026-07": 7.3,
+     "2026-08": -9.2,
+     "2026-09": -9.2,
+     "2026-10": 3.2,
+     "2026-11": -3.3
+    },
+    "equity_0.5%": 0.993,
+    "equity_max_dd%": 10.4,
+    "fill%": 45.4,
+    "mae_winners_pts": {
+     "p50": 1.78,
+     "p75": 2.73,
+     "p90": 3.68,
+     "max": 16.04
+    },
+    "mae_losers_pts": {
+     "p50": 5.38,
+     "p75": 7.63,
+     "p90": 11.21,
+     "max": 27.0
+    },
+    "mae_winners_atr": {
+     "p50": 0.3,
+     "p75": 0.42,
+     "p90": 0.63,
+     "max": 1.07
+    },
+    "mae_losers_atr": {
+     "p50": 0.86,
+     "p75": 1.23,
+     "p90": 1.46,
+     "max": 1.96
+    },
+    "news_tagged": 21
+   },
+   "walk_forward_pick": "time all day",
+   "walk_forward_result": {
+    "orders": 227,
+    "trades": 103,
+    "statuses": {
+     "SL": 68,
+     "TP": 35,
+     "first test missed": 52,
+     "expired": 46,
+     "fill outside the time filter": 4,
+     "daily limit": 22
+    },
+    "trades_per_day": 0.79,
+    "win%": 34.0,
+    "avg_R": -0.009,
+    "expectancy": -0.009,
+    "total_R": -0.9,
+    "profit_factor": 0.99,
+    "max_dd_R": 21.6,
+    "longest_losing_streak": 9,
+    "positive_months%": 50.0,
+    "months": {
+     "2026-06": 10.3,
+     "2026-07": 7.3,
+     "2026-08": -9.2,
+     "2026-09": -9.2,
+     "2026-10": 3.2,
+     "2026-11": -3.3
+    },
+    "equity_0.5%": 0.993,
+    "equity_max_dd%": 10.4,
+    "fill%": 45.4,
+    "mae_winners_pts": {
+     "p50": 1.78,
+     "p75": 2.73,
+     "p90": 3.68,
+     "max": 16.04
+    },
+    "mae_losers_pts": {
+     "p50": 5.38,
+     "p75": 7.63,
+     "p90": 11.21,
+     "max": 27.0
+    },
+    "mae_winners_atr": {
+     "p50": 0.3,
+     "p75": 0.42,
+     "p90": 0.63,
+     "max": 1.07
+    },
+    "mae_losers_atr": {
+     "p50": 0.86,
+     "p75": 1.23,
+     "p90": 1.46,
+     "max": 1.96
+    },
+    "news_tagged": 21
+   },
+   "min_trades": 168
+  }
+ ],
+ "reference": [
+  {
+   "example": "a",
+   "expected": "2026-12-01 SELL: 11-30 high 3676.84, X 3677.38 at 14:30; M15 bearish FVG 3653.83-3662.21; first retest 16:55",
+   "found": false,
+   "sweeps": [
+    {
+     "pools": [
+      "London KZ H 3658.65",
+      "M15 swing high 3658.65",
+      "M15 swing high 3661.07",
+      "M15 swing high 3665.72",
+      "M15 swing high 3666.59",
+      "M15 swing high 3670.13",
+      "M15 swing high 3674.41",
+      "M15 swing high 3676.84"
+     ],
+     "breach": "12-01 13:05",
+     "x": "3677.38 at 12-01 14:30",
+     "choch": "12-01 15:15",
+     "ended": "no displacement",
+     "at": "12-01 15:35"
+    }
+   ]
+  },
+  {
+   "example": "b",
+   "expected": "2026-12-02 BUY: PDL 3587.57, X 3570.77 at 05:15; M15 bullish FVG 3588.30-3594.07; first retest 07:45",
+   "found": true,
+   "pools": [
+    "M15 swing low 3571.64"
+   ],
+   "x": "3570.77 at 12-02 05:15",
+   "choch": "12-02 05:45",
+   "zone": "3582.30-3586.57 (M15, c1 12-02 05:30)",
+   "entry": 3586.57,
+   "sl": 3579.43,
+   "tp": 3600.84,
+   "placed": "12-02 06:15",
+   "result": "expired",
+   "fill": null,
+   "r": null
+  },
+  {
+   "example": "c",
+   "expected": "2026-12-02 BUY: NY EQL 3631.39/3631.53, X 3630.48 at 15:12; M15 bullish FVG 3639.91-3645.42; first retest 16:20-16:40",
+   "found": true,
+   "pools": [
+    "EQL 3631.39"
+   ],
+   "x": "3630.48 at 12-02 15:10",
+   "choch": "12-02 15:15",
+   "zone": "3639.91-3645.42 (M15, c1 12-02 15:00)",
+   "entry": 3645.42,
+   "sl": 3637.73,
+   "tp": 3660.79,
+   "placed": "12-02 15:45",
+   "result": "first test missed",
+   "fill": null,
+   "r": null
+  }
+ ]
+}

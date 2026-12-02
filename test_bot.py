@@ -54,7 +54,9 @@ def check_engine():
     assert sim(order(), [(101, 100.5), (102.5, 100.6)])["status"] == "first test missed"
     assert sim(order(), [(103, 101), (101, 100.5), (102.5, 101)])["status"] == "first test missed"
     assert sim(order(), [(105, 101), (102.1, 101.5)])["status"] == "pending at data end"  # never came near
-    assert sim(order(expiry=2), [(101, 100.9), (101, 100.9), (101, 99)])["status"] == "expired"
+    two = strategy.Params(spread=0.2, expiry_min=2)  # the expiry comes from the params (detections are cached)
+    assert sim(order(), [(101, 100.9), (101, 100.9), (101, 99)], two)["status"] == "expired"
+    assert sim(order(), [(101, 100.9), (101, 100.9), (101, 99)])["fill_t"] == T0 + 2 * core.MIN  # 120 min: it fills
     tp_cancel = strategy.Params(spread=0.2, tp_touch_cancel=True)
     assert sim(order(tp=101), [(101.2, 100.6), (101, 99)], tp_cancel)["status"] == "tp touched"
     # exit B: half at 1R, the rest to break-even; TP1 and back to the entry in one candle = BE (worst case)
