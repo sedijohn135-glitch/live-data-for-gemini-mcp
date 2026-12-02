@@ -15,6 +15,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import Counter
+from types import SimpleNamespace
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,9 +28,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.routing import Route
 
 import core
+import live
 from core import aggregate, bucket, ny_ms, server_time
 from ctrader import PERIOD_MIN, CTrader, CTraderError
 
@@ -79,7 +82,7 @@ def load_state():
 
 
 state = {k: v for k, v in load_state().items()
-         if k in ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report")}
+         if k in ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads")}
 state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
 state.setdefault("journal", [])  # every ILOS plan, entry and NO TRADE, for the Sunday-evening report
 
@@ -1022,11 +1025,17 @@ async def sniper_context(
       check the news elsewhere, never assume there are none.
     - order_check (with check_order): untouched / filled (time) / first_test_missed (price came within 0.2 A of the
       entry, then 0.5 A away without filling: cancel it) / expired (now is past expires_at)."""
-    name = account_symbol(symbol)
-    digits, bid, ask = await quote(name)
     now = now_ms()
     order = check_order and (check_order.side, check_order.entry, mt5_input(check_order.placed_at, now),
                              mt5_input(check_order.expires_at, now))
+    out = await sniper_json(account_symbol(symbol), lookback_days, range_atr_mult, order)
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+
+async def sniper_json(name, lookback_days=20, range_atr_mult=3.0, order=None):
+    """The get_sniper_context JSON as a dict (the tool, and the hybrid mode's snapshot)."""
+    digits, bid, ask = await quote(name)
+    now = now_ms()
     m1 = await history(name, "M1", 2000, bid, now)
     m5 = await history(name, "M5", lookback_days * 288 + 300, bid, now)
     m15 = await history(name, "M15", max(500, lookback_days * 96 + 100), bid, now)
@@ -1039,7 +1048,62 @@ async def sniper_context(
                        range_mult=range_atr_mult, symbol=name, order=order, news=await news(now),
                        zf=cached[1] if cached and cached[0] == last_m5 else None)
     ZERO_FLOAT[(name, lookback_days)] = (last_m5, out["zero_float"])
-    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+    return out
+
+
+SENT = []  # times of the send_telegram messages in the last hour
+
+
+@tool(on=raw, name="send_telegram", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                                                idempotent_hint=False, open_world_hint=True))
+async def send_telegram(
+    text: Annotated[str, Field(min_length=1, max_length=4000, description="The message, in Albanian")],
+    candidate_id: Annotated[str, Field(min_length=1, max_length=100, description="The candidate_id of the bot's JSON this answers")],
+) -> str:
+    """Send a message to the operator's Telegram (the one chat set on the server). For the sniper checker scheduled
+    task: its single answer to a candidate of the bot (ORDER ... or NO TRADE ...). At most 20 messages per hour."""
+    now = time.time()
+    SENT[:] = [t for t in SENT if now - t < 3600]
+    if len(SENT) >= 20:
+        raise ValueError("Limit reached: 20 Telegram messages per hour. Try again later.")
+    if not await telegram(text):
+        raise ValueError("Telegram did not take the message (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID on the server)")
+    SENT.append(now)
+    live.record(HYBRID_LOG, {"event": "claude answer", "candidate_id": candidate_id, "text": text})
+    return "sent"
+
+
+HYBRID_LOG = DATA / "hybrid.jsonl"
+
+
+async def hybrid_news(now):
+    """news() with each event's ms, for the hybrid pre-filter."""
+    out = await news(now)
+    if out.get("news_status") != "ok":
+        return out
+    return {**out, "events": [{"ms": t, "title": title} for t, title, _ in news_cache["events"]]}
+
+
+async def history_csv(request):
+    """GET /raw/<secret>/history?symbol=XAUUSD&tf=M1&from=2025-01-01&to=2025-02-01 (UTC dates, at most 32 days):
+    closed Bid candles as CSV (open time in UTC ms), for the offline backtest. Read-only."""
+    q = request.query_params
+    try:
+        name, tf = account_symbol(q.get("symbol", "XAUUSD")), q.get("tf", "M1")
+        if tf not in PERIOD_MIN:
+            raise ValueError(f"tf must be one of {', '.join(PERIOD_MIN)}")
+        start, end = (int(datetime.fromisoformat(q[k]).replace(tzinfo=timezone.utc).timestamp() * 1000) for k in ("from", "to"))
+        if not 0 < end - start <= 32 * 86_400_000:
+            raise ValueError("from < to, at most 32 days apart")
+        rows = await ct.range_bars(name, tf, start, end)
+    except (KeyError, ValueError, CTraderError) as e:
+        return PlainTextResponse(f"error: {e}", status_code=400)
+    return PlainTextResponse("t,open,high,low,close,volume\n" + "".join(f"{t},{o},{h},{l},{c},{v}\n" for t, o, h, l, c, v in rows))
+
+
+async def spreads_json(request):
+    """GET /raw/<secret>/spreads: the live XAUUSD spread by MT5 hour (mean, samples), recorded every M5 close."""
+    return JSONResponse({h: {"mean": round(s / n, 3), "n": n} for h, (s, n) in sorted(state.get("spreads", {}).items(), key=lambda x: int(x[0]))})
 
 
 def build_app(secret):
@@ -1052,7 +1116,8 @@ def build_app(secret):
         async with apps[0].router.lifespan_context(apps[0]), apps[1].router.lifespan_context(apps[1]):
             yield
 
-    return Starlette(routes=[r for a in apps for r in a.routes], lifespan=lifespan)
+    downloads = [Route(f"/raw/{secret}/history", history_csv), Route(f"/raw/{secret}/spreads", spreads_json)]
+    return Starlette(routes=downloads + [r for a in apps for r in a.routes], lifespan=lifespan)
 
 
 @mcp.custom_route("/health", methods=["GET"])
@@ -1073,7 +1138,11 @@ async def main():
     app = build_app(secret)
     # access_log off: every request line would print the secret URL into the logs
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT", "8080")), access_log=False))
-    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check())]
+    hybrid = SimpleNamespace(  # the hybrid mode shares this process's cTrader connection, candle cache and core/
+        ready=ct.ready.is_set, quote=quote, news=hybrid_news, env=env, state=state, save=save, log_path=HYBRID_LOG,
+        candles=lambda symbol, tf, count: history(symbol, tf, count, None, now_ms()),
+        snapshot=lambda symbol: sniper_json(symbol))
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(hybrid))]
     try:
         await server.serve()
     finally:

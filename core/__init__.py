@@ -101,6 +101,16 @@ def first_beyond(bars, up):
     return out
 
 
+def fvg_at(bars, k):
+    """The wick FVG whose third candle is k: (side +1 bull / -1 bear, lo, hi), or None."""
+    a, c = bars[k - 2], bars[k]
+    if a[2] < c[3]:
+        return 1, a[2], c[3]
+    if a[3] > c[2]:
+        return -1, c[2], a[3]
+    return None
+
+
 def fvgs(bars, closed):
     """Wick FVGs (c1, c2, c3) whose c3 is closed: dict(side +1 bull / -1 bear, i = c1 index, lo, hi, part = the
     unfilled (lo, hi) or None, status unfilled / partial / filled / inverted, inv = index of the first closed candle
@@ -110,15 +120,15 @@ def fvgs(bars, closed):
     for i in range(n - 1, -1, -1):
         low_after[i], high_after[i] = min(low_after[i + 1], bars[i][3]), max(high_after[i + 1], bars[i][2])
     for k in range(2, closed):
-        a, c = bars[k - 2], bars[k]
-        if a[2] < c[3]:
-            side, lo, hi, reach = 1, a[2], c[3], low_after[k + 1]
-            part = (lo, hi) if reach >= hi else (lo, reach) if reach > lo else None
-        elif a[3] > c[2]:
-            side, lo, hi, reach = -1, c[2], a[3], high_after[k + 1]
-            part = (lo, hi) if reach <= lo else (reach, hi) if reach < hi else None
-        else:
+        if not (g := fvg_at(bars, k)):
             continue
+        side, lo, hi = g
+        if side > 0:
+            reach = low_after[k + 1]
+            part = (lo, hi) if reach >= hi else (lo, reach) if reach > lo else None
+        else:
+            reach = high_after[k + 1]
+            part = (lo, hi) if reach <= lo else (reach, hi) if reach < hi else None
         inv = next((j for j in range(k + 1, closed) if (bars[j][4] < lo if side > 0 else bars[j][4] > hi)), None)
         status = "inverted" if inv is not None else "filled" if part is None else "unfilled" if part == (lo, hi) else "partial"
         out.append({"side": side, "i": k - 2, "lo": lo, "hi": hi, "part": part, "status": status, "inv": inv})

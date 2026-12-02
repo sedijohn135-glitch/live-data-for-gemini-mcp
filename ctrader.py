@@ -255,6 +255,20 @@ class CTrader:
             out.append(live)  # the candle still forming; its close is set from the bid by the caller
         return out[-count:]
 
+    async def range_bars(self, name, tf, start, end):
+        """Closed bars with start <= open time < end, oldest first, page by page (downloads for the backtest)."""
+        sid, _ = await self.symbol(name)
+        period, span = PERIOD_MIN[tf] * 60_000, SPAN_MIN[tf] * 60_000
+        out, t = {}, start
+        while t < end:
+            res = await self._history({"period": tf, "symbolId": sid, "fromTimestamp": t,
+                                       "toTimestamp": min(t + span, end), "count": span // period + 1})
+            for bar in map(decode, res.get("trendbar", [])):
+                if start <= bar[0] < end and bar[0] + period <= time.time() * 1000:
+                    out[bar[0]] = bar
+            t += span
+        return [out[k] for k in sorted(out)]
+
     async def _history(self, payload):
         async with self.hist_lock:  # ponytail: one global throttle, server allows 5 history requests/s
             wait = self.last_hist + 0.25 - time.monotonic()

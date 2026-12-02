@@ -1,0 +1,29 @@
+# XAUUSD sniper bot (docs/TASK_bot.md). Trading is OFF: this build has no order code at all. Phase 2 (demo) starts
+# only after the operator writes "go Phase 2"; Phase 3 (live) only when he enables it.
+trading:
+  enabled: false
+
+# Strategy v1 as the live detector runs it. Until the Phase 1 backtest picks a variant on in-sample data, this is
+# the setup of the operator's reference examples (§5): FVG M15, SL beyond the FVG far edge, fills KZ + 07:00-09:00.
+strategy:
+  fvg_tf: M15          # M5 | M15
+  e: 0.0               # entry shift into the zone, x ATR14(M15)
+  expiry_min: 120
+  tp_touch_cancel: false
+  sl_mode: fvg         # fvg | x
+  sl_max: 1.5          # x ATR14(M15)
+  exit: A              # A: TP 2R | B: 50% at 1R, BE, rest 3R | C: nearest opposing pool >= 1.5R
+  time_filter: kz+07-09  # kz | kz+07-09 | all_day
+  bias: none           # none | judas | dol
+  news: tag            # tag | exclude
+  spread: 0.15         # backtest only: live uses the current spread
+  commission: 0.07     # points per round turn (USD 7 per lot of 100 oz)
+  slippage: 0.05
+
+# §6H: the bot wakes the operator's Claude scheduled task (Railway env CLAUDE_TASK_URL, CLAUDE_TASK_TOKEN).
+hybrid:
+  enabled: true
+  symbol: XAUUSD
+  max_fires_per_day: 6
+  cooldown_min: 20
+  news_window_min: 30

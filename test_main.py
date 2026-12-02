@@ -49,6 +49,9 @@ class FakeCT:
     async def bars(self, name, tf, count):
         return self.data.get(tf, [])[-count:]
 
+    async def range_bars(self, name, tf, start, end):
+        return [b for b in self.data.get(tf, []) if start <= b[0] < end]
+
 
 def ny(*args):
     return int(datetime(*args, tzinfo=main.NY).timestamp() * 1000)
@@ -484,6 +487,45 @@ async def check_sniper_context(client):
     assert result.is_error and "MM-DD HH:MM" in result.content[0].text, result.content[0].text
 
 
+async def check_send_telegram(client):
+    """The scheduled task's answer goes to the one chat set on the server, at most 20 an hour, logged with its id."""
+    sent.clear()
+    main.SENT.clear()
+    text = (await client.call_tool("send_telegram", {"text": "ORDER: BUY LIMIT · ENTRY 3645.42", "candidate_id": "XAUUSD-1202-1545-BUY"})).content[0].text
+    assert text == "sent" and sent == ["ORDER: BUY LIMIT · ENTRY 3645.42"], (text, sent)
+    line = json.loads(main.HYBRID_LOG.read_text().splitlines()[-1])
+    assert (line["event"], line["candidate_id"]) == ("claude answer", "XAUUSD-1202-1545-BUY"), line
+    main.SENT[:] = [time.time()] * 19
+    assert (await client.call_tool("send_telegram", {"text": "x", "candidate_id": "c"})).content[0].text == "sent"
+    result = await client.call_tool("send_telegram", {"text": "y", "candidate_id": "c"})
+    assert result.is_error and "20 Telegram messages per hour" in result.content[0].text and sent[-1] == "x"
+
+
+async def check_downloads():
+    """/raw/<secret>/history: candles as CSV for the offline backtest; /spreads: the hour-of-day spread table."""
+    base = "http://127.0.0.1:8765/raw/test-secret-0123456789"
+    day = datetime.fromtimestamp(main.ct.data["M1"][-1][0] / 1000, main.timezone.utc).date()
+    span = f"from={day}&to={day + main.timedelta(days=1)}"
+
+    def get(url):
+        try:
+            with urllib.request.urlopen(url if url.startswith("http") else base + url) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    status, text = await asyncio.to_thread(get, f"/history?symbol=xauusd&tf=M1&{span}")
+    rows = text.splitlines()
+    assert status == 200 and rows[0] == "t,open,high,low,close,volume" and len(rows) > 2, (status, rows[:3])
+    assert int(rows[1].split(",")[0]) >= int(datetime(day.year, day.month, day.day, tzinfo=main.timezone.utc).timestamp() * 1000)
+    assert (await asyncio.to_thread(get, f"/history?tf=M1&from={day}&to=2099-01-01"))[0] == 400  # > 32 days
+    assert (await asyncio.to_thread(get, f"/history?tf=H4&{span}"))[0] == 400
+    assert (await asyncio.to_thread(get, f"http://127.0.0.1:8765/raw/wrong/history?tf=M1&{span}"))[0] == 404
+    main.state["spreads"] = {"9": [0.6, 3], "15": [0.4, 2]}
+    status, text = await asyncio.to_thread(get, "/spreads")
+    assert json.loads(text) == {"9": {"mean": 0.2, "n": 3}, "15": {"mean": 0.2, "n": 2}}, text
+
+
 async def check_http():
     """The endpoints the connectors call: secret path, stateless JSON, any Host header (Railway domain). /mcp/ for
     ILOS (data, LEVELS, plans), /raw/ for an AI that analyses on its own (quotes and candles only)."""
@@ -514,8 +556,8 @@ async def check_http():
             assert result.is_error and "Unknown timeframe" in result.content[0].text, result.content[0].text
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data", "get_sniper_context"}
-            assert all(t.annotations.read_only_hint for t in tools.values())
+            assert set(tools) == {"get_prices", "get_market_data", "get_sniper_context", "send_telegram"}
+            assert {n for n, t in tools.items() if not t.annotations.read_only_hint} == {"send_telegram"}
             words = " ".join(tools[n].description or "" for n in ("get_prices", "get_market_data"))
             assert not any(w in words for w in ("ILOS", "FVG", "BSL", "liquidity", "LEVELS", "skill")), words
             text = (await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})).content[0].text
@@ -531,6 +573,7 @@ async def check_http():
             result = await client.call_tool("get_market_data", {"symbol": "EURJPY"})
             assert result.is_error and "EURJPY is not a symbol on this IC Markets account" in result.content[0].text
             await check_sniper_context(client)
+            await check_send_telegram(client)
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
@@ -546,6 +589,7 @@ async def check_http():
         assert await asyncio.to_thread(post, "/mcp") == 404 and await asyncio.to_thread(post, "/mcp/wrong") == 404
         assert await asyncio.to_thread(post, "/raw/test-secret-0123456789") == 200
         assert await asyncio.to_thread(post, "/raw/wrong") == 404
+        await check_downloads()
     finally:
         server.should_exit = True
         await task
