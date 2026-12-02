@@ -974,8 +974,8 @@ async def sniper_context(
     range_atr_mult: Annotated[float, Field(gt=0, le=20, description="Pools and PDAs within this many ATR14(H1) of the bid")] = 3.0,
     check_order: Annotated[CheckOrder | None, Field(description="A pending limit order to check, or null")] = None,
 ) -> str:
-    """Every number a gold sniper analysis (gold-sniper-entry skill) needs, computed in one call from the user's
-    IC Markets candles: compact JSON. Call it once per analysis instead of re-computing from get_market_data.
+    """Every number a gold sniper analysis needs, computed in one call from the user's IC Markets candles:
+    compact JSON. Call it once per analysis instead of re-computing from get_market_data.
     Read-only. Prices are Bid (as the MT5 chart), points = price units; times are MT5 server time (New York + 7h),
     MM-DD HH:MM, candle open times; HH:MM alone = today. Closed candles only for ATR, swings, structure, displacement
     and statistics; the forming candle counts for filled / taken / touched.
@@ -992,16 +992,16 @@ async def sniper_context(
       price is a swing on several timeframes; EQH / EQL = untaken M1/M5/M15 swings within max(0.30, 0.05 x ATR14
       M15) of each other, at the extreme one; round = xx00 / xx50. Highs hold buy stops (BSL), lows sell stops (SSL).
     - pdas: per H4/H1/M15/M5/M1, the 8 nearest within range. FVG (wick: bull when High c1 < Low c3; t = c1): zone,
-      ce, q = [25%, 75%], status unfilled / partial (unfilled = the part left) / inverted (inverted_at = the first
-      later close beyond the far edge). Filled FVGs, and inverted ones price has closed back through, are left out. OB = the last opposite candle before a displacement candle that closed beyond the last
-      swing: zone = its low-high, open, mt = 50% of its body, status valid / mitigated (traded into). breaker = a
-      broken OB (closed through), now the opposite role, until price closes back through it. PB = propulsion block,
-      the opposite candle right before a displacement candle: zone = its body, mt. rebalance = [level, candles with
-      an OHLC within 0.20 of it since the PDA formed] for the edges and CE / mt with >= 2.
+      ce, q = [25%, 75%], unfilled = the part no later candle has traded into (null when filled), status unfilled /
+      partial / filled / inverted (inverted_at = the first later close beyond the far edge). OB = the last opposite
+      candle before a displacement candle that closed beyond the last swing: zone = its low-high, open, mt = 50% of
+      its body, status valid / mitigated (traded into) / broken (broken_at = the first close beyond the far side): a
+      broken OB is a breaker, now the opposite role. PB = propulsion block, the opposite candle right before a
+      displacement candle: zone = its body, mt. rebalance = [level, candle price points (any OHLC) within 0.20 of it
+      since the PDA formed] for the edges and CE / mt with >= 2.
     - displacement: per timeframe the last 3 candles with range >= 2 x ATR10 of the candles before:
       [time, up/down, range / ATR10]; >= 3 = institutional.
-    - strong_zones: where an unfilled H1/M15 FVG overlaps an unfilled M5/M1 FVG or a M5/M1 OB of the same
-      direction: zone and members.
+    - strong_zones: where an unfilled H1/M15 FVG overlaps an unfilled M5/M1 FVG or a M5/M1 OB: zone and members.
     - structure: per D1/H4/H1/M15/M5 trend (direction of the last break), high / low = the last swing [price, time],
       bos = the last close beyond the last swing with the trend, mss = the last MSS/CHoCH (the first close beyond the
       last swing against the trend), as [up/down, swing level, time of that close].
@@ -1009,7 +1009,7 @@ async def sniper_context(
       high), the IPDA 20/40/60-day and this week's range: 0 = at the low, 100 = at the high (outside = beyond).
     - day_bias: the Judas / midnight-open bias BULLISH / BEARISH / UNCLEAR of today, with AH, AL (Asian range
       02-07), MO, ssl_taken, bsl_taken and every move (time, M15 close, new bias).
-    - runs_today: pools taken today in time order (named levels, EQH/EQL, M15/H1/H4 swings).
+    - runs_today: pools taken today in time order (one line when several pools are the same price).
     - zero_float: every M5 swing level L of the last lookback_days. A = ATR14(M15) at the test. First test = the
       first candle back within 0.2 A of L; it is a BREAK when price goes more than 0.5 A beyond L, a REV when it
       comes back 0.5 A from its extreme; d = how far it went beyond L before a REV (negative = it turned before L).
@@ -1017,7 +1017,7 @@ async def sniper_context(
       e, win% = those fills / (fills + all BREAKs), avg/max float = d - e, in A and in points at A_now) and
       recommended = e* = the 30th percentile of d/A (fills ~70% of the reactions), e_pts in points. Entry from e:
       BUY at an SSL level = L - e, SELL at a BSL level = L + e (negative e = before the level). by_window = the
-      same per Asia (00-09) / London (09-14) / NY (14-24) when it has >= 30 REVs.
+      same per Asia session (01-09) / London KZ (09-12) / NY KZ (14-17) when it has >= 30 first tests.
     - news: high-impact USD events from 60 min ago to 180 min ahead (MT5 time), or news_status unavailable: then
       check the news elsewhere, never assume there are none.
     - order_check (with check_order): untouched / filled (time) / first_test_missed (price came within 0.2 A of the

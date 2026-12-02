@@ -12,7 +12,7 @@ NY = ZoneInfo("America/New_York")
 MIN = 60_000
 WINDOWS = (("ICT Asian range", 2, 7), ("Asia session", 1, 9), ("London KZ", 9, 12), ("London Silver Bullet", 10, 11),
            ("NY KZ", 14, 17), ("NY AM Silver Bullet", 17, 18), ("NY lunch", 19, 20), ("PM Silver Bullet", 21, 22))
-ZF_WINDOWS = (("Asia", 0, 9), ("London", 9, 14), ("NY", 14, 24))  # zero-float split, by the first test's MT5 hour
+ZF_WINDOWS = (("Asia", 1, 9), ("London", 9, 12), ("NY", 14, 17))  # zero-float split: Asia session, London KZ, NY KZ
 OFFSETS = (-0.20, -0.15, -0.10, -0.07, -0.05, -0.03, 0, 0.05, 0.10, 0.15, 0.20)  # entry offsets e/A
 PDA_BARS = 500  # newest candles per timeframe searched for PDAs and structure
 NEAREST = 8  # PDAs / swing pools per timeframe, nearest to the bid
@@ -334,7 +334,7 @@ def zero_float(m5, m15, a_now, start=0):
     split = {}
     for name, a, b in ZF_WINDOWS:
         f = [t for t in first if a <= t[2] < b]
-        if sum(kind == "REV" for kind, *_ in f) >= 30:
+        if len(f) >= 30:
             split[name] = zero_float_block(f, [t for t in second if a <= t[2] < b], a_now, table=False)
     return {**out, "by_window": split}
 
@@ -462,8 +462,7 @@ def context(m1, m5, m15, h1, bid, ask, now, digits=2, lookback_days=20, range_mu
     merged = {}  # (price, side) -> the swing pool: the same high on M5 and M15 is one pool
     for tf, minutes in (("M5", 5), ("M15", 15), ("H1", 60), ("H4", 240)):
         found = swing_pools(tf, minutes)
-        if tf in ("H1", "H4"):
-            runs += [(tk, f"{tf} swing {'high' if side == 'BSL' else 'low'}", r(p)) for p, side, _, tk in found if tk]
+        runs += [(tk, f"{tf} swing {'high' if side == 'BSL' else 'low'}", r(p)) for p, side, _, tk in found if tk]
         near = sorted((x for x in found if not x[3] and abs(x[0] - bid) <= reach), key=lambda x: abs(x[0] - bid))
         for p, side, t, _ in near[:NEAREST]:
             pool = merged.setdefault((p, side), {"pool": f"swing {'high' if side == 'BSL' else 'low'}", "p": r(p),
@@ -494,7 +493,7 @@ def context(m1, m5, m15, h1, bid, ask, now, digits=2, lookback_days=20, range_mu
                               "tfs": sorted({m[4] for m in cluster}), "t": sorted(when(m[2]) for m in cluster),
                               "taken": tk})
     rounds = [x * 50 for x in range(math.ceil((bid - reach) / 50), math.floor((bid + reach) / 50) + 1)]
-    for p in sorted(rounds, key=lambda p: abs(p - bid))[:4]:
+    for p in rounds:
         side = "BSL" if p > bid else "SSL"
         pools.append({"pool": "round", "p": r(p), "side": side, "taken": taken(p, side, start)})
     pools = sorted((x for x in pools if abs(x["p"] - bid) <= reach), key=lambda x: abs(x["p"] - bid))
@@ -513,10 +512,10 @@ def context(m1, m5, m15, h1, bid, ask, now, digits=2, lookback_days=20, range_mu
 
     # PDAs per timeframe
     def touches(level, after):
-        """Candles (M1, or M5 before the M1 history) after `after` with an OHLC within REBALANCE of level."""
+        """Candle price points (OHLC of M1, or M5 before the M1 history) after `after` within REBALANCE of level."""
         base = f["M1"].bars if f["M1"].bars and f["M1"].bars[0][0] <= after else f["M5"].bars
         x = bisect.bisect_left([b[0] for b in base], after)
-        return sum(any(abs(v - level) <= REBALANCE for v in b[1:5]) for b in base[x:])
+        return sum(abs(v - level) <= REBALANCE for b in base[x:] for v in b[1:5])
 
     def dist(lo, hi):
         return 0.0 if lo <= bid <= hi else min(abs(bid - lo), abs(bid - hi))
@@ -528,9 +527,6 @@ def context(m1, m5, m15, h1, bid, ask, now, digits=2, lookback_days=20, range_mu
         bars, closed = fr.bars[cut:], fr.closed - cut
         items = []
         for g in fvgs(bars, closed):
-            if g["status"] == "filled" or g["inv"] is not None and any(
-                    (x[4] > g["hi"] if g["side"] > 0 else x[4] < g["lo"]) for x in bars[g["inv"] + 1:closed]):
-                continue  # filled, or inverted and since closed back through: gone
             lo, hi = g["part"] if g["part"] else (g["lo"], g["hi"])
             d = dist(lo, hi)
             if d > reach:
@@ -538,11 +534,11 @@ def context(m1, m5, m15, h1, bid, ask, now, digits=2, lookback_days=20, range_mu
             size = g["hi"] - g["lo"]
             item = {"pda": f"{'bull' if g['side'] > 0 else 'bear'} FVG", "zone": [r(g["lo"]), r(g["hi"])],
                     "ce": r(g["lo"] + size / 2), "q": [r(g["lo"] + size / 4), r(g["lo"] + 3 * size / 4)],
-                    "status": g["status"], "t": when(bars[g["i"]][0])}
-            if g["status"] == "partial":
-                item["unfilled"] = [r(lo), r(hi)]
+                    "unfilled": g["part"] and [r(lo), r(hi)], "status": g["status"], "t": when(bars[g["i"]][0])}
             if g["inv"] is not None:
                 item["inverted_at"] = when(bars[g["inv"]][0])
+            elif not g["part"]:
+                pass
             elif tf in ("H1", "M15"):
                 strong_htf.append((lo, hi, g["side"], f"{tf} {item['pda']} {item['t']}"))
             elif tf in ("M5", "M1"):
@@ -554,10 +550,9 @@ def context(m1, m5, m15, h1, bid, ask, now, digits=2, lookback_days=20, range_mu
             item = {"pda": name, "zone": [r(b["lo"]), r(b["hi"])], "open": r(b["open"]), "mt": r(b["mt"]),
                     "status": b["status"], "t": when(bars[b["i"]][0])}
             if b["status"] == "broken":
-                if b["kind"] == "PB" or any((x[4] > b["hi"] if up else x[4] < b["lo"]) for x in bars[b["broken"] + 1:closed]):
-                    continue  # a broken PB, or a breaker price has closed back through: gone
-                item.update(pda=f"{'bear' if up else 'bull'} breaker (was {name})", broken_at=when(bars[b["broken"]][0]))
-                del item["status"]
+                item["broken_at"] = when(bars[b["broken"]][0])
+                if b["kind"] == "OB":  # a broken OB is a breaker, with the opposite role
+                    item["pda"] = f"{'bear' if up else 'bull'} breaker (was {name})"
             d = dist(b["lo"], b["hi"])
             if d > reach:
                 continue
@@ -574,7 +569,7 @@ def context(m1, m5, m15, h1, bid, ask, now, digits=2, lookback_days=20, range_mu
     strong = []
     for lo1, hi1, side1, m1_ in strong_htf:
         for lo2, hi2, side2, m2_ in strong_ltf:
-            if side1 == side2 and max(lo1, lo2) < min(hi1, hi2):
+            if max(lo1, lo2) <= min(hi1, hi2):
                 lo, hi = max(lo1, lo2), min(hi1, hi2)
                 strong.append((dist(lo, hi), {"zone": [r(lo), r(hi)], "members": [m1_, m2_]}))
     strong = [z for _, z in sorted(strong, key=lambda x: x[0])[:NEAREST]]
