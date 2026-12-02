@@ -25,6 +25,24 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
     (të paprekura ose pjesërisht të mbushura), order block-et dhe breaker-at (me statusin "untouched"/"tapped") dhe
     SWEEP/BREAK-et e fundit.
 
+## `get_sniper_context` (lidhja `/raw/`, për Claude me skill-in gold-sniper-entry)
+Një thirrje e vetme, ~1 s me historinë në cache, kthen një JSON kompakt (~10–13 KB) me të gjithë numrat e analizës
+snajper, të llogaritur nga qirinjtë Bid të IC Markets, në orën MT5. Kështu Claude nuk i rishkruan qirinjtë në CSV.
+Përmbajtja:
+- meta, ATR14 (H1/M15/M5) dhe ADR5;
+- nivelet PDH/PDL, PWH/PWL, PMH/PML, mesnata dhe sesionet;
+- pool-et me "taken"/"untaken": swing-et e paprekura, EQH/EQL, numrat e rrumbullakët;
+- PDA-të për H4–M1: FVG me CE dhe kuadrantet, OB, breaker, propulsion, rebalance;
+- strong zones, struktura (BOS/MSS) dhe premium/discount;
+- day_bias (Judas / mesnata) dhe runs_today;
+- zero_float: statistika e testit të parë mbi M5 të 20 ditëve të fundit, me hyrjen e rekomanduar e* = p30;
+- lajmet USD me impakt të lartë;
+- me `check_order`, statusi i një limit-i: untouched / filled / first_test_missed (anuloje) / expired.
+
+Përkufizimet janë te paketa `core/`, e njëjta që do të përdorë boti, që boti dhe Claude të shohin të njëjtët numra.
+Lajmet vijnë nga kalendari publik i ForexFactory (`NEWS_URL`, ose `off`); kur nuk lexohet, JSON-i thotë
+`news_status: unavailable`, kurrë "s'ka lajme".
+
 ## Përdorimi në Gemini
 - Me çdo skill: `@emri-i-skill-it @IC Markets Live Data XAUUSD`.
 - Me çdo prompt: `@IC Markets Live Data sa është ari tani?`.
@@ -56,6 +74,7 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
    | `DATA_DIR` | `/data` |
    | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë; bosh = llogaria e parë **live** |
    | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | për HYR TANI: token-i nga @BotFather, ID-ja nga @userinfobot |
+   | `NEWS_URL` | opsionale: kalendari i lajmeve për `get_sniper_context` (default: ForexFactory; `off` = pa lajme) |
 
 3. **Attach Volume** me mount path `/data`. Aty ruhet token-i i rinovuar: cTrader e ndryshon çdo ~30 ditë dhe
    serveri e rinovon vetë.
@@ -71,4 +90,6 @@ Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an
 Kontroll i shpejtë i serverit: `https://<domain>/health`.
 
 ## Test
-`pip install -r requirements.txt && python test_main.py` (pa llogari cTrader).
+`pip install -r requirements.txt && python test_main.py && python test_core.py` (pa llogari cTrader).
+`test_core.py` kontrollon përkufizimet me qirinj sintetikë dhe me qirinjtë realë XAUUSD të 01–02 dhjetorit te
+`fixtures/`.

@@ -2,7 +2,9 @@
 import asyncio
 import json
 import os
+import random
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -432,6 +434,56 @@ async def check_journal():
     main.state["journal"] = []
 
 
+def walk(period, n, now, seed):
+    """n candles of a random walk from 2650 (the fake gold quote), the last one forming at `now`."""
+    rnd, price, out = random.Random(seed), 2650.0, []
+    for i in range(n):
+        o = price
+        c = round(o + rnd.gauss(0, 1.2 * (period / 300_000) ** 0.5), 2)
+        out.append((now // period * period - (n - 1 - i) * period, o, round(max(o, c) + abs(rnd.gauss(0, 0.6)), 2),
+                    round(min(o, c) - abs(rnd.gauss(0, 0.6)), 2), c, 10))
+        price = c
+    return out
+
+
+async def check_sniper_context(client):
+    """get_sniper_context on 20 days of candles: one JSON with every section, fast once the history is cached."""
+    now = main.now_ms()
+    main.ct.data.update({"M1": walk(60_000, 2000, now, 1), "M5": walk(300_000, 6060, now, 2),
+                         "M15": walk(P15, 2020, now, 3), "H1": walk(H, 1500, now, 4)})
+    main.HISTORY.clear()
+    soon = now + 30 * 60_000
+    main.fetch_json = lambda url: [  # the calendar: only USD high impact within -60 / +180 min is shown
+        {"title": "Non-Farm Employment Change", "country": "USD", "impact": "High",
+         "date": datetime.fromtimestamp(soon / 1000, main.NY).isoformat()},
+        {"title": "German Prelim CPI", "country": "EUR", "impact": "High", "date": datetime.fromtimestamp(soon / 1000, main.NY).isoformat()},
+        {"title": "FOMC Member Speaks", "country": "USD", "impact": "High", "date": "2020-01-01T08:30:00-05:00"}]
+    main.news_cache.update(at=0, events=None)
+    cold = time.perf_counter()
+    text = (await client.call_tool("get_sniper_context", {})).content[0].text
+    cold = time.perf_counter() - cold
+    warm = time.perf_counter()
+    text = (await client.call_tool("get_sniper_context", {"check_order": {
+        "side": "BUY", "entry": 2000, "placed_at": main.core.when(now - H), "expires_at": main.core.when(now + H)}})).content[0].text
+    warm = time.perf_counter() - warm
+    out = json.loads(text)
+    assert set(out) == {"meta", "atr", "levels", "pools", "pdas", "displacement", "strong_zones", "structure",
+                        "premium_discount", "day_bias", "runs_today", "zero_float", "news", "order_check"}, set(out)
+    assert out["meta"]["bid"] == 2650.12 and out["meta"]["market_open"] and set(out["pdas"]) == {"H4", "H1", "M15", "M5", "M1"}
+    assert out["zero_float"]["first_tests"]["n"] > 300 and "recommended" in out["zero_float"], out["zero_float"]
+    assert [e["title"] for e in out["news"]["events"]] == ["Non-Farm Employment Change"], out["news"]
+    assert out["order_check"] == {"status": "untouched", "candles": "M1"}, out["order_check"]
+    assert warm < 3, warm
+    print(f"get_sniper_context: cold {cold:.2f} s, warm {warm:.2f} s, {len(text.encode())} bytes")
+    main.fetch_json = lambda url: 1 / 0  # a calendar that fails is "unavailable", never "no news"
+    main.news_cache.update(at=0, events=None)
+    out = json.loads((await client.call_tool("get_sniper_context", {})).content[0].text)
+    assert out["news"]["news_status"] == "unavailable" and "events" not in out["news"], out["news"]
+    result = await client.call_tool("get_sniper_context", {"check_order": {
+        "side": "SELL", "entry": 1, "placed_at": "12/02 15:00", "expires_at": "12-02 16:00"}})
+    assert result.is_error and "MM-DD HH:MM" in result.content[0].text, result.content[0].text
+
+
 async def check_http():
     """The endpoints the connectors call: secret path, stateless JSON, any Host header (Railway domain). /mcp/ for
     ILOS (data, LEVELS, plans), /raw/ for an AI that analyses on its own (quotes and candles only)."""
@@ -462,8 +514,9 @@ async def check_http():
             assert result.is_error and "Unknown timeframe" in result.content[0].text, result.content[0].text
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data"} and all(t.annotations.read_only_hint for t in tools.values())
-            words = " ".join(t.description or "" for t in tools.values())
+            assert set(tools) == {"get_prices", "get_market_data", "get_sniper_context"}
+            assert all(t.annotations.read_only_hint for t in tools.values())
+            words = " ".join(tools[n].description or "" for n in ("get_prices", "get_market_data"))
             assert not any(w in words for w in ("ILOS", "FVG", "BSL", "liquidity", "LEVELS", "skill")), words
             text = (await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})).content[0].text
             assert "## M15 — 3 candles" in text and "LEVELS" not in text and "FVG" not in text, text
@@ -477,6 +530,7 @@ async def check_http():
             assert "US30: Bid" in text and "XAUUSD: Bid" in text, text
             result = await client.call_tool("get_market_data", {"symbol": "EURJPY"})
             assert result.is_error and "EURJPY is not a symbol on this IC Markets account" in result.content[0].text
+            await check_sniper_context(client)
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",

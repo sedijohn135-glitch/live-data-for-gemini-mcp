@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import time
+import urllib.parse
 import urllib.request
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -24,10 +25,12 @@ import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 
+import core
+from core import aggregate, bucket, ny_ms, server_time
 from ctrader import PERIOD_MIN, CTrader, CTraderError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -132,16 +135,6 @@ def at(ms, tz=TIRANA, fmt="%H:%M"):
     return datetime.fromtimestamp(ms / 1000, tz).strftime(fmt)
 
 
-def server_time(ms):
-    """Clock of the IC Markets MT5 server (New-York-close): New York + 7h all year."""
-    return datetime.fromtimestamp(ms / 1000, NY).replace(tzinfo=None) + timedelta(hours=7)
-
-
-def ny_ms(start, hours=0):
-    """ms of an MT5-server time, plus some hours of New York wall clock."""
-    return int(((start - timedelta(hours=7)).replace(tzinfo=NY) + timedelta(hours=hours)).timestamp() * 1000)
-
-
 def stamp(ms, zone):
     """Candle open time as MM-DD HH:MM in the chosen zone."""
     tz = ZONES[zone][1]
@@ -153,18 +146,6 @@ def clock(ms):
             f"({at(ms, NY, '%a')}) · {server_time(ms):%H:%M} MT5 server")
 
 
-def bucket(ms, tf):
-    """MT5-server start of the H4/D1/W1/MN1 candle holding this moment. The MT5 server runs at New York + 7h,
-    so the day opens 17:00 New York and the week Sunday 17:00 New York, as on the IC Markets MT5 charts."""
-    s = server_time(ms)
-    if tf == "H4":
-        return s.replace(hour=s.hour // 4 * 4, minute=0, second=0, microsecond=0)
-    day = s.replace(hour=0, minute=0, second=0, microsecond=0)
-    if tf == "W1":
-        return day - timedelta(days=day.weekday())
-    return day.replace(day=1) if tf == "MN1" else day
-
-
 def label(start, tf, zone):
     if tf == "D1":
         return start.strftime("%m-%d %a")  # the trading day
@@ -173,20 +154,6 @@ def label(start, tf, zone):
     if tf == "MN1":
         return start.strftime("%Y-%m")
     return stamp(ny_ms(start), zone)  # H4: open time in the chosen zone
-
-
-def aggregate(h1, tf):
-    """H4/D1/W1/MN1 candles built from H1, aligned like the IC Markets MT5 charts.
-    The oldest group is dropped because it may be partial."""
-    groups = []
-    for t, o, h, l, c, v in h1:
-        key = bucket(t, tf)
-        if groups and groups[-1][0] == key:
-            _, o0, h0, l0, _, v0 = groups[-1]
-            groups[-1] = (key, o0, max(h0, h), min(l0, l), c, v0 + v)
-        else:
-            groups.append((key, o, h, l, c, v))
-    return groups[1:]
 
 
 def live_close(rows, minutes, bid, now):
@@ -889,6 +856,11 @@ async def warm_up():
             await ct.symbol(s)
         except Exception as e:
             log.warning("warm-up %s: %s", s, e)
+    try:  # the gold history of get_sniper_context, so its first call is already fast
+        for tf, count in (("M1", 2000), ("M5", 20 * 288 + 300), ("M15", 20 * 96 + 100), ("H1", 1500)):
+            await history("XAUUSD", tf, count, None, now_ms())
+    except Exception as e:
+        log.warning("warm-up sniper history: %s", e)
 
 
 RAW_SYMBOL = Annotated[str, Field(description="Any symbol of the user's IC Markets account, named as there, "
@@ -928,6 +900,146 @@ async def raw_market_data(
     (gold, crypto, forex, indices...), the same candles as its MT5 charts. The newest candle of each timeframe is
     the one still forming, marked *."""
     return await market_data(account_symbol(symbol), timeframes, bars, time_zone, levels=False)
+
+
+HISTORY = {}  # (symbol, tf) -> closed candles, oldest first: a call only fetches the candles closed since the last one
+ZERO_FLOAT = {}  # (symbol, lookback_days) -> (last closed M5 start, zero_float block): it changes once per M5 candle
+NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"  # ForexFactory's public weekly calendar export
+news_cache = {"at": 0, "events": None}
+
+
+async def history(symbol, tf, count, bid, now):
+    """The newest `count` candles of a cTrader timeframe (the forming one last, close = bid), from the cache plus
+    only the candles that closed since."""
+    period = PERIOD_MIN[tf] * 60_000
+    have = HISTORY.get((symbol, tf), [])
+    if len(have) >= count:
+        new = await ct.bars(symbol, tf, min(count, (now - have[-1][0]) // period + 2))
+        # no overlap with the cache (a gap) -> fetch it all again
+        have = [b for b in have if b[0] < new[0][0]] + new if new and new[0][0] <= have[-1][0] else await ct.bars(symbol, tf, count)
+    else:
+        have = await ct.bars(symbol, tf, count)
+    HISTORY[(symbol, tf)] = [b for b in have if b[0] + period <= now][-20_000:]
+    return live_close(have[-count:], PERIOD_MIN[tf], bid, now)
+
+
+def fetch_json(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (market-data-client)"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.loads(response.read())
+
+
+async def news(now):
+    """High-impact USD events from 60 min ago to 180 min ahead. The calendar is fetched at most once an hour
+    (every 5 minutes after a failure); NEWS_URL=off turns it off. Never an empty list when the source failed."""
+    url = env("NEWS_URL", NEWS_URL)
+    if url.lower() == "off":
+        return {"news_status": "unavailable", "reason": "NEWS_URL=off"}
+    if now - news_cache["at"] > (3_600_000 if news_cache["events"] is not None else 300_000):
+        news_cache["at"] = now
+        try:
+            items = await asyncio.to_thread(fetch_json, url)
+            news_cache["events"] = [(int(datetime.fromisoformat(x["date"]).timestamp() * 1000), x["title"], x["impact"])
+                                    for x in items if x.get("country") == "USD" and x.get("impact") == "High"]
+        except Exception as e:
+            log.warning("news calendar: %s", e)
+            news_cache["events"] = None
+    if news_cache["events"] is None:
+        return {"news_status": "unavailable", "reason": "the calendar could not be read: check the news elsewhere"}
+    return {"news_status": "ok", "source": urllib.parse.urlparse(url).hostname,
+            "events": [{"t": core.when(t), "title": title, "impact": impact} for t, title, impact in news_cache["events"]
+                       if now - 3_600_000 <= t <= now + 3 * 3_600_000]}
+
+
+def mt5_input(text, now):
+    """'MM-DD HH:MM' MT5 server time -> ms (this year, or last year for a date far ahead of now)."""
+    try:
+        moment = datetime.strptime(f"{server_time(now).year}-{text.strip()}", "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise ValueError(f"Time {text!r} must be MM-DD HH:MM in MT5 server time, e.g. 12-02 15:30") from None
+    return ny_ms(moment.replace(year=moment.year - 1) if moment > server_time(now) + timedelta(days=180) else moment)
+
+
+class CheckOrder(BaseModel):
+    side: Literal["BUY", "SELL"]
+    entry: float = Field(description="The limit price as placed in MT5 (a BUY fills when the Ask reaches it)")
+    placed_at: str = Field(description="MM-DD HH:MM, MT5 server time")
+    expires_at: str = Field(description="MM-DD HH:MM, MT5 server time")
+
+
+@tool(on=raw, name="get_sniper_context")
+async def sniper_context(
+    symbol: RAW_SYMBOL = "XAUUSD",
+    lookback_days: Annotated[int, Field(ge=1, le=60, description="Trading days of M5 history for zero_float")] = 20,
+    range_atr_mult: Annotated[float, Field(gt=0, le=20, description="Pools and PDAs within this many ATR14(H1) of the bid")] = 3.0,
+    check_order: Annotated[CheckOrder | None, Field(description="A pending limit order to check, or null")] = None,
+) -> str:
+    """Every number a gold sniper analysis (gold-sniper-entry skill) needs, computed in one call from the user's
+    IC Markets candles: compact JSON. Call it once per analysis instead of re-computing from get_market_data.
+    Read-only. Prices are Bid (as the MT5 chart), points = price units; times are MT5 server time (New York + 7h),
+    MM-DD HH:MM, candle open times; HH:MM alone = today. Closed candles only for ATR, swings, structure, displacement
+    and statistics; the forming candle counts for filled / taken / touched.
+    - meta: bid, ask, spread, time, last_m1, market_open (last M1 candle <= 5 min old), window (ICT Asian range
+      02-07, Asia session 01-09, London KZ 09-12, London Silver Bullet 10-11, NY KZ 14-17, NY AM Silver Bullet
+      17-18, NY lunch 19-20, PM Silver Bullet 21-22), trading_day.
+    - atr: ATR14 (simple mean true range) of H1, M15, M5; ADR5 = mean range of the last 5 closed days.
+    - levels: day open/high/low, midnight_open (open of the 07:00 candle), PDH/PDL, PWH/PWL, PMH/PML; sessions
+      today (asian 02-07, london_kz 09-12, ny_kz 14-17; done=false while still running) and prev_ny_kz.
+    - pools: liquidity within range_atr_mult x ATR14(H1) of the bid, nearest first, one line each: name, price,
+      xN members, timeframes, swing time(s), then "taken HH:MM" (the first trade beyond it today) or "untaken".
+      Names: the levels above and the finished sessions' H / L; swing high / low = untaken swings (beyond the 2
+      candles on each side, no later trade beyond) of M5/M15/H1/H4, 8 nearest per timeframe, one line when the same
+      price is a swing on several timeframes; EQH / EQL = untaken M1/M5/M15 swings within max(0.30, 0.05 x ATR14
+      M15) of each other, at the extreme one; round = xx00 / xx50. Highs hold buy stops (BSL), lows sell stops (SSL).
+    - pdas: per H4/H1/M15/M5/M1, the 8 nearest within range. FVG (wick: bull when High c1 < Low c3; t = c1): zone,
+      ce, q = [25%, 75%], status unfilled / partial (unfilled = the part left) / inverted (inverted_at = the first
+      later close beyond the far edge). Filled FVGs, and inverted ones price has closed back through, are left out. OB = the last opposite candle before a displacement candle that closed beyond the last
+      swing: zone = its low-high, open, mt = 50% of its body, status valid / mitigated (traded into). breaker = a
+      broken OB (closed through), now the opposite role, until price closes back through it. PB = propulsion block,
+      the opposite candle right before a displacement candle: zone = its body, mt. rebalance = [level, candles with
+      an OHLC within 0.20 of it since the PDA formed] for the edges and CE / mt with >= 2.
+    - displacement: per timeframe the last 3 candles with range >= 2 x ATR10 of the candles before:
+      [time, up/down, range / ATR10]; >= 3 = institutional.
+    - strong_zones: where an unfilled H1/M15 FVG overlaps an unfilled M5/M1 FVG or a M5/M1 OB of the same
+      direction: zone and members.
+    - structure: per D1/H4/H1/M15/M5 trend (direction of the last break), high / low = the last swing [price, time],
+      bos = the last close beyond the last swing with the trend, mss = the last MSS/CHoCH (the first close beyond the
+      last swing against the trend), as [up/down, swing level, time of that close].
+    - premium_discount: position % of the bid in today's, the previous day's, the H4 dealing (last H4 swing low to
+      high), the IPDA 20/40/60-day and this week's range: 0 = at the low, 100 = at the high (outside = beyond).
+    - day_bias: the Judas / midnight-open bias BULLISH / BEARISH / UNCLEAR of today, with AH, AL (Asian range
+      02-07), MO, ssl_taken, bsl_taken and every move (time, M15 close, new bias).
+    - runs_today: pools taken today in time order (named levels, EQH/EQL, M15/H1/H4 swings).
+    - zero_float: every M5 swing level L of the last lookback_days. A = ATR14(M15) at the test. First test = the
+      first candle back within 0.2 A of L; it is a BREAK when price goes more than 0.5 A beyond L, a REV when it
+      comes back 0.5 A from its extreme; d = how far it went beyond L before a REV (negative = it turned before L).
+      Counts of first and second tests, quantiles of d/A, entries = the table per offset e/A (fill% = REVs reaching
+      e, win% = those fills / (fills + all BREAKs), avg/max float = d - e, in A and in points at A_now) and
+      recommended = e* = the 30th percentile of d/A (fills ~70% of the reactions), e_pts in points. Entry from e:
+      BUY at an SSL level = L - e, SELL at a BSL level = L + e (negative e = before the level). by_window = the
+      same per Asia (00-09) / London (09-14) / NY (14-24) when it has >= 30 REVs.
+    - news: high-impact USD events from 60 min ago to 180 min ahead (MT5 time), or news_status unavailable: then
+      check the news elsewhere, never assume there are none.
+    - order_check (with check_order): untouched / filled (time) / first_test_missed (price came within 0.2 A of the
+      entry, then 0.5 A away without filling: cancel it) / expired (now is past expires_at)."""
+    name = account_symbol(symbol)
+    digits, bid, ask = await quote(name)
+    now = now_ms()
+    order = check_order and (check_order.side, check_order.entry, mt5_input(check_order.placed_at, now),
+                             mt5_input(check_order.expires_at, now))
+    m1 = await history(name, "M1", 2000, bid, now)
+    m5 = await history(name, "M5", lookback_days * 288 + 300, bid, now)
+    m15 = await history(name, "M15", max(500, lookback_days * 96 + 100), bid, now)
+    h1 = await history(name, "H1", 1500, bid, now)
+    if not (m1 and m5 and m15 and h1):
+        raise ValueError(f"No candles for {name} yet; try again in a minute")
+    last_m5 = next((b[0] for b in reversed(m5) if b[0] + 300_000 <= now), None)
+    cached = ZERO_FLOAT.get((name, lookback_days))
+    out = core.context(m1, m5, m15, h1, bid, ask, now, digits=digits, lookback_days=lookback_days,
+                       range_mult=range_atr_mult, symbol=name, order=order, news=await news(now),
+                       zf=cached[1] if cached and cached[0] == last_m5 else None)
+    ZERO_FLOAT[(name, lookback_days)] = (last_m5, out["zero_float"])
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
 
 
 def build_app(secret):
