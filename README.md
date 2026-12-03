@@ -26,25 +26,51 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
     SWEEP/BREAK-et e fundit.
 
 ## V11 original në Claude dhe Gemini (lidhja `/raw/`)
-Lidhja `https://<domain>/raw/<MCP_SECRET>` jep **vetëm të dhëna**, pa asnjë llogaritje dhe pa asnjë metodë:
+Lidhja `https://<domain>/raw/<MCP_SECRET>` ka tre tool-e, të gjitha vetëm për lexim:
 - `get_prices`: Bid, Ask, spread dhe ora (UTC, Tiranë, New York, MT5);
-- `get_market_data`: qirinjtë e çdo simboli të llogarisë, nga MN1 deri M1, të njëjtët si në MT5.
+- `get_market_data`: qirinjtë e çdo simboli të llogarisë, nga MN1 deri M1, të njëjtët si në MT5;
+- **`get_v11_data`**: ICT Sniper V11 i llogaritur nga serveri mbi qirinjtë live (`v11/`), në një JSON të vetëm
+  (~15–20 KB, rreth 1–3 sekonda).
 
-Analizën e bën vetë AI-ja, me skill-in **`skill/v11-original`**: teksti origjinal i ICT Sniper V11 (PDF-ja), i
-pandryshuar. Në krye i është shtuar vetëm një bllok i shkurtër:
-- qirinjtë e lidhjes zëvendësojnë 6 screenshot-et (D1, H4, H1, M15, M5, M1, në orën e New York-ut);
-- kur shkruan "xau" ose "btc", analiza nis menjëherë.
+Serveri llogarit gjithçka që V11 e mat me numra:
+- **Ora dhe kontrollet:** ora ET, Kill Zones, makrot, Time Distortion dhe kontrollet D–I. ATH-ja merret nga e gjithë
+  historia mujore, dhe kontrollohen gap-et NDOG/NWOG dhe dita me range të madh.
+- **Struktura:** bias-i D1/H4/H1 me BOS/MSS, premium/discount dhe OTE.
+- **PDA-të sipas TF-ve:**
+  - FVG nga trupat e qirinjve, me fill % dhe statusin V11;
+  - inversion FVG, OB me CISD, breaker, mitigation, rejection dhe suspension block, BPR;
+  - mosha dhe immediate rebalance.
+- **Swing point-et institucionale.**
+- **Likuiditeti:**
+  - PDH/PDL, PWH/PWL, Asian Range me SD, London/NY AM;
+  - BSL/SSL, EQH/EQL, dhe çfarë është marrë sot;
+  - RTH ORG.
+- **Sesioni:** Judas swing, referenca 6:30, opening ranges me First Presented FVG, Silver Bullet, Lunch Macro,
+  PM inversion dhe profili i ditës.
+- **Modelet e hyrjes:** 2022, Turtle Soup, Venom, IOFED, Market Anchor dhe Model 2.
+- **Për LONG dhe SHORT:** checklist-i M1–M4 / S1–S7, arsyet e bllokimit, dhe Entry / SL / TP1–TP3 / RR.
+- **Lajmet:** lajmet USD me ndikim të lartë.
+
+Pragjet që V11 i lë të hapura janë shkruar te fusha `rules` e JSON-it.
+
+AI-ja nuk i llogarit më vetë nga qirinjtë, por i merr gati dhe vetëm gjykon. Skill-i **`skill/v11-original`** është
+teksti origjinal i V11, i pandryshuar. Në krye ka vetëm një bllok të shkurtër:
+- kur shkruan "xau" ose "btc", thërret `get_v11_data` një herë;
+- çdo fushë e JSON-it lidhet me hapin ose seksionin e V11;
+- vetëm nëse ajo thirrje dështon, kthehet te qirinjtë (`get_market_data`).
 
 Si ta përdorësh:
-1. **Claude:** ngarko `v11-original.zip` te Skills. Si konektor përdor lidhjen raw. Shkruaj `xau` ose `btc`.
-2. **Gemini:** ngarko të njëjtin skill. Si konektor përdor lidhjen raw, jo `/mcp/`, sepse `/mcp/` shton nivelet
-   LEVELS. Shkruaj `xau` ose `btc`.
+1. **Claude:** ngarko `v11-original.zip` te Skills, dhe zëvendëso versionin e vjetër. Si konektor përdor lidhjen
+   raw. Shkruaj `xau` ose `btc`.
+2. **Gemini:** vendos tekstin e skill-it te udhëzimet e Gem-it. Si konektor përdor lidhjen raw, jo `/mcp/`. Shkruaj
+   `xau` ose `btc`.
 
 ## Boti snajper XAUUSD — i ndalur
 Boti është ndalur me `config.yaml`: `hybrid.enabled: false`, dhe `trading.enabled: false` si gjithmonë. Tani:
 - nuk kërkon kandidatë dhe nuk zgjon Claude-in;
 - nuk dërgon mesazhe në Telegram dhe nuk dërgon raportin e së hënës;
-- tool-et e tij (`get_sniper_context`, `send_telegram`, `bot_status`) u hoqën nga lidhja raw.
+- tool-et e tij (`get_sniper_context`, `send_telegram`, `bot_status`) u hoqën nga lidhja raw;
+  `get_v11_data` nuk e ndez botin: llogarit vetëm kur e thërret AI-ja.
 
 Kodi mbetet në repo, me gjithë historinë në git, nëse do t'i rikthehesh:
 - `core/`, `strategy/`, `live/`, `backtest/`;
@@ -100,7 +126,8 @@ nëse porta kalon.
    | `DATA_DIR` | `/data` |
    | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë; bosh = llogaria e parë **live** |
    | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | për HYR TANI: token-i nga @BotFather, ID-ja nga @userinfobot |
-   | `NEWS_URL`, `CLAUDE_TASK_URL`, `CLAUDE_TASK_TOKEN` | nuk përdoren më: ishin për botin, që tani është i ndalur |
+   | `NEWS_URL` | opsionale: kalendari i lajmeve te `get_v11_data` (ForexFactory si parazgjedhje); `off` = pa lajme |
+   | `CLAUDE_TASK_URL`, `CLAUDE_TASK_TOKEN` | nuk përdoren më: ishin për botin, që tani është i ndalur |
 
 3. **Attach Volume** me mount path `/data`. Aty ruhet token-i i rinovuar: cTrader e ndryshon çdo ~30 ditë dhe
    serveri e rinovon vetë.

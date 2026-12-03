@@ -1,29 +1,40 @@
 ---
 name: v11-original
-description: ICT Sniper Analysis V11 (original) for XAUUSD and BTCUSD on live IC Markets data. Use when the user writes xau or btc (or gold, bitcoin, XAUUSD, BTCUSD) to get a sniper setup.
+description: ICT Sniper Analysis V11 (original) for XAUUSD and BTCUSD, computed live by the IC Markets connector (get_v11_data). Use when the user writes xau or btc (or gold, bitcoin, XAUUSD, BTCUSD) to get a sniper setup.
 ---
 
 # LIVE DATA — the only addition to the original V11 below
 
-The original V11 is written for 6 MT5 screenshots. Here the screenshots are replaced by live candles from the IC
-Markets connector (its raw-data link: the same IC Markets prices and candles as the MT5 charts). Everything after
-this section is the original V11, unchanged.
+The original V11 is written for 6 MT5 screenshots. Here the server of the IC Markets connector (its raw-data link)
+reads the live candles and computes V11 itself: one call returns every element the protocol needs, ready to use.
+Everything after this section is the original V11, unchanged.
 
-- Trigger: the user writes "xau" (gold → XAUUSD) or "btc" (bitcoin → BTCUSD). Start the full protocol at once,
-  without asking questions.
-- The 6 screenshots = these calls (time_zone "new_york", so every candle time is ET):
-  1. get_prices — the current Bid / Ask and the current New York time. That New York time is ET for STEP 0
-     (user_time_v0 is not needed).
-  2. get_market_data(symbol, timeframes "D1,H4", bars 60, time_zone "new_york")
-  3. get_market_data(symbol, timeframes "H1,M15", bars 96, time_zone "new_york")
-  4. get_market_data(symbol, timeframes "M5", bars 288, time_zone "new_york") — covers the Asian Range (7 PM–midnight).
-  5. get_market_data(symbol, timeframes "M1", bars 120, time_zone "new_york")
-- CHECK B and CHECK C: a timeframe is present and clear when its candles came back; a call that failed = that
-  timeframe is missing.
-- CHECK D: the row marked * is the candle still forming → exclude it.
-- Prices are Bid, as on the MT5 chart. Every price comes from these calls: never search the web for prices, never
-  invent or round a level that is not in the data.
-- "Observable across the 6 screenshots" in the rules below = present in these candles.
+- Trigger: the user writes "xau" (gold → XAUUSD) or "btc" (bitcoin → BTCUSD). Start at once, without asking.
+- The 6 screenshots = ONE call: get_v11_data(symbol). Its JSON is V11 computed from the closed IC Markets candles of
+  D1 / H4 / H1 / M15 / M5 / M1 (Bid prices, ET times). Use its numbers as they are: do not call get_market_data to
+  derive them again, do not recompute, round or invent a level.
+- Where each V11 item is in the JSON:
+  - STEP 0 → time.et (ET); user_time_v0 is not needed. Kill Zones, macros, Silver Bullet window → time.
+  - CHECK A → instrument. CHECK B / C → checks.B_C_candles (a timeframe with candles = ✓). CHECK D and CHECK E
+    are already applied (closed candles only, PDAs up to 60 days). CHECK F → checks.F_time_distortion.
+    CHECK G → checks.G_gap_risk. CHECK H → checks.H_ath. CHECK I → checks.I_large_range_day.
+  - SECTION 1 → htf_bias. SECTION 2 → premium_discount (H4 for S1). OTE → ote.
+  - SECTION 3 → pda_arrays: rank = the STEP 2 priority (1 = breaker), fill% and status = the FVG fill check,
+    age_days, confidence, immediate_rebalance.
+  - SECTION 4 → swing_points. SECTION 5 → entry_models and sessions (Judas swing, 6:30 AM reference, opening
+    ranges with the First Presented FVG, Silver Bullet, Lunch Macro, PM inversion levels, day profile).
+    Liquidity → liquidity and rth_opening_range_gaps.
+  - SECTION 6 → every element that is null or empty in the JSON.
+  - SECTION 7 → checklist: the ✓ / ✗ are computed; keep them, and change one only when the JSON itself shows it is
+    wrong, saying why. SECTION 8 → checklist.LONG / SHORT .blocking: anything listed there = NO TRADE.
+  - SECTION 9 → candidates: entry, sl, tp1-tp3, rr_tp1. RR below 1:2 → NO TRADE.
+  - news_usd_high → high-impact USD news in ET; name it in SECTION 8 when it is near.
+  - rules → how each element was measured.
+- Only if get_v11_data fails: get_prices, then get_market_data(symbol, "D1,H4", 60), ("H1,M15", 96), ("M5", 288)
+  and ("M1", 120), all with time_zone "new_york" (the candle marked * is still forming: CHECK D), and analyse them.
+- Prices are Bid, as on the MT5 chart; never search the web for prices. "Observable across the 6 screenshots" in
+  the rules below = present in this data.
+- Answer directly in the V11 output format, without narrating the steps.
 
 ---
 

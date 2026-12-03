@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 os.environ["DATA_DIR"] = tempfile.mkdtemp()
+os.environ["NEWS_URL"] = "off"  # no calendar download in the tests
 
 import uvicorn  # noqa: E402
 from mcp import Client  # noqa: E402
@@ -49,6 +50,9 @@ class FakeCT:
 
     async def range_bars(self, name, tf, start, end):
         return [b for b in self.data.get(tf, []) if start <= b[0] < end]
+
+    async def all_time_high(self, name):
+        return 2700.0
 
 
 def ny(*args):
@@ -491,9 +495,9 @@ async def check_http():
             assert result.is_error and "Unknown timeframe" in result.content[0].text, result.content[0].text
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data"}  # live data only: Claude / Gemini analyse on their own
+            assert set(tools) == {"get_prices", "get_market_data", "get_v11_data"}  # data, and V11 computed from it
             assert all(t.annotations.read_only_hint for t in tools.values())
-            words = " ".join(t.description or "" for t in tools.values())
+            words = " ".join(tools[n].description or "" for n in ("get_prices", "get_market_data"))
             assert not any(w in words for w in ("ILOS", "FVG", "BSL", "liquidity", "LEVELS", "skill")), words
             text = (await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})).content[0].text
             assert "## M15 — 3 candles" in text and "LEVELS" not in text and "FVG" not in text, text
@@ -507,6 +511,15 @@ async def check_http():
             assert "US30: Bid" in text and "XAUUSD: Bid" in text, text
             result = await client.call_tool("get_market_data", {"symbol": "EURJPY"})
             assert result.is_error and "EURJPY is not a symbol on this IC Markets account" in result.content[0].text
+            now = main.now_ms()  # V11 on flat candles (no swings, no gaps): every part answers, nothing crashes
+            for tf, period, n in (("M1", 60_000, 1500), ("M5", 300_000, 2200), ("H1", H, 1600)):
+                main.ct.data[tf] = series(period, n, now // period * period - period, 2650.0)
+            main.ct.data["M15"] = series(P15, 600, now // P15 * P15 - P15, 2650.0)
+            v = json.loads((await client.call_tool("get_v11_data", {"symbol": "xauusd"})).content[0].text)
+            assert v["instrument"] == "XAUUSD" and v["quote"] == {"bid": 2650.12, "ask": 2650.47, "spread": 0.35}, v
+            assert v["checks"]["H_ath"]["ath"] == 2700.0 and v["news_usd_high"]["news_status"] == "unavailable"
+            assert set(v["checklist"]) == {"LONG", "SHORT"} and v["candidates"] == {"LONG": None, "SHORT": None}
+            assert v["htf_bias"]["D1"] == {"bias": "UNCLEAR"} and v["checks"]["B_C_candles"]["M1"] > 1000
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",

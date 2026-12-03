@@ -33,6 +33,7 @@ from starlette.routing import Route
 
 import core
 import live
+import v11
 from core import aggregate, bucket, ny_ms, server_time
 from ctrader import PERIOD_MIN, CTrader, CTraderError
 
@@ -356,7 +357,8 @@ mcp = MCPServer(
 raw = MCPServer(
     "IC Markets Raw Data",
     instructions="Live market data of any symbol of the user's IC Markets account (gold, crypto, forex, indices...): "
-                 "the current quotes and the candles, the same as the user's MT5 charts. Raw data only.",
+                 "the current quotes and the candles, the same as the user's MT5 charts, and get_v11_data: the ICT "
+                 "Sniper V11 analysis computed from those candles, ready to read.",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -899,6 +901,79 @@ async def raw_market_data(
     (gold, crypto, forex, indices...), the same candles as its MT5 charts. The newest candle of each timeframe is
     the one still forming, marked *."""
     return await market_data(account_symbol(symbol), timeframes, bars, time_zone, levels=False)
+
+
+ATH = {}  # symbol -> (fetched at, all-time high from the whole monthly history): refetched every 6 h
+WEEK_FVG = {}  # (symbol, Monday 9:30 ET) -> the First Presented FVG of the week (V11 3.8), once its hour is over
+
+
+async def all_time_high(name, now):
+    got = ATH.get(name)
+    if got is None or now - got[0] > 6 * 3_600_000:
+        try:  # an extra: when it fails, CHECK H says so and the rest of V11 still comes out
+            if top := await ct.all_time_high(name):
+                ATH[name] = got = (now, top)
+        except Exception as e:
+            log.warning("all-time high of %s: %s", name, e)
+    return got and got[1]
+
+
+async def week_fvg(name, now):
+    """V11 3.8: the first body FVG on M1 from Monday 9:30 AM ET, valid all week (from Sunday's 18:00 ET open the
+    new week has none yet)."""
+    d = v11.session_day(now)
+    monday = v11.at_et(d - timedelta(days=d.weekday()), 570)
+    if now < monday + 3 * v11.MIN:
+        return None
+    if (name, monday) in WEEK_FVG:
+        return WEEK_FVG[(name, monday)]
+    rows = await ct.range_bars(name, "M1", monday, min(now, monday + 3_600_000))
+    g = v11.first_gap(rows)
+    found = g and {"side": "bull" if g[1] > 0 else "bear", "zone": [g[2], g[3]], "ce": (g[2] + g[3]) / 2,
+                   "t": v11.stamp(rows[g[0] - 1][0])}
+    if found or now >= monday + 3_600_000:
+        WEEK_FVG[(name, monday)] = found
+    return found
+
+
+async def news_et(now):
+    """High-impact USD events, 1 h ago to 12 h ahead, in ET (the ForexFactory calendar, read once an hour)."""
+    out = await news(now)
+    if out.get("news_status") != "ok":
+        return out
+    return [{"et": v11.stamp(t), "in_min": round((t - now) / v11.MIN), "title": title}
+            for t, title, _ in news_cache["events"] if -3_600_000 <= t - now <= 12 * 3_600_000]
+
+
+@tool(on=raw, name="get_v11_data")
+async def raw_v11_data(symbol: RAW_SYMBOL) -> str:
+    """ICT Sniper Analysis V11 computed from the live IC Markets candles of a symbol, ready for the V11 output: one
+    call replaces reading the candles. JSON: ET time, Kill Zones, macros, Time Distortion; checks D-I (gaps, ATH from
+    the whole history, large range day); D1/H4/H1 bias with BOS/MSS; premium/discount; OTE; PDA arrays per timeframe
+    (body FVGs with fill % and status, inversion FVGs, order blocks with CISD, breakers, mitigation, rejection and
+    suspension blocks, BPRs, ages, immediate rebalance); institutional swing points; liquidity (PDH/PDL, PWH/PWL,
+    Asian range with SDs, session highs/lows, BSL/SSL, EQH/EQL, what was taken today); RTH opening range gaps; Judas
+    swing; opening ranges; Silver Bullet; Lunch Macro; day profile; entry-model signals; the 4+7 checklist and
+    candidate entry / SL / TP / RR for LONG and SHORT; high-impact USD news. Prices are Bid, closed candles only."""
+    name = account_symbol(symbol)
+    digits, bid, ask = await quote(name)
+    if not (bid and ask):
+        raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
+    now = now_ms()
+    closed = {}
+    for tf, count in (("M1", 1500), ("M5", 2200), ("M15", 600), ("H1", 1600)):
+        rows = await history(name, tf, count, bid, now)
+        closed[tf] = [b for b in rows if b[0] + PERIOD_MIN[tf] * 60_000 <= now]
+    if not all(closed.values()):
+        raise ValueError(f"No candles for {name} yet; try again in a minute")
+    try:
+        week = await week_fvg(name, now)
+    except Exception as e:  # an extra, like the ATH
+        log.warning("first presented FVG of the week, %s: %s", name, e)
+        week = None
+    out = v11.pack(name, closed["M1"], closed["M5"], closed["M15"], closed["H1"], bid, ask, now, digits,
+                   ath=await all_time_high(name, now), week_fvg=week, news=await news_et(now))
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
 
 
 HISTORY = {}  # (symbol, tf) -> closed candles, oldest first: a call only fetches the candles closed since the last one

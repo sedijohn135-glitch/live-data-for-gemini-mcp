@@ -269,6 +269,26 @@ class CTrader:
             t += span
         return [out[k] for k in sorted(out)]
 
+    async def all_time_high(self, name):
+        """Highest high of the symbol's whole history, from monthly candles in 5-year windows walked back."""
+        sid, _ = await self.symbol(name)
+        to, top, span = int(time.time() * 1000), None, 5 * 365 * 86_400_000
+        for _ in range(12):
+            try:
+                res = await self._history({"period": "MN1", "symbolId": sid, "fromTimestamp": to - span,
+                                           "toTimestamp": to, "count": 100})
+            except CTraderError as e:
+                if e.code == "INCORRECT_BOUNDARIES" and span > 365 * 86_400_000:
+                    span //= 2
+                    continue
+                raise
+            got = [decode(b) for b in res.get("trendbar", [])]
+            if not got:
+                break
+            top = max([b[2] for b in got] + ([top] if top else []))
+            to = min(b[0] for b in got) - 1
+        return top
+
     async def _history(self, payload):
         async with self.hist_lock:  # ponytail: one global throttle, server allows 5 history requests/s
             wait = self.last_hist + 0.25 - time.monotonic()
