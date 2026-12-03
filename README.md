@@ -108,6 +108,17 @@ Si ta përdorësh:
 2. **Gemini:** vendos tekstin e skill-it te udhëzimet e Gem-it. Si konektor përdor lidhjen raw, jo `/mcp/`. Shkruaj
    `xau` ose `btc`.
 
+## Skill-i `sniper-json` (SMC/ICT, dalje JSON)
+`skill/sniper-json` është prompt-i yt "ultra-high-probability sniper setup", me tekstin origjinal të pandryshuar.
+Në krye ka vetëm një bllok të shkurtër që i zëvendëson screenshot-et me të dhënat live:
+- **Thirrja:** një thirrje `get_market_data(symbol, "H4,H1,M30,M15,M5,M1", bars 120, new_york)` te lidhja raw. Jep
+  Bid/Ask/spread dhe qirinjtë, pa asnjë llogaritje, dhe AI-ja lexon vetë strukturën. Merr ~3 sekonda dhe ~37 KB.
+- **Nxitja:** `json xau`, `json btc`, ose `json` me një simbol tjetër. `xau` / `btc` pa "json" mbetet për V11.
+- **Përgjigjja:** vetëm JSON-i i seksionit 14.
+
+Tool-et e të dhënave për çdo skill janë `get_prices` dhe `get_market_data` (çdo simbol, M1 deri MN1, deri 2000
+qirinj për TF). `get_v11_data` mbetet vetëm për V11.
+
 ## Boti snajper XAUUSD — i ndalur
 Boti është ndalur me `config.yaml`: `hybrid.enabled: false`, dhe `trading.enabled: false` si gjithmonë. Tani:
 - nuk kërkon kandidatë dhe nuk zgjon Claude-in;
