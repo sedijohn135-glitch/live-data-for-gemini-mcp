@@ -495,10 +495,10 @@ async def check_http():
             assert result.is_error and "Unknown timeframe" in result.content[0].text, result.content[0].text
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data", "get_v11_data"}  # data, and V11 computed from it
-            assert tools["get_prices"].annotations.read_only_hint and tools["get_market_data"].annotations.read_only_hint
-            v11_tool = tools["get_v11_data"].annotations  # it arms the NO TRADE alarms: a write, never destructive
-            assert v11_tool.read_only_hint is False and v11_tool.destructive_hint is False
+            assert set(tools) == {"get_prices", "get_market_data", "get_v11_data", "set_alarms"}
+            assert all(tools[n].annotations.read_only_hint for n in ("get_prices", "get_market_data", "get_v11_data"))
+            alarm_tool = tools["set_alarms"].annotations  # the analysis' alarms: a write, never destructive
+            assert alarm_tool.read_only_hint is False and alarm_tool.destructive_hint is False
             words = " ".join(tools[n].description or "" for n in ("get_prices", "get_market_data"))
             assert not any(w in words for w in ("ILOS", "FVG", "BSL", "liquidity", "LEVELS", "skill")), words
             text = (await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})).content[0].text
@@ -520,9 +520,23 @@ async def check_http():
             v = json.loads((await client.call_tool("get_v11_data", {"symbol": "xauusd"})).content[0].text)
             assert v["instrument"] == "XAUUSD" and v["quote"] == {"bid": 2650.12, "ask": 2650.47, "spread": 0.35}, v
             assert v["checks"]["H_ath"]["ath"] == 2700.0 and v["news_usd_high"]["news_status"] == "unavailable"
-            assert set(v["checklist"]) == {"LONG", "SHORT"} and v["candidates"] == {"LONG": None, "SHORT": None}
             assert v["htf_bias"]["D1"] == {"bias": "UNCLEAR"} and v["checks"]["B_C_candles"]["M1"] > 1000
-            assert v["wait_for"] == {"LONG": [], "SHORT": []} and v["alarm"] == {"armed": False, "reason": "nothing to watch"}
+            assert not {"candidates", "checklist", "wait_for", "alarm"} & set(v)  # measurements only, no decision
+            assert set(v["confirmations"]) == set(v["missing"]) == {"LONG", "SHORT"}
+            # the alarms an analysis decides on: checked, armed, cleared
+            bad = await client.call_tool("set_alarms", {"symbol": "XAUUSD", "alarms": [
+                {"when": "price_above", "level": 2600, "note": "x"}]})
+            assert bad.is_error and "already true at the Bid 2650.12" in bad.content[0].text, bad.content[0].text
+            bad = await client.call_tool("set_alarms", {"symbol": "XAUUSD", "alarms": [
+                {"when": "close_below", "level": 2600, "note": "x"}]})
+            assert bad.is_error and "needs timeframe" in bad.content[0].text, bad.content[0].text
+            text = (await client.call_tool("set_alarms", {"symbol": "xauusd", "alarms": [
+                {"when": "close_below", "timeframe": "M5", "level": 2640.5, "side": "SHORT", "note": "BMS poshtë"},
+                {"when": "price_above", "level": 2660, "side": "SHORT", "note": "BSL"}]})).content[0].text
+            assert text.startswith("XAUUSD: 2 alarm(s) until ") and "- SHORT · M5 close below 2640.5: BMS poshtë" in text, text
+            assert (await client.call_tool("set_alarms", {"symbol": "XAUUSD", "alarms": []})).content[0].text == \
+                "XAUUSD: no alarms (cleared)."
+            assert "XAUUSD" not in main.state["v11_alarms"]
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
@@ -545,35 +559,36 @@ async def check_http():
 
 
 async def check_v11_alarms():
-    """V11 alarms: a NO TRADE arms wait_for; one Telegram message when one happens, and only once; a TRADE clears
-    them; they end at their close time; they survive a restart (state.json)."""
+    """The analysis' alarms: set_alarms arms them; one Telegram message when one happens (with its note), and only
+    once; [] clears them; they end at their close time; they survive a restart (state.json)."""
     main.ct, n = FakeCT(), len(sent)
     main.HISTORY.clear()
     now = main.now_ms()
     main.ct.data["M1"] = series(60_000, 30, now // 60_000 * 60_000, 2650.0)  # highs 2651, lows 2649
     main.ct.data["M5"] = series(300_000, 10, now // 300_000 * 300_000, 2650.0)
-    out = {"wait_for": {"LONG": [], "SHORT": [
-        {"check": "S2", "type": "trade_above", "tf": "M1", "level": 2650.5, "name": "PDH", "what": "BSL swept"},
-        {"check": "M1", "type": "close_below", "tf": "D1", "level": 2000.0, "what": "D1 bias turns BEARISH"}]},
-        "checklist": {"LONG": {"blocking": ["M1"]}, "SHORT": {"blocking": ["RR below 1:2"]}}}
-    alarm = main.arm_alarms("XAUUSD", out, now - 120_000, 2)
-    assert alarm["armed"] and alarm["alarms"] == 2 and alarm["until"].endswith("17:10 ET"), alarm
+    alarms = [main.Alarm(when="price_above", level=2650.5, side="SHORT", note="BSL u mor: shiko SHORT"),
+              main.Alarm(when="close_below", timeframe="D1", level=2000, side="LONG", note="D1 bëhet BEARISH")]
+    reply = await main.raw_set_alarms("XAUUSD", alarms)
+    assert reply.startswith("XAUUSD: 2 alarm(s) until ") and "17:10 ET, Telegram " in reply, reply
     assert "v11_alarms" in main.STATE_KEYS and json.loads(main.STATE_FILE.read_text())["v11_alarms"]["XAUUSD"]
+    main.state["v11_alarms"]["XAUUSD"]["checked"] = now - 120_000  # the wick above 2650.5 came after the arming
     await main.v11_alarm_step(now)
     assert len(sent) == n + 1, sent[n:]
-    for part in ("🔔 XAUUSD", "• SHORT: çmimi kaloi mbi 2650.50 (PDH) → u mor BSL", "Bid 2650.12",
-                 "Alarme të tjera në pritje: 1", "shkruaj xau."):
+    for part in ("🔔 XAUUSD · ndodhi ajo që priste analiza", "• SHORT · çmimi kaloi mbi 2650.50 — BSL u mor: shiko SHORT",
+                 "Bid 2650.12", "Alarme të tjera në pritje: 1", "shkruaj xau."):
         assert part in sent[-1], (part, sent[-1])
     await main.v11_alarm_step(now + 30_000)
     assert len(sent) == n + 1  # once
-    out["checklist"]["LONG"]["blocking"] = []  # a TRADE clears the alarms
-    assert main.arm_alarms("XAUUSD", out, now, 2) == {"armed": False, "reason": "a direction has no blocking condition"}
+    assert await main.raw_set_alarms("XAUUSD", []) == "XAUUSD: no alarms (cleared)."
     assert "XAUUSD" not in main.state["v11_alarms"]
-    out["checklist"]["LONG"]["blocking"] = ["M1"]
-    main.arm_alarms("XAUUSD", out, now, 2)
+    await main.raw_set_alarms("XAUUSD", alarms[1:])
     main.state["v11_alarms"]["XAUUSD"]["until"] = now - 1  # past its close: dropped without a message
     await main.v11_alarm_step(now)
     assert "XAUUSD" not in main.state["v11_alarms"] and len(sent) == n + 1
+    main.state["v11_alarms"]["XAUUSD"] = {"items": [{"check": "RR", "type": "trade_above", "level": 1.0}],  # old format
+                                          "checked": now, "until": now + 3_600_000, "digits": 2}
+    await main.v11_alarm_step(now)
+    assert "XAUUSD" not in main.state["v11_alarms"] and len(sent) == n + 1  # the server's own alarms: dropped
 
 
 if __name__ == "__main__":

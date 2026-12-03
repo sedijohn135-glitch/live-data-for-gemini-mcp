@@ -1,5 +1,6 @@
-"""ICT Sniper V11 (skill/v11-original) computed from live candles: every element of the V11 protocol that can be
-measured, so Claude / Gemini receive it ready and only judge it. Pure functions on CLOSED Bid candles (start_ms, open,
+"""ICT Sniper V11 (skill/v11-original) measured on live candles: every element of the V11 protocol that can be
+measured, with its exact levels, so Claude / Gemini compute nothing. It decides nothing: the checklist, the entry
+model, TRADE / NO TRADE and entry / SL / TP stay with the AI. Pure functions on CLOSED Bid candles (start_ms, open,
 high, low, close, volume), oldest first (V11 CHECK D: the caller leaves out the forming candle). Clock: ET = New York,
 as in V11. V11's own definitions where they differ from core/: swings = the strict 3-candle formation, FVG = the gap
 between candle BODIES, a PDA older than 60 days is expired."""
@@ -30,10 +31,7 @@ SILVER_BULLETS = (("London Open Silver Bullet", 180, 240), ("AM Session Silver B
 OPENING_RANGES = (("London OR", 90, 120), ("NY KZ OR", 420, 450), ("Equities OR", 570, 600), ("PM OR", 810, 840))
 RANK = (("breaker", 1), ("mitigation", 2), ("FVG", 4), ("OB", 5), ("rejection", 6))  # STEP 2 priority
 PDA_MAX_DAYS = 60  # CHECK E
-# SECTION 4: a swing point is valid for a PDA on its own timeframe or one below (an M1 one also for M15 context)
-SP_FOR = {"D1": ("D1", "H4"), "H4": ("H4", "H1"), "H1": ("H1", "M15"), "M15": ("M15", "M5", "M1"),
-          "M5": ("M5", "M1"), "M1": ("M1",)}
-USABLE = ("VALID", "CE REACHED", "INVERSION", "valid", "mitigated")  # usable as the primary entry PDA
+USABLE = ("VALID", "CE REACHED", "INVERSION", "valid", "mitigated")  # statuses a PDA still works with
 RULES = {  # what V11 leaves open, as computed here
     "swings": "strict 3-candle formation (one candle each side)",
     "fvg": "gap between the bodies of candles 1 and 3; fill% by later wicks; a body close beyond the far edge = "
@@ -52,20 +50,7 @@ RULES = {  # what V11 leaves open, as computed here
     "immediate_rebalance": "2+ later independent M5 candles with a price point within 0.005% of the same PDA level",
     "displacement": "the FVG's middle candle range >= 2 x ATR10 (M1)",
     "swing_point_tf": "valid for the PDA timeframe or one below; an M1 swing point only for M5/M15 context",
-    "entry_model": "SECTION 5 models checked on the data: 2022 Model (raid, BOS after it, FVG after it, 7-9 AM), "
-                   "Turtle Soup (old high / low swept, back inside, premium / discount, Kill Zone; Deferred: a wick "
-                   "into the PDA up to its CE, body outside), Silver Bullet (its window's FVG, BMS), Venom, Anchor "
-                   "(ATH, SSL swept, inversion FVG), Opening Range (First Presented FVG meeting all 3 criteria), "
-                   "Model 2 (Tuesday, beyond the 6 AM price, W1 bias, a PDA); none = NOT IDENTIFIED. Lunch Macro is "
-                   "left to the reader",
-    "primary_pda": "the nearest usable STEP 2 array below the price (long) / above it (short) or holding it; "
-                   "equal distance -> the higher priority",
-    "sl_anchor": "S6 and the SL: a swing point of the trade's side valid for the primary PDA's timeframe, beyond the "
-                 "whole PDA (the PDA's own breaker / mitigation swing first, then the most recent)",
-    "wait_for": "NO TRADE: the side the D1/H4 bias allows lists what its checklist still lacks (next Kill Zone, an M5 "
-                "close beyond the last M5 swing = BMS, the nearest opposing liquidity, the 45/55% line of the H4 range, "
-                "the price inside the PDA where RR reaches 1:2 = (TP1 + 2 x SL) / 3) and the close that breaks its "
-                "primary PDA; the other side lists the D1 close that turns the D1 bias",
+    "structure_breaks": "per timeframe, the last strict swing high (up) / low (down) no candle has closed beyond yet: a close beyond it is the next BOS / MSS that way (BMS on M15 / M5)",
     "levels": "Bid prices as on the MT5 chart; a BUY limit fills on the Ask (Bid + spread)",
 }
 
@@ -367,34 +352,6 @@ def bprs(gaps):
     return out
 
 
-def entry_pda(every, sps, bid, s, tol):
-    """One direction (s = 1 long, -1 short): the primary PDA and the swing points that can anchor its SL
-    (RULES["primary_pda"], RULES["sl_anchor"]) -> (primary or None, anchors)."""
-    mine = [x for x in every if x["side"] == s and rank(x["pda"]) and x["status"] in USABLE and
-            (x["lo"] <= bid + tol if s > 0 else x["hi"] >= bid - tol)]
-    primary = min(mine, key=lambda x: (max(bid - x["hi"], x["lo"] - bid, 0.0), rank(x["pda"])), default=None)
-    if primary is None:
-        return None, []
-    far = primary["lo"] if s > 0 else primary["hi"]  # the SL sits beyond the whole PDA, never inside it
-    own = [primary] if "extreme" in primary and "inverted" not in primary else []
-    valid = sorted((x for k in SP_FOR[primary["tf"]] for x in sps.get(k, [])[-3:] if x["dir"] == s),
-                   key=lambda x: -x["t"])
-    return primary, [x for x in own + valid if (far - x["extreme"]) * s > 0]
-
-
-def deferred(primary, rows, s):
-    """5.4.1 rejection: one of the last 3 closed candles wicked into the PDA no deeper than its CE, body outside."""
-    if primary is None:
-        return False
-    lo, hi = primary["lo"], primary["hi"]
-    ce = (lo + hi) / 2
-    for b in rows[-3:]:
-        b_lo, b_hi = body(b)
-        if (s > 0 and ce <= b[3] <= hi < b_lo) or (s < 0 and b_hi < lo <= b[2] <= ce):
-            return True
-    return False
-
-
 def row(x, now, m5, tol):
     """A PDA as listed in SECTION 3, with its immediate rebalance count (later M5 price points on one level)."""
     out = {"pda": x["pda"], "rank": rank(x["pda"]), "zone": [x["lo"], x["hi"]], "status": x["status"],
@@ -444,6 +401,8 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
     day = session_day(now)
     t_ = lambda minute, d=day: at_et(d, minute)  # noqa: E731
     clock = time_context(now)
+    window_name, window_at = next_window(now, symbol)
+    clock["next_model_window"] = f"{window_name} at {stamp(window_at)[-5:]} ET"
     minute = et_minute(now)
     out = {"instrument": symbol, "quote": {"bid": bid, "ask": ask, "spread": ask - bid}, "time": clock,
            "atr14": atr}
@@ -476,6 +435,9 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
     d1b, h4b = htf["D1"]["bias"], htf["H4"]["bias"]
     htf["d1_h4_conflict"] = "UNCLEAR" not in (d1b, h4b) and d1b != h4b
     out["htf_bias"] = htf
+    out["ltf_bias"] = {k: bias(tf[k][-300:]) for k in ("M15", "M5")}
+    out["structure_breaks"] = {k: {"up": break_level(tf[k][-300:], 1), "down": break_level(tf[k][-300:], -1)}
+                               for k in ("D1", "H4", "H1", "M15", "M5")}
     pd_ = {k: dealing_range(tf[k][-300:], bid) for k in ("D1", "H4", "H1")}
     out["premium_discount"] = pd_
     otes = {k: ote(tf[k][-300:], bid) for k in ("H1", "M15", "M5")}
@@ -505,12 +467,15 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
         every += [x for *_, x in near]
         out["pda_arrays"][k] = [row(x, now, m5, tol) for *_, x in near[:6]]
 
-    # SECTION 4: the latest institutional swing point per timeframe
-    sps = {k: swing_points(tf[k][-300:]) for k in ("D1", "H4", "H1", "M15", "M5", "M1")}
-    out["swing_points"] = {k: {"type": v[-1]["type"], "side": "bullish" if v[-1]["dir"] > 0 else "bearish",
-                               "block": [v[-1]["lo"], v[-1]["hi"]], "sl_beyond": v[-1]["extreme"],
-                               "confirmed": stamp(v[-1]["t"]), "inverted": v[-1].get("inverted")}
-                           for k, v in sps.items() if v}
+    # SECTION 4: the latest bullish and the latest bearish institutional swing point of every timeframe
+    out["swing_points"] = {}
+    for k in ("D1", "H4", "H1", "M15", "M5", "M1"):
+        sp = swing_points(tf[k][-300:])
+        out["swing_points"][k] = {
+            side: x and {"type": x["type"], "block": [x["lo"], x["hi"]], "extreme": x["extreme"],
+                         "confirmed": stamp(x["t"]), "inverted": x.get("inverted")}
+            for side, x in (("bullish", next((x for x in reversed(sp) if x["dir"] > 0), None)),
+                            ("bearish", next((x for x in reversed(sp) if x["dir"] < 0), None)))}
 
     # liquidity: day / week / sessions, BSL / SSL, EQH / EQL, what was taken since the session opened
     ah, al = hl(window(m5, t_(-300), t_(0)))
@@ -691,175 +656,140 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
     models["model_2"] = {"weekday": et(now).strftime("%A"), "price_6am": six[1] if six and six[0] < t_(365) else None}
     out["entry_models"] = models
 
-    # SECTION 7 checklist, SECTION 9 candidate levels and, for a NO TRADE, what to wait for: per direction
-    out["checklist"], out["candidates"], out["wait_for"] = {}, {}, {}
-    r = lambda v: round(v, digits)  # noqa: E731
-    w1b = bias(tf["W1"][-300:])["bias"] if len(tf["W1"]) > 3 else "UNCLEAR"
-    six_price = models["model_2"]["price_6am"]
+    # SECTION 5 and 7 measured for each direction, no decision: the state of every confirmation with its basis, the
+    # criteria each SECTION 5 model still lacks, and what is missing with the exact level / time that completes it
+    # (ready for set_alarms). Which PDA, which model, TRADE or NO TRADE, entry / SL / TP: the AI decides.
     h4pd = pd_.get("H4") or {}
+    w1b = bias(tf["W1"][-300:])["bias"] if len(tf["W1"]) > 3 else "UNCLEAR"
+    r = lambda v: round(v, digits)  # noqa: E731
+    out["confirmations"], out["model_criteria"], out["missing"] = {}, {}, {}
     for name, s in (("LONG", 1), ("SHORT", -1)):
-        want = "BULLISH" if s > 0 else "BEARISH"
-        primary, anchors = entry_pda(every, sps, bid, s, tol)
+        up, want = s > 0, "BULLISH" if s > 0 else "BEARISH"
+        word, toward = ("above", "below") if up else ("below", "above")  # breaks go `word`, retracements `toward`
+        near = sorted((x for x in every if x["side"] == s and rank(x["pda"]) and x["status"] in USABLE
+                       and x["confidence"] in ("HIGH", "MED") and (x["lo"] <= bid + tol if up else x["hi"] >= bid - tol)),
+                      key=lambda x: (max(bid - x["hi"], x["lo"] - bid, 0.0), rank(x["pda"])))
+        mine_sp = {k: v["bullish" if up else "bearish"] for k, v in out["swing_points"].items()}
+        ltf = [k for k in ("M15", "M5") if out["ltf_bias"][k]["bias"] == want]
         o15 = otes.get("M15")
-        checks = {
-            "M1 HTF bias clear on D1 and H4": d1b == want and h4b != "UNCLEAR",
-            "M2 primary PDA active (MED/HIGH)": primary is not None,
-            "M3 Kill Zone active": clock["kill_zone_active"],
-            "M4 Time Distortion not active": not clock["time_distortion"],
-            "S1 " + ("Discount" if s > 0 else "Premium") + " (H4 range)":
-                h4pd.get("position") == ("DISCOUNT" if s > 0 else "PREMIUM"),
-            "S2 " + ("SSL" if s > 0 else "BSL") + " swept today": bool(swept[s]),
-            "S3 CISD in the last 6 h": any(x["pda"].endswith(" OB") and x["side"] == s and x.get("cisd_t")
-                                           and now - x["cisd_t"] <= 6 * HOUR for x in every),
-            "S4 FVG below CE (fill < 50%)": any(x.get("fill%") is not None and x["side"] == s and x["fill%"] < 50
-                                                for x in every),
-            "S5 BMS on M15/M5": any(bias(tf[k][-200:])["bias"] == want for k in ("M15", "M5")),
-            "S6 swing point TF-valid, beyond the PDA": bool(anchors),
-            "S7 OTE 0.618-0.79 reached (M15)": bool(o15 and o15["side"] == name and o15["in_zone"])}
-        m = sum(v for k, v in checks.items() if k[0] == "M")
-        sup = sum(v for k, v in checks.items() if k[0] == "S")
-        ok = {k.split()[0]: v for k, v in checks.items()}  # "M1".."S7" -> passed
-        up, word = s > 0, "above" if s > 0 else "below"
-        e, found = models[name], []  # SECTION 5: the models whose criteria the data meets (RULES["entry_model"])
-        m22 = e.get("model_2022")
-        if m22 and m22["bos_after_raid"] and m22["fvg_after_raid"] and m22["ny_kz_7_9_now"]:
-            found.append("2022 Model")
-        if any(t["back_inside"] for t in e.get("turtle_soup", [])) and ok["S1"] and ok["M3"]:
-            found += ["Turtle Soup"] + (["Turtle Soup Deferred"] if deferred(primary, m5, s) else [])
+        cisd = [x for x in every if x["pda"].endswith(" OB") and x["side"] == s and x.get("cisd_t")
+                and now - x["cisd_t"] <= 6 * HOUR]
+        fvg_ok = [x for x in every if x.get("fill%") is not None and x["side"] == s and x["fill%"] < 50]
+        state = {
+            "M1 HTF bias D1 and H4": (d1b == want and h4b != "UNCLEAR", f"D1 {d1b}, H4 {h4b}"),
+            "M2 PDA of this side, MED/HIGH": (bool(near), "; ".join(f"{x['tf']} {x['pda']} {r(x['lo'])}-{r(x['hi'])}"
+                                                                  for x in near[:3]) or "none within reach"),
+            "M3 Kill Zone active": (clock["kill_zone_active"], ", ".join(clock["kill_zones"]) or "none"),
+            "M4 no Time Distortion": (not clock["time_distortion"], "NY Lunch" if clock["ny_lunch"] else
+                                      "outside every Kill Zone and macro" if clock["time_distortion"] else "none"),
+            "S1 " + ("Discount" if up else "Premium") + " (H4)": (
+                h4pd.get("position") == ("DISCOUNT" if up else "PREMIUM"),
+                f"H4 {h4pd['position']} {r(h4pd['pct'])}%" if h4pd else "N/V"),
+            "S2 " + ("SSL" if up else "BSL") + " swept today": (bool(swept[s]), ", ".join(swept[s]) or "none"),
+            "S3 CISD, last 6 h": (bool(cisd), "; ".join(f"{x['tf']} OB open {r(x['open'])} at {stamp(x['cisd_t'])}"
+                                                       for x in cisd[:2]) or "none"),
+            "S4 FVG below CE": (bool(fvg_ok), f"{len(fvg_ok)} FVG of this side under 50% fill within reach"),
+            "S5 BMS on M15 / M5": (bool(ltf), ", ".join(f"{k} {out['ltf_bias'][k]['bias']}" for k in ("M15", "M5"))),
+            "S6 swing point M15 / M5": (bool(mine_sp["M15"] or mine_sp["M5"]), "; ".join(
+                f"{k} {v['type']} extreme {r(v['extreme'])}" + (" (its block inverted)" if v["inverted"] else "")
+                for k in ("M15", "M5") if (v := mine_sp[k])) or "none"),
+            "S7 OTE 0.618-0.79 (M15)": (bool(o15 and o15["side"] == name and o15["in_zone"]),
+                                        f"M15 OTE {o15['side']} {r(min(o15['0.618'], o15['0.79']))}-"
+                                        f"{r(max(o15['0.618'], o15['0.79']))}" if o15 else "N/V")}
+        ok = {k.split()[0]: v for k, (v, _) in state.items()}
+        out["confirmations"][name] = {k: f"{'✓' if v else '✗'} {basis}" for k, (v, basis) in state.items()}
+
+        m22 = models[name].get("model_2022") or {}
         sb = sess["silver_bullet"].get(clock["silver_bullet"]) if clock["silver_bullet"] else None
-        if sb and sb["fvg"].startswith("bull" if up else "bear") and sb["status"] in USABLE and ok["S5"]:
-            found.append("Silver Bullet")
-        if up and venom and venom["sell_side_taken"] and bid <= venom["entry_at_or_below"]:
-            found.append("Venom")
-        if up and at_ath and swept[1] and inv_bull:
-            found.append("Anchor")
-        for or_name, o in sess["opening_ranges"].items():
-            fp = o["first_presented_fvg"]
-            if fp and fp["side"] == ("bull" if up else "bear") and o["opposing_liquidity_taken"] and \
-                    o["displacement"] and o["tethered_to_swing"]:
-                found.append("Opening Range PM" if or_name == "PM OR" else "Opening Range")
-        if et(now).weekday() == 1 and six_price and (bid - six_price) * s < 0 and primary is not None and w1b == want:
-            found.append("Model 2")
-        found = list(dict.fromkeys(found))
-        cand = None
-        if primary is not None:
-            level = next((primary[k] for k in ("level", "open", "ce", "mt") if k in primary),
-                         primary["hi"] if s > 0 else primary["lo"])
-            entry = min(level, bid) if s > 0 else max(level, bid)
-            if anchors:
-                anchor = anchors[0]
-                sl = anchor["extreme"] - s * tol
-                beyond = lambda v: v is not None and (v - entry) * s > 0  # noqa: E731
-                side_name = "BSL" if s > 0 else "SSL"
-                named = [lv for n, lv, side, _ in pools if side == s and not taken.get(n)]
-                eqs = [c["level"] for c in liq["EQH" if s > 0 else "EQL"]]
-                pools_tf = lambda tfs: [p for k in tfs for p, _ in liq[f"{side_name}_{k}"]]  # noqa: E731
-                fvgs = [x["lo"] if s > 0 else x["hi"] for x in every
-                        if "FVG" in x["pda"] and x["side"] == -s and x["tf"] not in ("M1", "M5")]
-                eq = h4pd.get("eq")
-                near = sorted({v for v in named + eqs + pools_tf(("M15", "H1", "H4", "D1")) + fvgs + [eq] if beyond(v)},
-                              key=lambda v: (v - entry) * s)
-                htf_t = sorted({v for v in [liq["PDH" if s > 0 else "PDL"], liq["PWH" if s > 0 else "PWL"]] + eqs +
-                                pools_tf(("H4", "D1")) + ([top] if s > 0 else []) if beyond(v)},
-                               key=lambda v: (v - entry) * s)
-                deep = h4pd.get("pct") is not None and (h4pd["pct"] < 25 if s > 0 else h4pd["pct"] > 75)
-                tp1 = eq if deep and beyond(eq) else (near[0] if near else None)
-                if tp1 is not None:
-                    tp2 = next((v for v in near if (v - tp1) * s > 0), None)
-                    tp3 = next((v for v in htf_t if (v - (tp2 or tp1)) * s > 0), None)
-                    rr = (tp1 - entry) / (entry - sl)
-                    cand = {"entry_pda": f"{primary['tf']} {primary['pda']} {round(primary['lo'], digits)}-"
-                                         f"{round(primary['hi'], digits)}",
-                            "entry_zone": [primary["lo"], primary["hi"]], "entry": entry,
-                            "entry_type": "limit" if entry == level else "market (level passed)",
-                            "sl": sl, "sl_anchor": f"{anchor['type']} extreme {round(anchor['extreme'], digits)}",
-                            "tp1": tp1, "tp2": tp2, "tp3": tp3, "rr_tp1": rr, "rr_ok": rr >= 2}
-        blocks = [k for k, v in checks.items() if k[0] == "M" and not v]
-        if sup < 4:
-            blocks.append(f"supporting {sup}/7 < 4")
-        if at_ath and s < 0:
-            blocks.append("CHECK H: at the ATH, no shorts")
-        if btc_block:
-            blocks.append("CHECK I: BTCUSD after a large range day, no trade 9:30-10:30 AM")
-        if not found:
-            blocks.append("SECTION 5: no entry model identified")
-        if cand is None:
-            blocks.append("no entry / SL / TP anchored on the data")
-        elif not cand["rr_ok"]:
-            blocks.append("RR below 1:2")
-        out["checklist"][name] = {**{k: "✓" if v else "✗" for k, v in checks.items()}, "mandatory": f"{m}/4",
-                                  "supporting": f"{sup}/7", "entry_models": found, "blocking": blocks}
-        out["candidates"][name] = cand
-        wait = []
-        if not ok["M1"]:  # against the HTF bias: only a D1 (or an unclear H4) close beyond its last swing turns it
+        ors = [o for o in sess["opening_ranges"].values()
+               if o["first_presented_fvg"] and o["first_presented_fvg"]["side"] == ("bull" if up else "bear")]
+        crit = {
+            "2022 Model": [("a raid (" + ("SSL" if up else "BSL") + " swept)", bool(swept[s])),
+                           ("a BOS after the raid", bool(m22.get("bos_after_raid"))),
+                           ("an FVG after the raid", bool(m22.get("fvg_after_raid"))),
+                           ("the 7-9 AM ET window", 420 <= minute < 540)],
+            "Turtle Soup": [("an old " + ("low" if up else "high") + " swept and price back inside",
+                             any(t["back_inside"] for t in models[name].get("turtle_soup", []))),
+                            ("discount" if up else "premium", ok["S1"]), ("a Kill Zone", ok["M3"])],
+            "Silver Bullet": [("a Silver Bullet window", bool(sb is not None or clock["silver_bullet"])),
+                              ("an FVG of this side in it", bool(sb and sb["fvg"].startswith("bull" if up else "bear")
+                                                                  and sb["status"] in USABLE)),
+                              ("a BMS", ok["S5"])],
+            "Opening Range": [("a First Presented FVG of this side", bool(ors)),
+                              ("its 3 criteria (opposing liquidity, displacement, tethered)", any(
+                                  o["opposing_liquidity_taken"] and o["displacement"] and o["tethered_to_swing"]
+                                  for o in ors))],
+            "Model 2": [("Tuesday", et(now).weekday() == 1),
+                        (("below" if up else "above") + " the 6 AM price",
+                         bool(six_price := models["model_2"]["price_6am"]) and (bid - six_price) * s < 0),
+                        ("W1 bias " + want, w1b == want), ("a PDA of this side", bool(near))]}
+        if up:
+            crit["Venom"] = [("a SIBI then a BISI", venom is not None),
+                             ("sell side taken", bool(venom and venom["sell_side_taken"])),
+                             ("price at or below the BISI close", bool(venom and bid <= venom["entry_at_or_below"]))]
+            crit["Anchor"] = [("price at the ATH", at_ath), ("SSL swept", bool(swept[1])),
+                              ("an inversion FVG", bool(inv_bull))]
+        out["model_criteria"][name] = {m: "all criteria met" if all(v for _, v in c) else
+                                       "missing: " + ", ".join(t for t, v in c if not v) for m, c in crit.items()}
+
+        miss = []
+
+        def need(item, text, **alarm):
+            miss.append({"item": item, "need": text, **alarm})
+        if not ok["M1"]:
             for k in ("D1", "H4"):
                 if (k == "D1" and d1b != want) or (k == "H4" and h4b == "UNCLEAR"):
-                    lvl = break_level(tf[k][-300:], s)
-                    if lvl is not None:
-                        wait.append({"check": "M1", "type": f"close_{word}", "tf": k, "level": lvl,
-                                     "what": f"{an(k)} {k} candle closes {word} {r(lvl)}: the {k} bias turns {want}"
-                                             + (" (the D1 closes at 17:00 ET)" if k == "D1" else "")})
-        elif not (s < 0 and at_ath):  # the side the bias allows (never a short at the ATH): what it still lacks
-            if not (ok["M3"] and ok["M4"]):
-                zone, at, _ = next_zone(now)
-                wait.append({"check": "TIME", "type": "time", "at": at, "name": zone,
-                             "what": f"{zone} starts at {stamp(at)} ET (M3 Kill Zone, M4 no Time Distortion)"})
-            if not found:
-                window_name, at = next_window(now, symbol)
-                if all(x.get("at") != at for x in wait):
-                    wait.append({"check": "TIME", "type": "time", "at": at, "name": window_name,
-                                 "what": f"{window_name} starts at {stamp(at)} ET: a window where a SECTION 5 "
-                                         f"entry model can form"})
-            if not (ok["S5"] and ok["S6"]) or cand is None or not cand["rr_ok"] or not found:
-                lvl = break_level(m5[-300:], s)
-                if lvl is not None:
-                    wait.append({"check": "S5", "type": f"close_{word}", "tf": "M5", "level": lvl,
-                                 "what": f"an M5 candle closes {word} {r(lvl)}: BMS {'up' if up else 'down'} on M5, "
-                                         f"a new {'bullish' if up else 'bearish'} swing point (S5 / S6, a closer SL)"})
-            if not ok["S2"]:
-                side_liq = "SSL" if up else "BSL"
-                opp = [(lv, n) for n, lv, side, _ in pools if side == -s and not taken.get(n)] + \
-                      [(c["level"], "EQL" if up else "EQH") for c in liq["EQL" if up else "EQH"]] + \
-                      [(p_, f"{k} swing {'low' if up else 'high'}") for k in ("M15", "H1") for p_, _ in liq[f"{side_liq}_{k}"]]
-                opp = [x for x in opp if (bid - x[0]) * s > 0]  # below the price for a long, above it for a short
-                if opp:
-                    lvl, pool = max(opp) if up else min(opp)  # the nearest
-                    wait.append({"check": "S2", "type": f"trade_{'below' if up else 'above'}", "tf": "M1",
-                                 "level": lvl, "name": pool,
-                                 "what": f"price trades {'below' if up else 'above'} {r(lvl)} ({pool}): {side_liq} "
-                                         f"swept, the opposing run (S2)"})
-            if not ok["S1"] and h4pd.get("high") is not None:
-                lvl = h4pd["low"] + (0.45 if up else 0.55) * (h4pd["high"] - h4pd["low"])
-                if (bid - lvl) * s > 0:
-                    wait.append({"check": "S1", "type": f"trade_{'below' if up else 'above'}", "tf": "M1",
-                                 "level": lvl, "what": f"price trades {'below' if up else 'above'} {r(lvl)}: "
-                                                       f"{'discount' if up else 'premium'} of the H4 range (S1)"})
-            if cand is not None and not cand["rr_ok"]:  # the entry where TP1 pays twice the risk, still in the PDA
-                e2 = (cand["tp1"] + 2 * cand["sl"]) / 3
-                if (e2 - bid) * s < 0 and (e2 - (primary["lo"] if up else primary["hi"])) * s >= 0:
-                    wait.append({"check": "RR", "type": f"trade_{'below' if up else 'above'}", "tf": "M1",
-                                 "level": e2, "sl": cand["sl"], "tp1": cand["tp1"],
-                                 "what": f"price trades {'below' if up else 'above'} {r(e2)}, still inside the "
-                                         f"{primary['tf']} {primary['pda']}: the {name} reaches RR 1:2 (entry "
-                                         f"{r(e2)}, SL {r(cand['sl'])}, TP1 {r(cand['tp1'])})"})
-            if primary is not None:
-                far = primary["lo"] if up else primary["hi"]
-                ptf = "M5" if primary["tf"] == "M1" else primary["tf"]
-                pda = f"{primary['tf']} {primary['pda']} {r(primary['lo'])}-{r(primary['hi'])}"
-                wait.append({"check": "INV", "type": f"close_{'below' if up else 'above'}", "tf": ptf, "level": far,
-                             "name": pda, "what": f"{an(ptf)} {ptf} candle closes {'below' if up else 'above'} {r(far)}: "
-                                                 f"the {pda} fails and the {name} idea is off"})
-        out["wait_for"][name] = wait
+                    if (lvl := out["structure_breaks"][k]["up" if up else "down"]) is not None:
+                        need("M1", f"a {k} close {word} {r(lvl)}: the {k} bias turns {want}"
+                             + (" (the D1 closes at 17:00 ET)" if k == "D1" else ""),
+                             when=f"close_{word}", timeframe=k, level=lvl)
+        if not (ok["M3"] and ok["M4"]):
+            zone, at, _ = next_zone(now)
+            need("M3", f"{zone} starts at {stamp(at)[-5:]} ET", when="time", time_et=stamp(at)[-5:])
+        if not ok["M2"]:
+            need("M2", "a MED / HIGH PDA of this side within reach of the price")
+        if not ok["S1"] and h4pd:
+            lvl = h4pd["low"] + (0.45 if up else 0.55) * (h4pd["high"] - h4pd["low"])
+            if (bid - lvl) * s > 0:
+                need("S1", f"price {toward} {r(lvl)}: {'discount' if up else 'premium'} of the H4 range",
+                     when=f"price_{toward}", level=lvl)
+        if not ok["S2"]:
+            side_liq = "SSL" if up else "BSL"
+            opp = [(lv, n) for n, lv, side, _ in pools if side == -s and not taken.get(n)] + \
+                  [(c_["level"], "EQL" if up else "EQH") for c_ in liq["EQL" if up else "EQH"]] + \
+                  [(p_, f"{k} swing {'low' if up else 'high'}") for k in ("M15", "H1") for p_, _ in liq[f"{side_liq}_{k}"]]
+            opp = [x for x in opp if (bid - x[0]) * s > 0]
+            if opp:
+                lvl, pool = max(opp) if up else min(opp)
+                need("S2", f"price {toward} {r(lvl)} ({pool}): {side_liq} swept", when=f"price_{toward}", level=lvl)
+        if not ok["S3"]:
+            need("S3", "a CISD: a close beyond the opening price of the last opposite candle before the move")
+        if not ok["S4"]:
+            need("S4", "an FVG of this side under 50% fill")
+        if not (ok["S5"] and ok["S6"]) and (lvl := out["structure_breaks"]["M5"]["up" if up else "down"]) is not None:
+            m15 = out["structure_breaks"]["M15"]["up" if up else "down"]
+            need("S5", f"an M5 close {word} {r(lvl)}: BMS {'up' if up else 'down'} on M5 and a new "
+                       f"{'bullish' if up else 'bearish'} swing point" + (f" (M15: {word} {r(m15)})" if m15 else ""),
+                 when=f"close_{word}", timeframe="M5", level=lvl)
+        if not ok["S7"]:
+            if o15 and o15["side"] == name and (bid - o15["0.618"]) * s > 0:
+                need("S7", f"price {toward} {r(o15['0.618'])}: into the M15 OTE "
+                           f"{r(min(o15['0.618'], o15['0.79']))}-{r(max(o15['0.618'], o15['0.79']))}",
+                     when=f"price_{toward}", level=o15["0.618"])
+            elif not (o15 and o15["side"] == name):
+                need("S7", f"an M15 leg {'up' if up else 'down'} first, for an OTE this way")
+        if not any(all(v for _, v in c) for c in crit.values()):
+            window_name, at = next_window(now, symbol)
+            need("SECTION 5", f"{window_name} starts at {stamp(at)[-5:]} ET: a window where a model can form",
+                 when="time", time_et=stamp(at)[-5:])
+        out["missing"][name] = miss
+
     out["news_usd_high"] = news
     out["rules"] = RULES
     return clean(out, digits)
 
 
-def an(tf):
-    return "a" if tf.startswith("D") else "an"
-
-
-# ---------- Telegram alarms on a NO TRADE (main.py arms them from wait_for and checks them every 30 s) ----------
+# ---------- Telegram alarms: the levels the AI's NO TRADE waits for (set_alarms in main.py, checked every 30 s) ----------
 
 def ends(ms, tf):
     """True when a candle of `tf` (MT5 chart alignment: the day opens 17:00 ET) closes at `ms`."""
@@ -869,54 +799,47 @@ def ends(ms, tf):
 
 
 def due(items, m1, m5, since, now):
-    """The wait_for items that happened in (since, now]: a price traded beyond its level (the M1 highs / lows, the
-    forming candle included), a candle of its timeframe closed beyond it (judged on the M5 candle that ends that
-    candle), or its time came."""
+    """The alarms that happened in (since, now]: price traded beyond the level (the M1 highs / lows, the forming
+    candle included), a candle of the timeframe closed beyond it (judged on the M5 candle that ends that candle),
+    or the time came."""
     hi, lo = hl([b for b in m1 if b[0] + MIN > since])
     closes = [b for b in m5 if since < b[0] + 5 * MIN <= now]
     out = []
     for x in items:
-        kind, lvl = x["type"], x.get("level")
+        kind, lvl = x["when"], x.get("level")
         if kind == "time":
             hit = now >= x["at"]
-        elif kind.startswith("trade_"):
-            hit = (hi is not None and hi > lvl) if kind == "trade_above" else (lo is not None and lo < lvl)
+        elif kind.startswith("price_"):
+            hit = (hi is not None and hi > lvl) if kind == "price_above" else (lo is not None and lo < lvl)
         else:
-            hit = any(ends(b[0] + 5 * MIN, x["tf"]) and (b[4] > lvl if kind == "close_above" else b[4] < lvl)
+            hit = any(ends(b[0] + 5 * MIN, x["timeframe"]) and (b[4] > lvl if kind == "close_above" else b[4] < lvl)
                       for b in closes)
         if hit:
             out.append(x)
     return out
 
 
-def sq(x, digits):
-    """One alarm in Albanian, for Telegram."""
-    up = x["type"].endswith("above")
+def happened(x, digits):
+    """What an alarm saw, in Albanian."""
     lv = f"{x['level']:.{digits}f}" if x.get("level") is not None else ""
-    over = "mbi" if up else "nën"
-    return {
-        "TIME": lambda: f"filloi {x.get('name')} ({stamp(x['at'])[-5:]} ET)",
-        "M1": lambda: f"{x['tf']} mbylli {over} {lv} → bias-i {x['tf']} bëhet {'BULLISH' if up else 'BEARISH'}",
-        "S5": lambda: f"{x['tf']} mbylli {over} {lv} → BMS {'lart' if up else 'poshtë'} në {x['tf']}, swing point i ri "
-                      f"{'bullish' if up else 'bearish'}",
-        "S2": lambda: f"çmimi {'kaloi mbi' if up else 'ra nën'} {lv} ({x.get('name')}) → u mor "
-                      f"{'BSL' if up else 'SSL'}",
-        "S1": lambda: f"çmimi {'u ngjit mbi' if up else 'ra nën'} {lv} → {'premium' if up else 'discount'} i H4",
-        "RR": lambda: f"çmimi {'u ngjit mbi' if up else 'ra nën'} {lv} → {x['side']} arrin RR 1:2 (SL "
-                      f"{x['sl']:.{digits}f}, TP1 {x['tp1']:.{digits}f})",
-        "INV": lambda: f"{x['tf']} mbylli {over} {lv} → {x.get('name')} u thye: kjo ide anulohet",
-    }.get(x["check"], lambda: x.get("what", ""))()
+    return {"price_above": f"çmimi kaloi mbi {lv}", "price_below": f"çmimi ra nën {lv}",
+            "close_above": f"{x.get('timeframe')} mbylli mbi {lv}", "close_below": f"{x.get('timeframe')} mbylli nën {lv}",
+            "time": f"ora {x.get('time_et')} ET"}[x["when"]]
 
 
 def alarm_text(symbol, hits, bid, now, digits, left):
-    """The Telegram message of the alarms that went off together for one symbol."""
+    """The Telegram message of the alarms that went off together for one symbol: what happened and the note the
+    analysis gave it."""
     zones = [z for z in time_context(now)["kill_zones"] if z in TRADE_ZONES]
     name, _, wait = next_zone(now)
     later = f"{wait // 60}h{wait % 60:02d}m" if wait >= 60 else f"{wait} min"
     kz = "Kill Zone: " + ", ".join(zones) if zones else f"jashtë Kill Zone (e radhës: {name} pas {later})"
     tirana = datetime.fromtimestamp(now / 1000, ZoneInfo("Europe/Tirane")).strftime("%H:%M")
     word = {"XAUUSD": "xau", "BTCUSD": "btc"}.get(symbol.upper(), symbol.lower())
-    lines = [f"🔔 {symbol} · V11: ndodhi ajo që prisnim"] + [f"• {x['side']}: {sq(x, digits)}" for x in hits]
+    lines = [f"🔔 {symbol} · ndodhi ajo që priste analiza"]
+    for x in hits:
+        side = f"{x['side']} · " if x.get("side") in ("LONG", "SHORT") else ""
+        lines.append(f"• {side}{happened(x, digits)}" + (f" — {x['note']}" if x.get("note") else ""))
     lines.append((f"Bid {bid:.{digits}f} · " if bid else "") + f"{et(now):%H:%M} ET · {tirana} Tiranë · {kz}")
     if left:
         lines.append(f"Alarme të tjera në pritje: {left}")

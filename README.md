@@ -26,69 +26,74 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
     SWEEP/BREAK-et e fundit.
 
 ## V11 original në Claude dhe Gemini (lidhja `/raw/`)
-Lidhja `https://<domain>/raw/<MCP_SECRET>` ka tre tool-e, të gjitha vetëm për lexim:
+**Parimi:** boti është asistenti i kirurgut. Ai përgatit gjithë kontekstin dhe analizën me nivele të sakta, dhe
+tregon çfarë mungon. Kirurgu është AI-ja, Claude ose Gemini, dhe ai merr vendimin: TRADE ose NO TRADE, PDA-në,
+modelin, entry/SL/TP dhe alarmet.
+
+Lidhja `https://<domain>/raw/<MCP_SECRET>` ka katër tool-e:
 - `get_prices`: Bid, Ask, spread dhe ora (UTC, Tiranë, New York, MT5);
 - `get_market_data`: qirinjtë e çdo simboli të llogarisë, nga MN1 deri M1, të njëjtët si në MT5;
-- **`get_v11_data`**: ICT Sniper V11 i llogaritur nga serveri mbi qirinjtë live (`v11/`), në një JSON të vetëm
-  (~17 KB, rreth 2–4 sekonda).
+- **`get_v11_data`** (vetëm lexim): ICT Sniper V11 i matur nga serveri mbi qirinjtë live (`v11/`), në një JSON të
+  vetëm (~22 KB, rreth 2–4 sekonda);
+- **`set_alarms`**: alarmet në Telegram që vendos AI-ja.
 
-Serveri llogarit gjithçka që V11 e mat me numra:
-- **Ora dhe kontrollet:** ora ET, Kill Zones, makrot, Time Distortion dhe kontrollet D–I. ATH-ja merret nga e gjithë
-  historia mujore, dhe kontrollohen gap-et NDOG/NWOG dhe dita me range të madh.
-- **Struktura:** bias-i D1/H4/H1 me BOS/MSS, premium/discount dhe OTE.
+Çfarë mat serveri, pa vendosur asgjë:
+- **Ora dhe kontrollet:**
+  - ora ET, Kill Zones, makrot, Time Distortion dhe dritarja e radhës e modeleve;
+  - kontrollet D–I: ATH nga e gjithë historia mujore, gap-et NDOG/NWOG, dita me range të madh.
+- **Struktura:**
+  - bias-i D1/H4/H1 dhe M15/M5, me BOS/MSS;
+  - `structure_breaks`: mbyllja e saktë që e thyen strukturën në çdo TF;
+  - premium/discount dhe OTE.
 - **PDA-të sipas TF-ve:**
   - FVG nga trupat e qirinjve, me fill % dhe statusin V11;
   - inversion FVG, OB me CISD, breaker, mitigation, rejection dhe suspension block, BPR;
   - mosha dhe immediate rebalance.
-- **Swing point-et institucionale.**
+- **Swing point-et:** i fundit bullish dhe i fundit bearish në çdo TF, me ekstremin ku shkon SL-ja.
 - **Likuiditeti:**
   - PDH/PDL, PWH/PWL, Asian Range me SD, London/NY AM;
   - BSL/SSL, EQH/EQL, dhe çfarë është marrë sot;
   - RTH ORG.
 - **Sesioni:** Judas swing, referenca 6:30, opening ranges me First Presented FVG, Silver Bullet, Lunch Macro,
   PM inversion dhe profili i ditës.
-- **Modelet e hyrjes (SECTION 5):** 2022 Model, Turtle Soup (edhe Deferred), Silver Bullet, Venom, Anchor,
-  Opening Range dhe Model 2. Secili kontrollohet me kriteret e tij mbi të dhënat. Kur asnjë nuk plotësohet,
-  rezultati është "no entry model identified" dhe NO TRADE, siç e kërkon V11.
-- **Për LONG dhe SHORT:** checklist-i M1–M4 / S1–S7, arsyet e bllokimit, dhe Entry / SL / TP1–TP3 / RR.
-- **Çfarë presim (`wait_for`):**
-  - **Ana që lejon bias-i D1/H4.** Merr kushtet që i mungojnë:
-    - Kill Zone e radhës;
-    - një mbyllje M5 përtej swing-ut të fundit M5 (BMS);
-    - likuiditeti i kundërt më i afërt;
-    - vija 45%/55% e range-it H4;
-    - çmimi brenda PDA-së ku RR bëhet 1:2;
-    - kur mungon modeli, dritarja e radhës ku mund të formohet një model (Opening Range, Silver Bullet).
-
-    Ka edhe mbylljen që thyen PDA-në kryesore, që e anulon idenë.
-  - **Ana tjetër.** Merr vetëm mbylljen D1 që e kthen bias-in.
+- **Për LONG dhe SHORT:**
+  - `confirmations`: M1–M4 dhe S1–S7 të matura, ✓/✗ me arsyen;
+  - `model_criteria`: çfarë i mungon secilit model të SECTION 5;
+  - `missing`: çfarë mungon, me nivelin ose orën e saktë, gati për alarm.
 - **Lajmet:** lajmet USD me ndikim të lartë.
 
-Pragjet që V11 i lë të hapura janë shkruar te fusha `rules` e JSON-it.
+Pragjet që V11 i lë të hapura janë te fusha `rules`. Entry/SL/TP nuk i jep serveri: i ndërton AI-ja nga këto
+nivele të sakta.
 
-**Alarmi në Telegram pas një NO TRADE.** Kur të dyja anët janë të bllokuara, `get_v11_data` i kthen kushtet e
-`wait_for` në alarme për atë simbol. Analiza e radhës i zëvendëson, dhe një TRADE i fshin.
-- **Kontrolli:** serveri kontrollon çdo 30 sekonda:
-  - wick-et në M1 për nivelet e çmimit;
-  - mbylljet e qirinjve M5/M15/H1/H4/D1 (D1 mbyllet në 17:00 ET);
-  - orën e Kill Zone.
-- **Mesazhi:** sapo ndodh një kusht, vjen një mesazh në Telegram me:
-  - çfarë ndodhi;
+**Alarmi në Telegram pas një NO TRADE.**
+- **Kush e vendos:** AI-ja tregon "WHAT WE WAIT FOR" dhe thërret `set_alarms` me kushtet që zgjedh vetë. Për çdo
+  kusht jep llojin, nivelin, TF-në ose orën, anën dhe një shënim në shqip. Llojet janë:
+  - çmimi kalon mbi/nën një nivel;
+  - qiriu M5/M15/H1/H4/D1 mbyllet mbi/nën një nivel;
+  - një orë e caktuar ET.
+- **Kontrolli:** serveri vetëm i ndjek, çdo 30 sekonda:
+  - wick-et në M1;
+  - mbylljet e qirinjve (D1 mbyllet në 17:00 ET);
+  - orën.
+- **Mesazhi:** kur ndodh një kusht, vjen një mesazh në Telegram me:
+  - çfarë ndodhi dhe shënimin e AI-së;
   - Bid-in;
   - orën ET dhe të Tiranës;
   - Kill Zone-n;
   - "kthehu te Claude ose Gemini dhe shkruaj xau/btc".
-- **Kohëzgjatja:** çdo alarm bie vetëm një herë. Alarmet skadojnë në mbylljen ditore të radhës (17:10 ET) dhe
-  ruhen në `state.json`, kështu që mbijetojnë rinisjet.
+- **Kohëzgjatja:** çdo alarm bie një herë. Alarmet skadojnë te mbyllja ditore e radhës (17:10 ET) dhe ruhen në
+  `state.json`, kështu që mbijetojnë rinisjet.
+- **Ndryshimi dhe fshirja:** thirrja e radhës i zëvendëson, dhe `set_alarms` me listë bosh i fshin (pas një TRADE).
 - **Konfigurimi:** përdoren të njëjtat `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID`.
-- **Leja në Claude:** meqë vendos alarme, `get_v11_data` nuk është më tool vetëm për lexim. Claude mund të kërkojë
-  leje një herë: zgjidh "Always allow".
+- **Leja në Claude:** `set_alarms` shkruan, prandaj Claude mund të kërkojë leje një herë. Zgjidh "Always allow".
 
-AI-ja nuk i llogarit më vetë nga qirinjtë, por i merr gati dhe vetëm gjykon. Skill-i **`skill/v11-original`** është
-teksti origjinal i V11, i pandryshuar. Në krye ka vetëm një bllok të shkurtër:
+Skill-i **`skill/v11-original`** është teksti origjinal i V11, i pandryshuar. Në krye ka vetëm një bllok të shkurtër:
 - kur shkruan "xau" ose "btc", thërret `get_v11_data` një herë;
 - çdo fushë e JSON-it lidhet me hapin ose seksionin e V11;
-- vetëm nëse ajo thirrje dështon, kthehet te qirinjtë (`get_market_data`).
+- vendimi dhe entry/SL/TP janë të AI-së;
+- NO TRADE: "WHAT WE WAIT FOR" dhe `set_alarms`;
+- TRADE: `set_alarms` me listë bosh;
+- vetëm nëse thirrja dështon, kthehet te qirinjtë (`get_market_data`).
 
 Si ta përdorësh:
 1. **Claude:** ngarko `v11-original.zip` te Skills, dhe zëvendëso versionin e vjetër. Si konektor përdor lidhjen
@@ -101,7 +106,7 @@ Boti është ndalur me `config.yaml`: `hybrid.enabled: false`, dhe `trading.enab
 - nuk kërkon kandidatë dhe nuk zgjon Claude-in;
 - nuk dërgon mesazhe në Telegram dhe nuk dërgon raportin e së hënës;
 - tool-et e tij (`get_sniper_context`, `send_telegram`, `bot_status`) u hoqën nga lidhja raw;
-  `get_v11_data` nuk e ndez botin: llogarit vetëm kur e thërret AI-ja.
+  `get_v11_data` dhe `set_alarms` nuk e ndezin botin: punojnë vetëm kur i thërret AI-ja.
 
 Kodi mbetet në repo, me gjithë historinë në git, nëse do t'i rikthehesh:
 - `core/`, `strategy/`, `live/`, `backtest/`;

@@ -1,42 +1,47 @@
 ---
 name: v11-original
-description: ICT Sniper Analysis V11 (original) for XAUUSD and BTCUSD, computed live by the IC Markets connector (get_v11_data). Use when the user writes xau or btc (or gold, bitcoin, XAUUSD, BTCUSD) to get a sniper setup.
+description: ICT Sniper Analysis V11 (original) for XAUUSD and BTCUSD on live IC Markets data that the connector measures (get_v11_data); the analysis and the decision are yours. Use when the user writes xau or btc (or gold, bitcoin, XAUUSD, BTCUSD) to get a sniper setup.
 ---
 
 # LIVE DATA — the only addition to the original V11 below
 
 The original V11 is written for 6 MT5 screenshots. Here the server of the IC Markets connector (its raw-data link)
-reads the live candles and computes V11 itself: one call returns every element the protocol needs, ready to use,
-and after a NO TRADE it arms Telegram alarms for what the setup is waiting for. Everything after this section is the
-original V11, unchanged.
+reads the live candles and measures V11 for you: one call returns every element the protocol needs, with exact
+levels, so you compute nothing. The server decides nothing: you are the analyst. The PDA you work from, the entry
+model, TRADE / NO TRADE and entry / SL / TP are your decision. Everything after this section is the original V11,
+unchanged.
 
 - Trigger: the user writes "xau" (gold → XAUUSD) or "btc" (bitcoin → BTCUSD). Start at once, without asking.
-- The 6 screenshots = ONE call: get_v11_data(symbol). Its JSON is V11 computed from the closed IC Markets candles of
-  D1 / H4 / H1 / M15 / M5 / M1 (Bid prices, ET times). Use its numbers as they are: do not call get_market_data to
-  derive them again, do not recompute, round or invent a level.
+- The 6 screenshots = ONE call: get_v11_data(symbol). Its JSON is V11 measured on the closed IC Markets candles of
+  D1 / H4 / H1 / M15 / M5 / M1 (Bid prices, ET times). Take its numbers as they are: do not call get_market_data to
+  measure them again, do not round or invent a level.
 - Where each V11 item is in the JSON:
-  - STEP 0 → time.et (ET); user_time_v0 is not needed. Kill Zones, macros, Silver Bullet window → time.
+  - STEP 0 → time.et (ET); user_time_v0 is not needed. Kill Zones, macros, the Silver Bullet window and the next
+    model window → time.
   - CHECK A → instrument. CHECK B / C → checks.B_C_candles (a timeframe with candles = ✓). CHECK D and CHECK E
     are already applied (closed candles only, PDAs up to 60 days). CHECK F → checks.F_time_distortion.
     CHECK G → checks.G_gap_risk. CHECK H → checks.H_ath. CHECK I → checks.I_large_range_day.
-  - SECTION 1 → htf_bias. SECTION 2 → premium_discount (H4 for S1). OTE → ote.
+  - SECTION 1 → htf_bias (ltf_bias for the BMS on M15 / M5). structure_breaks → the exact close that breaks the
+    structure next on each timeframe. SECTION 2 → premium_discount. OTE → ote.
   - SECTION 3 → pda_arrays: rank = the STEP 2 priority (1 = breaker), fill% and status = the FVG fill check,
     age_days, confidence, immediate_rebalance.
-  - SECTION 4 → swing_points. SECTION 5 → checklist.LONG / SHORT .entry_models: the SECTION 5 models whose criteria
-    the data meets (empty = NOT IDENTIFIED); their details in entry_models and sessions (Judas swing, 6:30 AM
-    reference, opening ranges with the First Presented FVG, Silver Bullet, Lunch Macro, PM inversion levels, day
-    profile).
-    Liquidity → liquidity and rth_opening_range_gaps.
-  - SECTION 6 → every element that is null or empty in the JSON.
-  - SECTION 7 → checklist: the ✓ / ✗ are computed; keep them, and change one only when the JSON itself shows it is
-    wrong, saying why. SECTION 8 → checklist.LONG / SHORT .blocking: anything listed there = NO TRADE.
-  - SECTION 9 → candidates: entry, sl, tp1-tp3, rr_tp1. RR below 1:2 → NO TRADE.
-  - NO TRADE → end SECTION 8 with WHAT WE WAIT FOR: every item of wait_for.LONG and wait_for.SHORT in plain words,
-    with its level, timeframe and the check it fixes (INV = the close that cancels that idea). Then the alarm line:
-    alarm.armed → "Telegram alarm on until <alarm.until>: a message comes as soon as one of these happens; then
-    write xau / btc again." alarm.telegram false → say Telegram is not set up on the server; not armed → alarm.reason.
-  - news_usd_high → high-impact USD news in ET; name it in SECTION 8 when it is near.
-  - rules → how each element was measured.
+  - SECTION 4 → swing_points: the latest bullish and the latest bearish swing point of every timeframe (extreme =
+    the wick an SL goes beyond).
+  - SECTION 5 → model_criteria: what each model still lacks, per direction; details in entry_models and sessions
+    (Judas swing, 6:30 AM reference, opening ranges with the First Presented FVG, Silver Bullet, Lunch Macro, PM
+    inversion levels, day profile). You choose the model, or NOT IDENTIFIED.
+  - Liquidity → liquidity and rth_opening_range_gaps. SECTION 6 → every element that is null or empty in the JSON.
+  - SECTION 7 → confirmations: M1-M4 and S1-S7 measured per direction, with their basis. M2 and S6 are measured
+    without a chosen PDA: confirm them against the PDA you choose (SECTION 4: a swing point valid for that PDA's
+    timeframe or one below).
+  - SECTIONS 8 and 9 are yours: the decision, and entry / SL / TP / RR built from the exact levels in the JSON
+    (entry at a PDA level, SL beyond a swing point's extreme, TPs at the listed liquidity, FVGs or 50% EQ).
+  - news_usd_high → high-impact USD news in ET. rules → how each element was measured.
+- NO TRADE → end SECTION 8 with WHAT WE WAIT FOR: per direction, what is missing for a trade, with exact levels and
+  times (missing lists them ready: keep, drop or add as you judge), and what would cancel the idea. Then call
+  set_alarms(symbol, alarms) with the ones you choose, each {when, level, timeframe, time_et, side, note}; the note
+  is the Telegram message, short, in the user's language. Say what set_alarms answered (until when, Telegram on).
+- TRADE → call set_alarms(symbol, []) to clear the alarms of an earlier NO TRADE.
 - Only if get_v11_data fails: get_prices, then get_market_data(symbol, "D1,H4", 60), ("H1,M15", 96), ("M5", 288)
   and ("M1", 120), all with time_zone "new_york" (the candle marked * is still forming: CHECK D), and analyse them.
 - Prices are Bid, as on the MT5 chart; never search the web for prices. "Observable across the 6 screenshots" in
