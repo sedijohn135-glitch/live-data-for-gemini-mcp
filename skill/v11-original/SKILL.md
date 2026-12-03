@@ -1,6 +1,6 @@
 ---
 name: v11-original
-description: ICT Sniper Analysis V11 (original) for XAUUSD and BTCUSD on live IC Markets data that the connector measures (get_v11_data); the analysis and the decision are yours. Use when the user writes xau or btc (or gold, bitcoin, XAUUSD, BTCUSD) to get a sniper setup.
+description: ICT Sniper Analysis V11 (original) for XAUUSD and BTCUSD on live IC Markets data that the connector measures (get_v11_data); the analysis and the decision are yours. Use when the user writes xau or btc (or gold, bitcoin, XAUUSD, BTCUSD), or pastes a V11 alarm from Telegram, to get a sniper setup.
 ---
 
 # LIVE DATA — the only addition to the original V11 below
@@ -42,6 +42,10 @@ unchanged.
   set_alarms(symbol, alarms) with the ones you choose, each {when, level, timeframe, time_et, side, note}; the note
   is the Telegram message, short, in the user's language. Say what set_alarms answered (until when, Telegram on).
 - TRADE → call set_alarms(symbol, []) to clear the alarms of an earlier NO TRADE.
+- A pasted Telegram alarm (a message that starts with "🔔 ALARMI V11"): the user is back because something an
+  earlier analysis waited for happened. Run the full protocol for its symbol with a fresh get_v11_data. Open
+  SECTION 8 by saying whether what the alarm reported still holds in the current data (its level, side and time
+  against time.et and the levels now), then decide as always. An alarm hours old is context only.
 - Only if get_v11_data fails: get_prices, then get_market_data(symbol, "D1,H4", 60), ("H1,M15", 96), ("M5", 288)
   and ("M1", 120), all with time_zone "new_york" (the candle marked * is still forming: CHECK D), and analyse them.
 - Prices are Bid, as on the MT5 chart; never search the web for prices. "Observable across the 6 screenshots" in

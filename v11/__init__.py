@@ -828,22 +828,24 @@ def happened(x, digits):
 
 
 def alarm_text(symbol, hits, bid, now, digits, left):
-    """The Telegram message of the alarms that went off together for one symbol: what happened and the note the
-    analysis gave it."""
+    """The Telegram message of the alarms that went off together for one symbol, written to be copied as it is into
+    Claude / Gemini: the symbol and its trigger word first, then what happened with the note the analysis gave it,
+    the date and time, the Bid and the Kill Zone."""
     zones = [z for z in time_context(now)["kill_zones"] if z in TRADE_ZONES]
     name, _, wait = next_zone(now)
     later = f"{wait // 60}h{wait % 60:02d}m" if wait >= 60 else f"{wait} min"
     kz = "Kill Zone: " + ", ".join(zones) if zones else f"jashtë Kill Zone (e radhës: {name} pas {later})"
     tirana = datetime.fromtimestamp(now / 1000, ZoneInfo("Europe/Tirane")).strftime("%H:%M")
     word = {"XAUUSD": "xau", "BTCUSD": "btc"}.get(symbol.upper(), symbol.lower())
-    lines = [f"🔔 {symbol} · ndodhi ajo që priste analiza"]
+    lines = [f"🔔 ALARMI V11 · {symbol} ({word}) · {stamp(now)} ET",
+             "Ndodhi ajo që priste analiza e fundit:"]
     for x in hits:
         side = f"{x['side']} · " if x.get("side") in ("LONG", "SHORT") else ""
         lines.append(f"• {side}{happened(x, digits)}" + (f" — {x['note']}" if x.get("note") else ""))
-    lines.append((f"Bid {bid:.{digits}f} · " if bid else "") + f"{et(now):%H:%M} ET · {tirana} Tiranë · {kz}")
+    lines.append((f"Bid {bid:.{digits}f} · " if bid else "") + f"{tirana} Tiranë · {kz}")
     if left:
         lines.append(f"Alarme të tjera në pritje: {left}")
-    lines.append(f"Kthehu te Claude ose Gemini dhe shkruaj {word}.")
+    lines.append("👉 Kopjoje gjithë këtë mesazh dhe dërgoja Claude-it ose Gemini-t.")
     return "\n".join(lines)
 
 

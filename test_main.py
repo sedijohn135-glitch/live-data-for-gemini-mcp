@@ -574,8 +574,8 @@ async def check_v11_alarms():
     main.state["v11_alarms"]["XAUUSD"]["checked"] = now - 120_000  # the wick above 2650.5 came after the arming
     await main.v11_alarm_step(now)
     assert len(sent) == n + 1, sent[n:]
-    for part in ("🔔 XAUUSD · ndodhi ajo që priste analiza", "• SHORT · çmimi kaloi mbi 2650.50 — BSL u mor: shiko SHORT",
-                 "Bid 2650.12", "Alarme të tjera në pritje: 1", "shkruaj xau."):
+    for part in ("🔔 ALARMI V11 · XAUUSD (xau) · ", "• SHORT · çmimi kaloi mbi 2650.50 — BSL u mor: shiko SHORT",
+                 "Bid 2650.12", "Alarme të tjera në pritje: 1", "👉 Kopjoje gjithë këtë mesazh"):
         assert part in sent[-1], (part, sent[-1])
     await main.v11_alarm_step(now + 30_000)
     assert len(sent) == n + 1  # once

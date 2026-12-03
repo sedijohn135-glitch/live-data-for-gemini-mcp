@@ -167,10 +167,13 @@ def check_alarms():
     hits = [dict(items[2], level=3754.34, note="BMS poshtë: kthehu për SHORT"), dict(items[3], level=3704.69),
             dict(items[4])]
     text = v11.alarm_text("XAUUSD", hits, 3752.1, at(1025), 2, 1)
-    for part in ("🔔 XAUUSD · ndodhi ajo që priste analiza", "• SHORT · M15 mbylli nën 3754.34 — BMS poshtë: kthehu për SHORT",
+    lines = text.split("\n")  # copied as it is into Claude / Gemini: the trigger first, the copy hint last
+    assert lines[0] == "🔔 ALARMI V11 · XAUUSD (xau) · Thu 12-03 17:05 ET" and lines[1].startswith("Ndodhi"), lines
+    assert lines[-1] == "👉 Kopjoje gjithë këtë mesazh dhe dërgoja Claude-it ose Gemini-t.", lines
+    for part in ("• SHORT · M15 mbylli nën 3754.34 — BMS poshtë: kthehu për SHORT",
                  "• LONG · D1 mbylli mbi 3704.69 — D1 turns bullish", "• ora 13:30 ET — PM OR",
-                 "Bid 3752.10 · 17:05 ET · 23:05 Tiranë", "jashtë Kill Zone (e radhës: London Opening Range pas 8h25m)",
-                 "Alarme të tjera në pritje: 1", "shkruaj xau."):
+                 "Bid 3752.10 · 23:05 Tiranë", "jashtë Kill Zone (e radhës: London Opening Range pas 8h25m)",
+                 "Alarme të tjera në pritje: 1"):
         assert part in text, (part, text)
 
 

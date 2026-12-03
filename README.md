@@ -75,12 +75,17 @@ nivele të sakta.
   - wick-et në M1;
   - mbylljet e qirinjve (D1 mbyllet në 17:00 ET);
   - orën.
-- **Mesazhi:** kur ndodh një kusht, vjen një mesazh në Telegram me:
-  - çfarë ndodhi dhe shënimin e AI-së;
-  - Bid-in;
-  - orën ET dhe të Tiranës;
-  - Kill Zone-n;
-  - "kthehu te Claude ose Gemini dhe shkruaj xau/btc".
+- **Mesazhi:** kur ndodh një kusht, vjen një mesazh në Telegram, i shkruar që të kopjohet i tëri:
+  - **Fillimi:** "🔔 ALARMI V11 · XAUUSD (xau)", me datën dhe orën ET.
+  - **Përmbajtja:**
+    - çfarë ndodhi dhe shënimi i AI-së;
+    - Bid-i;
+    - ora e Tiranës;
+    - Kill Zone-n.
+  - **Fundi:** "Kopjoje gjithë këtë mesazh dhe dërgoja Claude-it ose Gemini-t".
+
+  Kur e ngjit te Claude ose Gemini, skill-i e njeh si alarm dhe nis analizën e re për atë simbol. Fillimisht thotë
+  nëse ajo që raportoi alarmi vlen ende, pastaj vendos.
 - **Kohëzgjatja:** çdo alarm bie një herë. Alarmet skadojnë te mbyllja ditore e radhës (17:10 ET) dhe ruhen në
   `state.json`, kështu që mbijetojnë rinisjet.
 - **Ndryshimi dhe fshirja:** thirrja e radhës i zëvendëson, dhe `set_alarms` me listë bosh i fshin (pas një TRADE).
