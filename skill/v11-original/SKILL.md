@@ -1,6 +1,6 @@
 ---
 name: v11-original
-description: ICT Sniper Analysis V11 (original) for XAUUSD and BTCUSD on live IC Markets data. Use when the user writes "xau" or "btc" (or gold, bitcoin, XAUUSD, BTCUSD) to get a sniper setup.
+description: ICT Sniper Analysis V11 (original) for XAUUSD and BTCUSD on live IC Markets data. Use when the user writes xau or btc (or gold, bitcoin, XAUUSD, BTCUSD) to get a sniper setup.
 ---
 
 # LIVE DATA — the only addition to the original V11 below
