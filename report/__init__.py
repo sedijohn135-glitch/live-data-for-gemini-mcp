@@ -292,3 +292,63 @@ def write_hypotheses(rep):
         "#111;color:#eee}th{background:#222}td,th{border-color:#333}}</style>"
         + markdown.markdown("\n".join(md), extensions=["tables"]) + "</html>")
     return out / "REPORT.md"
+
+
+def write_calendar(rep):
+    """v1.1-cal and H1a-H4 -> report/out/v1.1-cal/REPORT.md and report.html."""
+    out = OUT / "v1.1-cal"
+    out.mkdir(parents=True, exist_ok=True)
+    pick, d = rep["selected"], rep["data"]
+    ex = rep["news_exclusion_is"]
+    md = ["# v1.1-cal dhe hipotezat H1a–H4\n",
+          f"{rep['m1']:,} qirinj M1 XAUUSD (cTrader, Bid). In-sample {d['in_sample'][0]} → {d['in_sample'][1]} "
+          f"({d['days_is']} ditë tregtimi; pjesa nga 2024-12 ishte parë tashmë). Out-of-sample {d['out_of_sample'][0]} → "
+          f"{d['out_of_sample'][1]} ({d['days_oos']} ditë), i paparë deri tani.\n",
+          "## Kalendari i lajmeve (TASK_bot §3.10)",
+          f"`backtest/usd_high_news_2020-2026.csv`: {rep['news_events']} lajme USD me impakt të lartë (ForexFactory, "
+          "ora MT5 = ora e New York-ut + 7). **v1.1-cal** = v1.1 me këtë kalendar: pa mbushje ±30 min nga çdo lajm, si "
+          "live.\n",
+          table(["përjashtimi i lajmeve (in-sample)", "mbushje të hequra"],
+                [["orët fikse 15:15 / 15:30 / 17:00 çdo ditë pune (para)", ex["fixed times"]],
+                 ["kalendari i vërtetë (v1.1-cal)", ex["calendar"]]]), "",
+          "## Hipotezat (secila veçmas mbi v1.1-cal, pa tuning)",
+          "- **H1a wick**: qiriri M5 që merr pool-in mbyllet përsëri brenda nivelit; përndryshe s'ka sweep.",
+          "- **H1b Type 7 / TBS**: qiriri M5 që merr pool-in mbyllet përtej nivelit, dhe qiriri M5 pasues mbyllet përsëri "
+          "brenda; sweep-i nis atëherë.",
+          "- **H2 pa mur**: në momentin e urdhrit s'ka FVG H1/H4 të pambushur (asnjë qiri s'ka hyrë në të) në drejtim të "
+          "kundërt mes hyrjes dhe TP-së.",
+          "- **H3 bias CRT ditor**: dje çmimi kaloi nën low-in e pardjeshëm → mbyllje mbi të = vetëm BUY sot, poshtë tij = "
+          "vetëm SELL; pasqyra për high-in. Kur bien ndesh ose mungojnë, pa filtër.",
+          "- **H4 First Presented FVG**: në 08:30–09:00, 14:00–14:30, 20:30–21:00 MT5, FVG-ja e parë M1 me të tre qirinjtë "
+          "brenda dritares; tregtohet vetëm kur një pool (cilido) u mor në 60 minutat para qiririt të saj të parë dhe qiriri "
+          "i mesëm ka trup ≥ 2×ATR10 M1. Drejtimi = i FVG-së. Hyrja, SL, TP dhe afati si te v1.1.\n",
+          "## Rregulli i vendimit", rep["rule"], "", "## In-sample",
+          table(HEAD, [row_of(n, m) for n, m in rep["in_sample"].items()]), "", "Si mbaruan urdhrat (in-sample):\n"]
+    keys = sorted({k for m in rep["in_sample"].values() for k in m["statuses"]})
+    md += [table(["", *rep["in_sample"]], [[k, *(m["statuses"].get(k, 0) for m in rep["in_sample"].values())] for k in keys]), "",
+           "H4: si përfunduan dritaret (7 vite):\n",
+           table(["", "sa"], sorted(rep["h4_windows"].items(), key=lambda kv: -kv[1])), "",
+           f"**Fitoi rregulli:** `{pick}`.\n", "## Out-of-sample 2020–2022 (vetëm fituesi, një herë)",
+           table(HEAD, [row_of(pick, rep["oos"])]), "", "### Porta për Phase 2",
+           table(["kushti", "vlera", "duhet", "kaloi"], [[n, v, need, "PO" if ok else "JO"] for n, v, need, ok in rep["gate"]]),
+           "", f"**Porta: {'KALOI' if all(x[3] for x in rep['gate']) else 'NUK KALOI'}.**\n",
+           "## Vetëm info, in-sample: v1.1-cal sipas orës së mbushjes (MT5)",
+           table(["", "trades", "win %", "expectancy R", "total R"],
+                 [[k, *(rep["info_spans"].get(k, {}).get(c, 0) for c in ("trades", "win%", "expectancy", "total_R"))]
+                  for k in ("14:00–14:30", "15:00–15:30", "16:00–16:30", "15:30–18:00")]), "",
+           "## Vetëm info, in-sample: mbushjet ±30 min nga lajmet e vërteta, po të mos përjashtoheshin",
+           table(["", "trades", "win %", "expectancy R", "total R"],
+                 [[k, v["trades"], v["win%"], v["expectancy"], v["total_R"]] for k, v in rep["info_news"].items()]), ""]
+    notes = Path(__file__).parent / "notes_calendar.md"
+    if notes.exists():
+        md.append(notes.read_text())
+    (out / "REPORT.md").write_text("\n".join(md) + "\n")
+    (out / "results.json").write_text(json.dumps(rep, indent=1, default=str))
+    (out / "report.html").write_text(
+        "<!doctype html><html lang='sq'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>v1.1-cal</title><style>body{font:15px/1.5 system-ui,sans-serif;max-width:1000px;margin:auto;padding:16px;"
+        "color:#111;background:#fff}table{border-collapse:collapse;display:block;overflow-x:auto;font-size:13px}td,th{border:1px "
+        "solid #ddd;padding:4px 8px;text-align:right}th{background:#f3f4f6}@media(prefers-color-scheme:dark){body{background:"
+        "#111;color:#eee}th{background:#222}td,th{border-color:#333}}</style>"
+        + markdown.markdown("\n".join(md), extensions=["tables"]) + "</html>")
+    return out / "REPORT.md"

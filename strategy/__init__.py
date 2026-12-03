@@ -33,6 +33,10 @@ class Params:
     news: str = "tag"  # fills within 30 min of the US data times {tag, exclude}
     first_test_tf: str = "M1"  # v1.1: M5 = the first test judged on closed M5 candles
     leg_half: bool = False  # H5: BUY only when the FVG bottom is <= 50% of the leg X -> highest high (SELL mirror)
+    sweep_type: str = "any"  # H1a "wick": the breaching M5 closes back inside the level; H1b "tbs": it closes
+    #                          beyond and the next M5 closes back inside (the sweep starts then)
+    no_wall: bool = False  # H2: no untouched opposite H1/H4 FVG between the entry and the TP
+    crt_bias: bool = False  # H3: yesterday's CRT of the day before's low / high decides BUY-only / SELL-only
     bid_levels: bool = False  # v1.1: True = every level in Bid for both sides, MT5 prices = BUY entry + spread,
     #                           SELL SL / TP + spread (v1: a BUY limit filled on the Ask at the Bid-level entry)
     spread: float = 0.15  # Ask = Bid + spread
@@ -117,9 +121,51 @@ def pool_events(days, m15):
     return out, index, starts
 
 
-def detect(m5, m15, h1, p=Params(), spread=None, stats=None, trace=None):
+def limit_levels(buy, zlo, zhi, far, a, spread, p):
+    """v1 entry / SL / risk of a limit at an FVG zone: (entry, stop, risk), or why there is none. far = the level
+    the SL goes beyond (the FVG far edge, or X)."""
+    sgn = 1 if buy else -1
+    entry = zhi - p.e * a if buy else zlo + p.e * a  # the near edge; e > 0 = deeper into the zone
+    stop = far - sgn * (spread + 0.25 * a)
+    risk = (entry - stop) * sgn
+    if risk <= 0:
+        return "SL not beyond the entry"
+    if risk > p.sl_max * a:
+        return "SL too far"
+    if risk < 0.3 * a:
+        return "SL too close"
+    return entry, stop, risk
+
+
+def htf_gaps(h1):
+    """H1 and H4 (MT5-aligned, from H1) wick FVGs: (c3 close ms, side, lo, hi), oldest first."""
+    h4 = [(core.ny_ms(k), *rest) for k, *rest in core.aggregate(h1, "H4")]
+    out = []
+    for bars, minutes in ((h1, 60), (h4, 240)):
+        for k in range(2, len(bars)):
+            if g := core.fvg_at(bars, k):
+                out.append((bars[k][0] + minutes * MIN, *g))
+    return sorted(out)
+
+
+def crt_side(prev, before, prev_close):
+    """H3: yesterday (prev) against the day before (before), as (high, low): took its low and closed above it ->
+    BUY, closed below it -> SELL; took its high and closed below -> SELL, above -> BUY. None when the two disagree or
+    nothing was taken."""
+    votes = set()
+    if prev_close is None:
+        return None
+    if prev[1] < before[1] and prev_close != before[1]:
+        votes.add("BUY" if prev_close > before[1] else "SELL")
+    if prev[0] > before[0] and prev_close != before[0]:
+        votes.add("SELL" if prev_close < before[0] else "BUY")
+    return votes.pop() if len(votes) == 1 else None
+
+
+def detect(m5, m15, h1, p=Params(), spread=None, stats=None, trace=None, taken_log=None):
     """Closed M5 / M15 / H1 candles -> the orders strategy v1 places, oldest first. spread: the live spread (default
-    p.spread). stats: a Counter of how each sweep ended; trace: a list that gets every ended sweep."""
+    p.spread). stats: a Counter of how each sweep ended; trace: a list that gets every ended sweep; taken_log: a
+    list that gets every pool taken, as (M5 candle open ms, side, name, level)."""
     spread = p.spread if spread is None else spread
     stats = Counter() if stats is None else stats
     n = len(m5)
@@ -139,6 +185,11 @@ def detect(m5, m15, h1, p=Params(), spread=None, stats=None, trace=None):
             gaps.append((tf_bars[k][0] + TF_MS[p.fvg_tf], *g, tf_bars[k - 2][0]))
     gap_t = [g[0] for g in gaps]
     m15_end = [b[0] + 15 * MIN for b in m15]
+    walls = htf_gaps(h1) if p.no_wall else []
+    closes = {}  # MT5 day -> its last H1 close (H3)
+    for b in h1:
+        closes[core.bucket(b[0], "D1")] = b[4]
+    pending = {}  # H1b: a breach that closed beyond, waiting for the next close
 
     pools = {"BSL": [], "SSL": []}  # heaps: BSL lowest first, SSL highest first
     m5_swings = {1: [], -1: []}  # untaken confirmed M5 swings for EQH / EQL: heaps like the pools
@@ -174,16 +225,11 @@ def detect(m5, m15, h1, p=Params(), spread=None, stats=None, trace=None):
             mid = (s["x"] + (max(b[2] for b in leg) if buy else min(b[3] for b in leg))) / 2
             if (zlo > mid) if buy else (zhi < mid):
                 return "FVG not in discount" if buy else "FVG not in premium"
-        entry = zhi - p.e * a if buy else zlo + p.e * a  # the near edge; e > 0 = deeper into the zone
         far = (zlo if buy else zhi) if p.sl_mode == "fvg" else s["x"]
-        stop = far - sgn * (spread + 0.25 * a)
-        risk = (entry - stop) * sgn
-        if risk <= 0:
-            return "SL not beyond the entry"
-        if risk > p.sl_max * a:
-            return "SL too far"
-        if risk < 0.3 * a:
-            return "SL too close"
+        levels = limit_levels(buy, zlo, zhi, far, a, spread, p)
+        if isinstance(levels, str):
+            return levels
+        entry, stop, risk = levels
         tp1 = None
         if p.exit == "A":
             tp = entry + sgn * 2 * risk
@@ -194,6 +240,20 @@ def detect(m5, m15, h1, p=Params(), spread=None, stats=None, trace=None):
             if not heap or (heap[0][2]["p"] - entry) * sgn < 1.5 * risk:
                 return "no opposing pool at 1.5R"
             tp = heap[0][2]["p"]
+        if p.no_wall:  # H2: an untouched opposite H1/H4 FVG between the entry and the TP is a wall
+            lo_, hi_ = min(entry, tp), max(entry, tp)
+            for c3, side, glo, ghi in walls[:bisect.bisect_right(walls, (t + 5 * MIN, 9))]:
+                if side == sgn or glo >= hi_ or ghi <= lo_:
+                    continue
+                k0 = bisect.bisect_left(t5, c3)  # untouched from its third candle's close to now
+                if all(m5[x][2] <= glo for x in range(k0, j + 1)) if buy else all(m5[x][3] >= ghi for x in range(k0, j + 1)):
+                    return "wall: opposite H1/H4 FVG before the TP"
+        d0 = day_of(t)
+        if p.crt_bias and d0 is not None and d0 >= 2:  # H3: the daily CRT of yesterday
+            prev, before = days[d0 - 1], days[d0 - 2]
+            want = crt_side(prev[1:3], before[1:3], closes.get(prev[0]))
+            if want and want != s["side"]:
+                return "against the CRT bias"
         bias, dol, d = "UNCLEAR", False, day_of(t)
         if d:  # the Judas / midnight-open bias of the day, from the M15 candles closed by now
             pdh, pdl = days[d - 1][1], days[d - 1][2]
@@ -245,9 +305,27 @@ def detect(m5, m15, h1, p=Params(), spread=None, stats=None, trace=None):
                 pool = heapq.heappop(heap)[2]
                 if pool["until"] > t:
                     taken[side].append(pool)
+                    if taken_log is not None:
+                        taken_log.append((t, side, pool["name"], pool["p"]))
+        for trade, (j0, waiting) in list(pending.items()):  # H1b: the candle after a breach closed back inside?
+            del pending[trade]
+            back = [x for x in waiting if (c > x["p"] if trade == "BUY" else c < x["p"])]
+            if back and sweeps[trade] is None:
+                sweeps[trade] = {"side": trade, "pools": back, "breach": j0, "xj": j0, "state": "wait",
+                                 "x": m5[j0][3] if trade == "BUY" else m5[j0][2]}
         for side, trade in (("SSL", "BUY"), ("BSL", "SELL")):
-            if not taken[side]:
+            got = taken[side]
+            inside = [x for x in got if (c > x["p"] if side == "SSL" else c < x["p"])]  # closed back inside
+            if p.sweep_type == "wick":
+                got = inside
+            elif p.sweep_type == "tbs":
+                beyond = [x for x in got if x not in inside]
+                if beyond and sweeps[trade] is None:
+                    pending[trade] = (j, beyond)
+                got = []
+            if not got:
                 continue
+            taken[side] = got
             s = sweeps[trade]
             if s is None:
                 sweeps[trade] = {"side": trade, "pools": taken[side], "breach": j, "x": lo if trade == "BUY" else hi,
@@ -303,4 +381,64 @@ def detect(m5, m15, h1, p=Params(), spread=None, stats=None, trace=None):
                                   "breach_t": t5[s["breach"]], "x": s["x"], "x_t": t5[s["xj"]],
                                   "choch_t": t5[s["choch"]] if "choch" in s else None})
 
+    return orders
+
+
+FP_WINDOWS = ((510, 540), (840, 870), (1230, 1260))  # MT5 minutes: London OR 08:30-09, NY OR 14-14:30, PM OR 20:30-21
+
+
+def first_presented(m1, m15, h1, taken, p=Params(), spread=None, stats=None):
+    """H4 First Presented FVG: in each London OR 08:30-09:00, NY OR 14:00-14:30 and PM OR 20:30-21:00 (MT5), the
+    first M1 FVG whose three candles are inside the window. It is traded only when a pool was taken (any side; an M5
+    candle of detect's taken_log) in the 60 minutes before its first candle, and its middle candle's body is >= 2 x
+    ATR10(M1) of the candles before; the direction is the FVG's. Entry, SL, TP and expiry as v1.1 (limit_levels)."""
+    spread = p.spread if spread is None else spread
+    stats = Counter() if stats is None else stats
+    t1 = [b[0] for b in m1]
+    taken = sorted(taken)
+    taken_t = [x[0] for x in taken]
+    found = []
+    for d, *_ in trading_days(h1):
+        for a_min, b_min in FP_WINDOWS:
+            start, end = core.ny_ms(d + timedelta(minutes=a_min)), core.ny_ms(d + timedelta(minutes=b_min))
+            k = bisect.bisect_left(t1, start) + 2
+            while k < len(t1) and t1[k] < end:
+                if t1[k - 2] >= start and (g := core.fvg_at(m1, k)):
+                    found.append((k, g))
+                    break
+                k += 1
+    a15 = core.atr_known([(m1[k][0] + MIN,) for k, _ in found], m15)  # ATR14(M15) known when its third candle closed
+    orders = []
+    for (k, (side, zlo, zhi)), a in zip(found, a15):
+        c1, mid = m1[k - 2], m1[k - 1]
+        x0, x1 = bisect.bisect_left(taken_t, c1[0] - 60 * MIN), bisect.bisect_left(taken_t, c1[0])
+        atr10 = core.atr(m1, 10, k - 1)
+        buy, sgn = side > 0, side
+        if x0 == x1:
+            stats["no pool taken in the 60 min before"] += 1
+            continue
+        if not atr10 or abs(mid[4] - mid[1]) < 2 * atr10:
+            stats["middle candle body < 2 ATR10(M1)"] += 1
+            continue
+        if not a:
+            stats["no ATR"] += 1
+            continue
+        if zlo <= m1[k][4] <= zhi:
+            stats["price inside the zone"] += 1
+            continue
+        levels = limit_levels(buy, zlo, zhi, zlo if buy else zhi, a, spread, p)
+        if isinstance(levels, str):
+            stats[levels] += 1
+            continue
+        entry, stop, risk = levels
+        tp1, tp = (entry + sgn * risk, entry + sgn * 3 * risk) if p.exit == "B" else (None, entry + sgn * 2 * risk)
+        placed = m1[k][0] + MIN
+        names = [f"{name} {level:.2f}" for _, _, name, level in taken[x0:x1]]
+        stats["order"] += 1
+        orders.append({"id": f"FP-{'BUY' if buy else 'SELL'}-{core.when(c1[0])}", "side": "BUY" if buy else "SELL",
+                       "pools": names, "pool": names[0].rsplit(" ", 1)[0], "breach_t": taken_t[x0], "x": None,
+                       "x_t": c1[0], "choch_t": None, "choch_level": None, "disp_t": mid[0],
+                       "fvg": {"tf": "M1", "lo": zlo, "hi": zhi, "c1_t": c1[0], "c3_close_t": placed},
+                       "placed_t": placed, "entry": entry, "sl": stop, "tp": tp, "tp1": tp1, "a": a, "risk": risk,
+                       "expiry_t": placed + p.expiry_min * MIN, "bias": "UNCLEAR", "dol": False})
     return orders

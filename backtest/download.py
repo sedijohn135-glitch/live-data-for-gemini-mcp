@@ -1,6 +1,7 @@
 """Phase 1 data (docs/TASK_bot.md §1): XAUUSD M1 Bid candles from the cTrader Open API, through the server's read-only
 route /raw/<MCP_SECRET>/history (it holds the cTrader login), month by month into Parquet. Resumable: finished
-months are skipped. Usage: RAW_URL=https://<domain>/raw/<MCP_SECRET> python -m backtest.download [months=24]"""
+months are skipped. Usage: RAW_URL=https://<domain>/raw/<MCP_SECRET> python -m backtest.download [months=24]
+or ... python -m backtest.download 2020-01 2024-11 (a range of whole months)."""
 import io
 import os
 import sys
@@ -43,9 +44,19 @@ def months(n, today=None):
     return out[::-1]
 
 
-def download(base, n=24, tf="M1"):
+def month_range(first, last):
+    """'YYYY-MM' .. 'YYYY-MM' inclusive -> [(first day, first day of the next month)]."""
+    out, d = [], date(int(first[:4]), int(first[5:]), 1)
+    while f"{d:%Y-%m}" <= last:
+        nxt = (d + timedelta(days=32)).replace(day=1)
+        out.append((d, nxt))
+        d = nxt
+    return out
+
+
+def download(base, n=24, tf="M1", spans=None):
     DATA.mkdir(exist_ok=True)
-    spans = months(n)
+    spans = spans or months(n)
     for start, end in spans:
         path = DATA / f"XAUUSD_{tf}_{start:%Y-%m}.parquet"
         current = end > date.today()
@@ -69,5 +80,6 @@ if __name__ == "__main__":
     base = os.environ.get("RAW_URL", "").rstrip("/")
     if not base:
         raise SystemExit("Set RAW_URL=https://<domain>/raw/<MCP_SECRET>")
-    m1 = download(base, int(sys.argv[1]) if len(sys.argv) > 1 else 24)
+    args = sys.argv[1:]
+    m1 = download(base, spans=month_range(*args)) if len(args) == 2 else download(base, int(args[0]) if args else 24)
     print(f"M1: {len(m1)} candles, {pd.to_datetime(m1.t.iloc[0], unit='ms')} -> {pd.to_datetime(m1.t.iloc[-1], unit='ms')} UTC")

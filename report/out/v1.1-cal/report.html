@@ -1,0 +1,408 @@
+<!doctype html><html lang='sq'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>v1.1-cal</title><style>body{font:15px/1.5 system-ui,sans-serif;max-width:1000px;margin:auto;padding:16px;color:#111;background:#fff}table{border-collapse:collapse;display:block;overflow-x:auto;font-size:13px}td,th{border:1px solid #ddd;padding:4px 8px;text-align:right}th{background:#f3f4f6}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}th{background:#222}td,th{border-color:#333}}</style><h1>v1.1-cal dhe hipotezat H1a–H4</h1>
+<p>2,445,458 qirinj M1 XAUUSD (cTrader, Bid). In-sample 2023-01-01 → 12-02 19:40 (1012 ditë tregtimi; pjesa nga 2024-12 ishte parë tashmë). Out-of-sample 2020-01-01 → 2022-12-31 (775 ditë), i paparë deri tani.</p>
+<h2>Kalendari i lajmeve (TASK_bot §3.10)</h2>
+<p><code>backtest/usd_high_news_2020-2026.csv</code>: 1336 lajme USD me impakt të lartë (ForexFactory, ora MT5 = ora e New York-ut + 7). <strong>v1.1-cal</strong> = v1.1 me këtë kalendar: pa mbushje ±30 min nga çdo lajm, si live.</p>
+<table>
+<thead>
+<tr>
+<th>përjashtimi i lajmeve (in-sample)</th>
+<th>mbushje të hequra</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>orët fikse 15:15 / 15:30 / 17:00 çdo ditë pune (para)</td>
+<td>137</td>
+</tr>
+<tr>
+<td>kalendari i vërtetë (v1.1-cal)</td>
+<td>47</td>
+</tr>
+</tbody>
+</table>
+<h2>Hipotezat (secila veçmas mbi v1.1-cal, pa tuning)</h2>
+<ul>
+<li><strong>H1a wick</strong>: qiriri M5 që merr pool-in mbyllet përsëri brenda nivelit; përndryshe s'ka sweep.</li>
+<li><strong>H1b Type 7 / TBS</strong>: qiriri M5 që merr pool-in mbyllet përtej nivelit, dhe qiriri M5 pasues mbyllet përsëri brenda; sweep-i nis atëherë.</li>
+<li><strong>H2 pa mur</strong>: në momentin e urdhrit s'ka FVG H1/H4 të pambushur (asnjë qiri s'ka hyrë në të) në drejtim të kundërt mes hyrjes dhe TP-së.</li>
+<li><strong>H3 bias CRT ditor</strong>: dje çmimi kaloi nën low-in e pardjeshëm → mbyllje mbi të = vetëm BUY sot, poshtë tij = vetëm SELL; pasqyra për high-in. Kur bien ndesh ose mungojnë, pa filtër.</li>
+<li><strong>H4 First Presented FVG</strong>: në 08:30–09:00, 14:00–14:30, 20:30–21:00 MT5, FVG-ja e parë M1 me të tre qirinjtë brenda dritares; tregtohet vetëm kur një pool (cilido) u mor në 60 minutat para qiririt të saj të parë dhe qiriri i mesëm ka trup ≥ 2×ATR10 M1. Drejtimi = i FVG-së. Hyrja, SL, TP dhe afati si te v1.1.</li>
+</ul>
+<h2>Rregulli i vendimit</h2>
+<p>Rregulli i vendimit, i deklaruar para ekzekutimit (ai i Phase 1): vendim vetëm mbi in-sample; fiton expectancy-ja më e lartë mes v1.1-cal dhe H1a, H1b, H2, H3, H4 (secila veçmas mbi v1.1-cal) me të paktën 150 trade. Vetëm fituesi ekzekutohet një herë mbi out-of-sample (2020–2022, i paparë), me portën.</p>
+<h2>In-sample</h2>
+<table>
+<thead>
+<tr>
+<th>variant</th>
+<th>trades</th>
+<th>trades/day</th>
+<th>win %</th>
+<th>expectancy R</th>
+<th>PF</th>
+<th>max DD R</th>
+<th>losing streak</th>
+<th>% months +</th>
+<th>fill %</th>
+<th>total R</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>v1.1-cal</td>
+<td>657</td>
+<td>0.65</td>
+<td>31.1</td>
+<td>-0.178</td>
+<td>0.74</td>
+<td>126.6</td>
+<td>13</td>
+<td>31.2</td>
+<td>49.8</td>
+<td>-116.8</td>
+</tr>
+<tr>
+<td>H1a wick (mbyllje brenda nivelit)</td>
+<td>483</td>
+<td>0.48</td>
+<td>31.7</td>
+<td>-0.162</td>
+<td>0.76</td>
+<td>86.5</td>
+<td>14</td>
+<td>35.4</td>
+<td>51.9</td>
+<td>-78.1</td>
+</tr>
+<tr>
+<td>H1b Type 7 / TBS</td>
+<td>215</td>
+<td>0.21</td>
+<td>31.2</td>
+<td>-0.168</td>
+<td>0.76</td>
+<td>37.9</td>
+<td>12</td>
+<td>37.5</td>
+<td>53.6</td>
+<td>-36.2</td>
+</tr>
+<tr>
+<td>H2 pa mur H1/H4</td>
+<td>600</td>
+<td>0.59</td>
+<td>32.2</td>
+<td>-0.153</td>
+<td>0.77</td>
+<td>101.4</td>
+<td>11</td>
+<td>31.2</td>
+<td>49.3</td>
+<td>-91.6</td>
+</tr>
+<tr>
+<td>H3 bias CRT ditor</td>
+<td>400</td>
+<td>0.4</td>
+<td>30.8</td>
+<td>-0.194</td>
+<td>0.72</td>
+<td>84.8</td>
+<td>13</td>
+<td>25.0</td>
+<td>52.8</td>
+<td>-77.7</td>
+</tr>
+<tr>
+<td>H4 First Presented FVG</td>
+<td>112</td>
+<td>0.11</td>
+<td>34.8</td>
+<td>-0.049</td>
+<td>0.93</td>
+<td>30.2</td>
+<td>9</td>
+<td>33.3</td>
+<td>86.2</td>
+<td>-5.4</td>
+</tr>
+</tbody>
+</table>
+<p>Si mbaruan urdhrat (in-sample):</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>v1.1-cal</th>
+<th>H1a wick (mbyllje brenda nivelit)</th>
+<th>H1b Type 7 / TBS</th>
+<th>H2 pa mur H1/H4</th>
+<th>H3 bias CRT ditor</th>
+<th>H4 First Presented FVG</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SL</td>
+<td>453</td>
+<td>330</td>
+<td>148</td>
+<td>407</td>
+<td>277</td>
+<td>73</td>
+</tr>
+<tr>
+<td>TP</td>
+<td>204</td>
+<td>153</td>
+<td>67</td>
+<td>193</td>
+<td>123</td>
+<td>39</td>
+</tr>
+<tr>
+<td>daily limit</td>
+<td>78</td>
+<td>25</td>
+<td>4</td>
+<td>56</td>
+<td>14</td>
+<td>0</td>
+</tr>
+<tr>
+<td>expired</td>
+<td>276</td>
+<td>209</td>
+<td>85</td>
+<td>267</td>
+<td>170</td>
+<td>3</td>
+</tr>
+<tr>
+<td>fill outside the time filter</td>
+<td>28</td>
+<td>18</td>
+<td>9</td>
+<td>28</td>
+<td>18</td>
+<td>0</td>
+</tr>
+<tr>
+<td>first test missed</td>
+<td>233</td>
+<td>160</td>
+<td>72</td>
+<td>220</td>
+<td>127</td>
+<td>14</td>
+</tr>
+<tr>
+<td>news excluded</td>
+<td>47</td>
+<td>36</td>
+<td>16</td>
+<td>45</td>
+<td>28</td>
+<td>1</td>
+</tr>
+</tbody>
+</table>
+<p>H4: si përfunduan dritaret (7 vite):</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>sa</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>middle candle body &lt; 2 ATR10(M1)</td>
+<td>2943</td>
+</tr>
+<tr>
+<td>no pool taken in the 60 min before</td>
+<td>2117</td>
+</tr>
+<tr>
+<td>order</td>
+<td>260</td>
+</tr>
+<tr>
+<td>price inside the zone</td>
+<td>19</td>
+</tr>
+<tr>
+<td>SL too far</td>
+<td>2</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Fitoi rregulli:</strong> <code>H2 pa mur H1/H4</code>.</p>
+<h2>Out-of-sample 2020–2022 (vetëm fituesi, një herë)</h2>
+<table>
+<thead>
+<tr>
+<th>variant</th>
+<th>trades</th>
+<th>trades/day</th>
+<th>win %</th>
+<th>expectancy R</th>
+<th>PF</th>
+<th>max DD R</th>
+<th>losing streak</th>
+<th>% months +</th>
+<th>fill %</th>
+<th>total R</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>H2 pa mur H1/H4</td>
+<td>522</td>
+<td>0.67</td>
+<td>33.9</td>
+<td>-0.152</td>
+<td>0.77</td>
+<td>83.4</td>
+<td>13</td>
+<td>36.1</td>
+<td>51.0</td>
+<td>-79.5</td>
+</tr>
+</tbody>
+</table>
+<h3>Porta për Phase 2</h3>
+<table>
+<thead>
+<tr>
+<th>kushti</th>
+<th>vlera</th>
+<th>duhet</th>
+<th>kaloi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>expectancy (R/trade)</td>
+<td>-0.152</td>
+<td>&gt;= +0.15</td>
+<td>JO</td>
+</tr>
+<tr>
+<td>profit factor</td>
+<td>0.77</td>
+<td>&gt;= 1.25</td>
+<td>JO</td>
+</tr>
+<tr>
+<td>trades</td>
+<td>522</td>
+<td>&gt;= 100</td>
+<td>PO</td>
+</tr>
+<tr>
+<td>max drawdown (R)</td>
+<td>83.4</td>
+<td>&lt;= 15</td>
+<td>JO</td>
+</tr>
+<tr>
+<td>positive months %</td>
+<td>36.1</td>
+<td>&gt;= 60</td>
+<td>JO</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Porta: NUK KALOI.</strong></p>
+<h2>Vetëm info, in-sample: v1.1-cal sipas orës së mbushjes (MT5)</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>trades</th>
+<th>win %</th>
+<th>expectancy R</th>
+<th>total R</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>14:00–14:30</td>
+<td>9</td>
+<td>22.2</td>
+<td>-0.393</td>
+<td>-3.5</td>
+</tr>
+<tr>
+<td>15:00–15:30</td>
+<td>19</td>
+<td>26.3</td>
+<td>-0.288</td>
+<td>-5.5</td>
+</tr>
+<tr>
+<td>16:00–16:30</td>
+<td>23</td>
+<td>39.1</td>
+<td>0.09</td>
+<td>2.1</td>
+</tr>
+<tr>
+<td>15:30–18:00</td>
+<td>102</td>
+<td>39.2</td>
+<td>0.088</td>
+<td>9.0</td>
+</tr>
+</tbody>
+</table>
+<h2>Vetëm info, in-sample: mbushjet ±30 min nga lajmet e vërteta, po të mos përjashtoheshin</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>trades</th>
+<th>win %</th>
+<th>expectancy R</th>
+<th>total R</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>të tjerat</td>
+<td>655</td>
+<td>31.0</td>
+<td>-0.179</td>
+<td>-117.5</td>
+</tr>
+<tr>
+<td>±30 min nga lajmet</td>
+<td>47</td>
+<td>27.7</td>
+<td>-0.245</td>
+<td>-11.5</td>
+</tr>
+</tbody>
+</table>
+<h2>Shënime (pas ekzekutimit, pa ndryshuar asgjë)</h2>
+<p><strong>Interpretimet:</strong>
+- <strong>H1b:</strong> sweep-i nis në mbylljen e qiririt pasues, dhe X llogaritet nga qiriri që mori pool-in.
+- <strong>H2:</strong> "i pambushur" = asnjë qiri nuk ka hyrë në FVG nga mbyllja e qiririt të tretë deri te urdhri, si statusi
+  "unfilled" në <code>core/</code>.
+- <strong>H4:</strong>
+  - merret vetëm FVG-ja e parë e dritares; nëse ajo nuk i plotëson kushtet, dritarja mbetet pa trade;
+  - "një pool" = cilido pool i v1, nga cilado anë;
+  - drejtimi = drejtimi i FVG-së.</p>
+<p><strong>Çfarë tregojnë numrat:</strong>
+- <strong>Asnjë variant nuk del pozitiv.</strong> Më e mira in-sample, H4 (−0.049R), ka vetëm 112 trade, ndaj rregulli nuk e lejonte.
+  Nga 7 vitet, H4 dha vetëm 260 urdhra: shumicën e dritareve i ndali kushti i trupit ≥ 2×ATR10 M1.
+- <strong>H2 humb njësoj in-sample (−0.153R) dhe out-of-sample 2020–2022 (−0.152R).</strong> Humbja nuk është zhurmë: v1.1 me
+  filtrat e saj humb rreth 0.15R për trade pas kostove, në 7 vite dhe në dy periudha të ndryshme.
+- <strong>Kalendari i vërtetë ndal 47 mbushje, orët fikse ndalnin 137.</strong> NY-ja tani testohet si live. Ato 47 mbushje,
+  po të lejoheshin, do të jepnin −0.245R secila (−11.5R gjithsej), pra përjashtimi i lajmeve ndihmon.
+- <strong>Ora e mbushjes (vetëm info):</strong>
+  - 15:30–18:00 MT5 del pak pozitive in-sample: +0.088R, 102 trade;
+  - 14:00–14:30 (9 trade) dhe 15:00–15:30 (19 trade) dalin negative;
+  - nuk është rregull dhe nuk u përdor për asnjë vendim.</p></html>

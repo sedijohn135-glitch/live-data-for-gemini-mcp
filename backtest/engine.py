@@ -30,7 +30,11 @@ def simulate(o, m1, k0, p, news_times=None, blackouts=()):
         return {**res, "status": CANCELLED[status], "exit_t": at}
     fill = at
     t_fill = m1[fill][0]
-    tagged = news_tagged(t_fill) if news_times is None else any(abs(t_fill - n) <= 30 * MIN for n in news_times)
+    if news_times is None:
+        tagged = news_tagged(t_fill)
+    else:  # the calendar (sorted ms): any event within 30 min of the fill
+        x = bisect.bisect_left(news_times, t_fill - 30 * MIN)
+        tagged = x < len(news_times) and news_times[x] <= t_fill + 30 * MIN
     res.update(fill_t=t_fill, news=tagged)
     if not in_windows(t_fill, TIME_FILTERS[p.time_filter]):
         return {**res, "status": "fill outside the time filter", "fill_t": None}
@@ -75,7 +79,7 @@ def simulate(o, m1, k0, p, news_times=None, blackouts=()):
             "mae": mae, "mae_a": mae / a}
 
 
-def run(orders, m1, p, day_of, blackouts=()):
+def run(orders, m1, p, day_of, blackouts=(), news_times=None):
     """All orders in placement order, with the daily limits: at most 2 trades (fills) a day, and no new orders once
     the day is at -2R. day_of(ms) -> the trading day key."""
     t1 = [b[0] for b in m1]
@@ -87,7 +91,7 @@ def run(orders, m1, p, day_of, blackouts=()):
             out.append({"id": o["id"], "side": o["side"], "placed_t": o["placed_t"], "status": "daily limit",
                         "fill_t": None, "r": None})
             continue
-        res = simulate(o, m1, bisect.bisect_left(t1, o["placed_t"]), p, blackouts=blackouts)
+        res = simulate(o, m1, bisect.bisect_left(t1, o["placed_t"]), p, news_times, blackouts)
         if res["fill_t"] is not None and sum(x["fill_t"] < res["fill_t"] for x in d) >= 2:
             res = {**res, "status": "daily limit", "fill_t": None, "r": None}
         if res["fill_t"] is not None and res["r"] is not None:

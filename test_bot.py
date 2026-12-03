@@ -349,6 +349,55 @@ def check_hypotheses():
     assert [strategy.in_windows(at(h, m), plain) for h, m in ((18, 30), (19, 30), (20, 15))] == [True, False, True]
 
 
+def check_calendar_hypotheses():
+    """v1.1-cal (the news calendar) and H1a / H1b / H2 / H3 / H4."""
+    events = sorted([T0 + 20 * core.MIN, T0 - 5 * 86_400_000])  # a news 20 min after the fill time T0
+    excl = replace(P, news="exclude")
+    assert simulate(order(), m1([(101, 99.7), (104.5, 101)]), 0, excl, events)["status"] == "news excluded"
+    assert simulate(order(), m1([(101, 99.7), (104.5, 101)]), 0, excl, [T0 + 31 * core.MIN])["status"] == "TP"
+    # H3: yesterday against the day before, as (high, low)
+    assert strategy.crt_side((110, 95), (112, 100), 105) == "BUY"  # took the low, closed back above it
+    assert strategy.crt_side((110, 95), (112, 100), 98) == "SELL"  # took the low, closed below it
+    assert strategy.crt_side((115, 101), (112, 100), 111) == "SELL" and strategy.crt_side((115, 101), (112, 100), 114) == "BUY"
+    assert strategy.crt_side((115, 95), (112, 100), 105) is None  # both taken, they disagree
+    assert strategy.crt_side((111, 101), (112, 100), 105) is None  # nothing taken
+    m5, m15, h1 = tc.load("M5"), tc.load("M15"), tc.load("H1")
+    p = live.params()
+    t5 = [b[0] for b in m5]
+    base = {o["id"]: o for o in strategy.detect(m5, m15, h1, p)}
+    for kind in ("wick", "tbs"):  # H1a / H1b: the breaching M5 candle (and the next one)
+        for o in strategy.detect(m5, m15, h1, replace(p, sweep_type=kind)):
+            level, j = float(o["pools"][0].rsplit(" ", 1)[1]), t5.index(o["breach_t"])
+            back = lambda c: c > level if o["side"] == "BUY" else c < level  # noqa: E731  closed back inside
+            assert back(m5[j][4]) if kind == "wick" else (not back(m5[j][4]) and back(m5[j + 1][4])), (kind, o["id"])
+    walls = strategy.htf_gaps(h1)
+
+    def wall(o):  # H2: an untouched opposite H1/H4 FVG between the entry and the TP when the order was placed
+        lo, hi, buy = min(o["entry"], o["tp"]), max(o["entry"], o["tp"]), o["side"] == "BUY"
+        j = t5.index(o["placed_t"] - 5 * core.MIN)
+        return any(side != (1 if buy else -1) and glo < hi and ghi > lo and
+                   all((b[2] <= glo) if buy else (b[3] >= ghi) for b in m5[bisect.bisect_left(t5, c3):j + 1])
+                   for c3, side, glo, ghi in walls if c3 <= o["placed_t"])
+
+    kept = {o["id"] for o in strategy.detect(m5, m15, h1, replace(p, no_wall=True))}
+    assert kept <= set(base) and all(wall(o) == (i not in kept) for i, o in base.items()), kept
+    assert {o["id"] for o in strategy.detect(m5, m15, h1, replace(p, crt_bias=True))} <= set(base)
+    # H4 on a synthetic 12-02: flat M1 candles (range 0.4) from 13:00; ATR14(M15) = 3
+    day = datetime(2026, 12, 2)
+    flat = [(100, 100.2, 99.8, 100)] * 90
+    big = flat[:65] + [(100.1, 101.5, 100.1, 101.4), (101.4, 101.8, 100.6, 101.6)] + flat[67:]  # FVG 100.2-100.6 at 14:04
+    small = big[:61] + [(100.1, 100.5, 100.1, 100.3), (100.3, 100.6, 100.3, 100.5)] + big[63:]  # an earlier weak FVG 14:00
+    m15s = tc.candles([(100, 101.5, 98.5, 100)] * 16, 15, day.replace(hour=10))
+    h1s = tc.candles([(100, 101, 99, 100)], 60, day.replace(hour=13))
+    pdl = [(core.ny_ms(day.replace(hour=13, minute=30)), "SSL", "PDL", 99.0)]
+    run_fp = lambda rows, taken: strategy.first_presented(tc.candles(rows, 1, day.replace(hour=13)), m15s, h1s, taken, p)  # noqa: E731
+    (o,) = run_fp(big, pdl)
+    assert (o["side"], o["fvg"]["lo"], o["fvg"]["hi"], core.when(o["placed_t"])) == ("BUY", 100.2, 100.6, "12-02 14:07")
+    assert (round(o["entry"], 2), round(o["sl"], 2), round(o["tp"], 2)) == (100.9, 99.3, 104.1)  # e -0.10, SL +0.25 ATR, 2R
+    assert run_fp(big, []) == [] and run_fp(big, [(pdl[0][0] - 40 * core.MIN, *pdl[0][1:])]) == []  # no pool in 60 min
+    assert run_fp(small, pdl) == []  # the FIRST FVG of the window had a small middle body: no trade
+
+
 if __name__ == "__main__":
     check_engine()
     check_daily_limits()
@@ -361,4 +410,5 @@ if __name__ == "__main__":
     check_first_test_m5()
     check_weekly()
     check_hypotheses()
+    check_calendar_hypotheses()
     print("bot checks passed")

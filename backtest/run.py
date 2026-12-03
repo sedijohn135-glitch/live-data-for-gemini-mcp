@@ -2,11 +2,13 @@
 in-sample months only; one combination is picked by the rule declared below; it runs once on the out-of-sample
 months; plus the walk-forward, the spread sensitivity, the reference examples and the gate. Writes report/out/.
 Usage: python -m backtest.run   (RAW_URL set = also check the aggregated candles against API candles)"""
+import csv
 import os
 import time
 from collections import Counter
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 
 import core
@@ -178,7 +180,8 @@ class Lab:
         self.day_of = lambda ms: core.bucket(ms, "D1")
 
     def orders(self, p):
-        key = (p.fvg_tf, p.e, p.sl_mode, p.sl_max, p.exit, p.bias, p.spread, p.leg_half)  # all that detect() reads
+        key = (p.fvg_tf, p.e, p.sl_mode, p.sl_max, p.exit, p.bias, p.spread, p.leg_half, p.sweep_type, p.no_wall,
+               p.crt_bias)  # all that detect() reads
         if key not in self.cache:
             stats, trace = Counter(), []
             t0 = time.time()
@@ -187,9 +190,9 @@ class Lab:
             print(f"  detect {key}: {len(found)} orders in {time.time() - t0:.0f} s", flush=True)
         return self.cache[key]
 
-    def run(self, p, blackouts=()):
+    def run(self, p, blackouts=(), news_times=None):
         found, stats, _ = self.orders(p)
-        return run_orders(found, self.m1, p, self.day_of, blackouts), found, stats
+        return run_orders(found, self.m1, p, self.day_of, blackouts, news_times), found, stats
 
 
 def trading_days(m5, start, end):
@@ -395,6 +398,70 @@ def hypotheses():
     print(f"report: {write_hypotheses(rep)}")
 
 
+CALENDAR = Path(__file__).parent / "usd_high_news_2020-2026.csv"  # ForexFactory USD high impact, MT5 times
+CAL_RULE = ("Rregulli i vendimit, i deklaruar para ekzekutimit (ai i Phase 1): vendim vetëm mbi in-sample; fiton "
+            f"expectancy-ja më e lartë mes v1.1-cal dhe H1a, H1b, H2, H3, H4 (secila veçmas mbi v1.1-cal) me të paktën "
+            f"{MIN_TRADES} trade. Vetëm fituesi ekzekutohet një herë mbi out-of-sample (2020–2022, i paparë), me portën.")
+
+
+def load_calendar(path=CALENDAR):
+    """The USD high-impact news (TASK_bot §3.10) -> the sorted ms of their MT5 times."""
+    with open(path) as f:
+        return sorted(core.ny_ms(datetime.strptime(r["time_mt5"], "%Y-%m-%d %H:%M")) for r in csv.DictReader(f))
+
+
+def calendar_research():
+    """v1.1-cal (v1.1 with the real news calendar instead of the fixed US data times) and H1a / H1b / H2 / H3 / H4,
+    each alone on top of it. In-sample 2023-01-01 -> the data end (already seen), out-of-sample 2020-01-01 ->
+    2022-12-31 (unseen). Decided by CAL_RULE on in-sample; the pick runs once out-of-sample. Info (in-sample only):
+    v1.1-cal by fill time, and the fills near real news had they not been excluded. Writes report/out/v1.1-cal/."""
+    import live
+    base, news = live.params(), load_calendar()
+    lab = Lab(load("M1"))
+    oos_start, is_start, end = core.ny_ms(datetime(2020, 1, 1)), core.ny_ms(datetime(2023, 1, 1)), lab.m5[-1][0] + 5 * MIN
+    days_is, days_oos = trading_days(lab.m5, is_start, end), trading_days(lab.m5, oos_start, is_start)
+    print(f"M1 {len(lab.m1)} · in-sample {core.when(is_start)} → {core.when(end)} ({days_is} days) · "
+          f"out-of-sample 2020-01-01 → 2022-12-31 ({days_oos} days)", flush=True)
+    rep = {"rule": CAL_RULE, "params": asdict(base), "news_events": len(news), "m1": len(lab.m1), "in_sample": {},
+           "data": {"in_sample": ["2023-01-01", core.when(end)], "out_of_sample": ["2020-01-01", "2022-12-31"],
+                    "days_is": days_is, "days_oos": days_oos}, "statuses": {}}
+
+    def excluded(res):
+        return sum(r["status"] == "news excluded" and is_start <= r["placed_t"] < end for r in res)
+
+    fixed, _, _ = lab.run(base)  # v1.1 as before: the fixed 15:15 / 15:30 / 17:00 times
+    results = {"v1.1-cal": lab.run(base, news_times=news)[0]}
+    rep["news_exclusion_is"] = {"fixed times": excluded(fixed), "calendar": excluded(results["v1.1-cal"])}
+    for name, p in (("H1a wick (mbyllje brenda nivelit)", replace(base, sweep_type="wick")),
+                    ("H1b Type 7 / TBS", replace(base, sweep_type="tbs")),
+                    ("H2 pa mur H1/H4", replace(base, no_wall=True)),
+                    ("H3 bias CRT ditor", replace(base, crt_bias=True))):
+        results[name] = lab.run(p, news_times=news)[0]
+    taken, fp_stats = [], Counter()
+    strategy.detect(lab.m5, lab.m15, lab.h1, base, taken_log=taken)
+    fp = strategy.first_presented(lab.m1, lab.m15, lab.h1, taken, base, stats=fp_stats)
+    results["H4 First Presented FVG"] = run_orders(fp, lab.m1, base, lab.day_of, news_times=news)
+    rep["h4_windows"] = dict(fp_stats)
+    for name, res in results.items():
+        rep["in_sample"][name] = metrics(res, is_start, end, days_is)
+    eligible = {n: m for n, m in rep["in_sample"].items() if m["trades"] >= MIN_TRADES}
+    pick = max(eligible, key=lambda n: eligible[n]["expectancy"]) if eligible else "v1.1-cal"
+    rep["selected"] = pick
+    rep["oos"] = metrics(results[pick], oos_start, is_start, days_oos)  # the one out-of-sample run
+    rep["gate"] = gate(rep["oos"])
+
+    def spans_of(r):
+        s = core.server_time(r["fill_t"])
+        return [k for k, (a, b) in INFO_SPANS.items() if a <= s.hour * 60 + s.minute < b]
+
+    rep["info_spans"] = grouped(results["v1.1-cal"], is_start, end, spans_of)
+    tagged, _, _ = lab.run(replace(base, news="tag"), news_times=news)  # the news fills, had they been allowed
+    rep["info_news"] = grouped(tagged, is_start, end, lambda r: ["±30 min nga lajmet"] if r["news"] else ["të tjerat"])
+    from report import write_calendar
+    print(f"report: {write_calendar(rep)}")
+
+
 if __name__ == "__main__":
     import sys
-    {"check": lambda: check("v1.1 (config.yaml)"), "hypotheses": hypotheses}.get(sys.argv[1] if sys.argv[1:] else "", main)()
+    {"check": lambda: check("v1.1 (config.yaml)"), "hypotheses": hypotheses, "calendar": calendar_research}.get(
+        sys.argv[1] if sys.argv[1:] else "", main)()

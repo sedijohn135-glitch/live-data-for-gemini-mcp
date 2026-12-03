@@ -202,7 +202,7 @@ async def step(d, now):
     t1 = [b[0] for b in bars["M1"]]
     for item in list(st["open"]):  # what price did: the same engine as the backtest
         o = item["order"]
-        res = simulate(o, bars["M1"], bisect.bisect_left(t1, o["placed_t"]), p, [e["ms"] for e in events] if events else None) \
+        res = simulate(o, bars["M1"], bisect.bisect_left(t1, o["placed_t"]), p, sorted(e["ms"] for e in events) if events else None) \
             if t1 and t1[0] <= o["placed_t"] else None
         if res and res["status"] in FINAL or now - o["placed_t"] > 3 * 86_400_000:
             item_res = res or {"status": "no M1 history"}
