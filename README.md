@@ -62,13 +62,17 @@ Lidhja `https://<domain>/raw/<MCP_SECRET>` ka katër tool-e:
   - `missing`: çfarë mungon, me nivelin ose orën e saktë, gati për alarm.
 - **Lajmet:** lajmet USD me ndikim të lartë.
 
-**BTC 24/7:** BTCUSD (dhe kripto të tjera) tregtohet natë e ditë, prandaj asnjë rregull orari i V11 nuk e bllokon:
-- M3 dhe M4 dalin "✓ not applied: 24/7";
-- CHECK F dhe rregulli 9:30–10:30 i CHECK I nuk zbatohen;
-- modeli 2022 nuk ka dritaren 7–9 AM;
-- "missing" nuk ka pritje orësh.
+**Pa orare, XAU dhe BTC:** sipas rregullit tënd, për XAUUSD dhe BTCUSD nuk përmendet asnjë orë dhe asnjë Kill Zone,
+që AI-ja të mos i marrë si bllokim:
+- **Te `get_v11_data`:** mungojnë Kill Zones, makrot, Time Distortion, CHECK F/I, M3/M4, Silver Bullet, Opening
+  Range, Model 2, Lunch, PM dhe profili i ditës. Mbetet vetëm ora e të dhënave (`time.et`).
+- **Te skill-i V11:**
+  - u hoqën STEP 0, CHECK F/I, M3/M4 (të detyrueshmet bëhen 2/2) dhe STEP 3/4 e orarit;
+  - u hoqën Silver Bullet, Model 2, rreshtat e Kill Zone te tabela, iron rules dhe checklist-i i orës;
+  - mbeten Asian Range, Judas, SD dhe OTE, sepse janë nivele.
+- **Te alarmet:** planet plotësohen në çdo orë, dhe mesazhi nuk përmend Kill Zone.
 
-Kill Zones mbeten vetëm si kontekst. Ari (XAUUSD) i mban të gjitha rregullat e orarit.
+Simbolet e tjera e mbajnë V11 të plotë.
 
 Pragjet që V11 i lë të hapura janë te fusha `rules`. Entry/SL/TP nuk i jep serveri: i ndërton AI-ja nga këto
 nivele të sakta.
@@ -83,7 +87,7 @@ nivele të sakta.
   - entry/SL/TP me RR ≥ 1:2.
 - **Kontrolli:** serveri refuzon planin e gabuar (RR nën 1:2, SL/TP në anën e gabuar, kusht që është tashmë i
   vërtetë). Çdo 30 sekonda e ndjek planin: çdo kusht duhet të ndodhë pas të mëparshmit, dhe për arin i fundit
-  brenda Kill Zone. Për BTC 24/7, në çdo orë.
+  në çdo orë për XAU dhe BTC (pa rregulla orari).
 - **Mesazhi:** vjen vetëm kur plani plotësohet i tëri: "Plani SHORT u plotësua", me kushtet dhe orët, entry/SL/TP,
   Bid-in, Kill Zone-n dhe "Kopjoje… dërgoja Claude-it ose Gemini-t". Po ndodhi invalidimi më parë, vjen "Plani u
   anulua — s'ka nevojë të kthehesh".

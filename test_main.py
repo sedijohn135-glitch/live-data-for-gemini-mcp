@@ -539,7 +539,7 @@ async def check_http():
             assert bad.is_error and "needs SL > entry > TP1" in bad.content[0].text, bad.content[0].text
             text = (await client.call_tool("set_alarms", {"symbol": "xauusd", "plans": [short]})).content[0].text
             assert text.startswith("XAUUSD: 1 plan(s) watched until ") and \
-                "- SHORT 2022 Model: çmimi kaloi mbi 2660.00 → M5 mbylli nën 2655.00 (the last one in a Kill Zone); " \
+                "- SHORT 2022 Model: çmimi kaloi mbi 2660.00 → M5 mbylli nën 2655.00 (any time); " \
                 "entry 2655.00, SL 2662.00, TP1 2640.00, RR 1:2.1" in text, text
             assert (await client.call_tool("set_alarms", {"symbol": "XAUUSD", "plans": []})).content[0].text == \
                 "XAUUSD: no plans watched (cleared)."

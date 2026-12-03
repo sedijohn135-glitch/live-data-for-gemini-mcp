@@ -32,7 +32,8 @@ OPENING_RANGES = (("London OR", 90, 120), ("NY KZ OR", 420, 450), ("Equities OR"
 RANK = (("breaker", 1), ("mitigation", 2), ("FVG", 4), ("OB", 5), ("rejection", 6))  # STEP 2 priority
 PDA_MAX_DAYS = 60  # CHECK E
 CRYPTO = ("BTC", "ETH", "LTC", "XRP", "BCH", "SOL", "ADA", "DOGE", "DOT", "XLM", "LNK", "UNI", "AVAX", "BNB")
-NO_HOURS = "off: trades 24/7, night and day: Kill Zones, macros and Time Distortion are context only, never a block"
+FREE_HOURS = CRYPTO + ("XAU",)  # the operator's rule: crypto (24/7) and gold have no trading-hour rule
+NO_HOURS = "off (the operator's rule): Kill Zones, macros and Time Distortion are context only, never a block"
 USABLE = ("VALID", "CE REACHED", "INVERSION", "valid", "mitigated")  # statuses a PDA still works with
 RULES = {  # what V11 leaves open, as computed here
     "swings": "strict 3-candle formation (one candle each side)",
@@ -53,8 +54,9 @@ RULES = {  # what V11 leaves open, as computed here
     "displacement": "the FVG's middle candle range >= 2 x ATR10 (M1)",
     "swing_point_tf": "valid for the PDA timeframe or one below; an M1 swing point only for M5/M15 context",
     "structure_breaks": "per timeframe, the last strict swing high (up) / low (down) no candle has closed beyond yet: a close beyond it is the next BOS / MSS that way (BMS on M15 / M5)",
-    "hour_rules": "crypto (BTCUSD...) trades 24/7: M3, M4, CHECK F, the 9:30-10:30 AM rule of CHECK I and the "
-                  "2022 Model's 7-9 AM window are not applied to it; gold keeps every V11 time rule",
+    "hour_rules": "XAUUSD and crypto (BTCUSD...): no trading-hour rule (the operator's): M3, M4, CHECK F, the "
+                  "9:30-10:30 AM rule of CHECK I and the 2022 Model's 7-9 AM window are not applied; other symbols "
+                  "keep every V11 time rule",
     "levels": "Bid prices as on the MT5 chart; a BUY limit fills on the Ask (Bid + spread)",
 }
 
@@ -100,6 +102,11 @@ def next_window(now, symbol):
               if not (n == "Equities OR" and symbol.upper() in ("XAUUSD", "BTCUSD"))] + [("2022 Model window", 420)]
     wait, name = min(((a - minute - 1) % 1440 + 1, n) for n, a in starts)
     return name, now - now % MIN + wait * MIN
+
+
+def no_hours(symbol):
+    """XAUUSD and crypto: no trading-hour rule of V11 (the operator's rule)."""
+    return symbol.upper().startswith(FREE_HOURS)
 
 
 def time_context(now):
@@ -405,7 +412,7 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
     day = session_day(now)
     t_ = lambda minute, d=day: at_et(d, minute)  # noqa: E731
     clock = time_context(now)
-    all_day = symbol.upper().startswith(CRYPTO)  # 24/7: no trading-hour rule (RULES["hour_rules"])
+    all_day = no_hours(symbol)  # no trading-hour rule (RULES["hour_rules"])
     if all_day:
         clock["hour_rules"] = NO_HOURS
     window_name, window_at = next_window(now, symbol)
@@ -430,12 +437,12 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
         "B_C_candles": {k: len(tf[k]) for k in ("D1", "H4", "H1", "M15", "M5", "M1")},
         "D_live_candle": "the forming candle of every timeframe is left out",
         "E_pda_staleness": f"PDAs older than {PDA_MAX_DAYS} days are left out",
-        "F_time_distortion": "not applied: 24/7" if all_day else clock["time_distortion"],
+        "F_time_distortion": "not applied: no hour rule" if all_day else clock["time_distortion"],
         "G_gap_risk": {"large_gap_active": big(ndog) or big(nwog), "ndog": ndog, "nwog": nwog},
         "H_ath": {"ath": top, "at_or_above_ath": at_ath,
                   "source": "whole monthly history" if ath else "the H1 candles only (monthly history failed)"},
         "I_large_range_day": {"prev_day_range": prev and prev[2] - prev[3], "adr20": adr20, "large": large,
-                              "btc_no_trade_now": "not applied: 24/7" if all_day else btc_block}}
+                              "btc_no_trade_now": "not applied: no hour rule" if all_day else btc_block}}
 
     # SECTION 1, 2, OTE
     htf = {k: bias(tf[k][-300:]) for k in ("D1", "H4", "H1")}
@@ -686,9 +693,9 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
             "M1 HTF bias D1 and H4": (d1b == want and h4b != "UNCLEAR", f"D1 {d1b}, H4 {h4b}"),
             "M2 PDA of this side, MED/HIGH": (bool(near), "; ".join(f"{x['tf']} {x['pda']} {r(x['lo'])}-{r(x['hi'])}"
                                                                   for x in near[:3]) or "none within reach"),
-            "M3 Kill Zone active": (True, "not applied: 24/7") if all_day else
+            "M3 Kill Zone active": (True, "not applied: no hour rule") if all_day else
             (clock["kill_zone_active"], ", ".join(clock["kill_zones"]) or "none"),
-            "M4 no Time Distortion": (True, "not applied: 24/7") if all_day else
+            "M4 no Time Distortion": (True, "not applied: no hour rule") if all_day else
             (not clock["time_distortion"], "NY Lunch" if clock["ny_lunch"] else
              "outside every Kill Zone and macro" if clock["time_distortion"] else "none"),
             "S1 " + ("Discount" if up else "Premium") + " (H4)": (
@@ -787,13 +794,26 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
                      when=f"price_{toward}", level=o15["0.618"])
             elif not (o15 and o15["side"] == name):
                 need("S7", f"an M15 leg {'up' if up else 'down'} first, for an OTE this way")
-        if not all_day and not any(all(v for _, v in c) for c in crit.values()):  # 24/7: no hour to wait for
+        if not all_day and not any(all(v for _, v in c) for c in crit.values()):  # no hour to wait for
             window_name, at = next_window(now, symbol)
             need("SECTION 5", f"{window_name} starts at {stamp(at)[-5:]} ET: a window where a model can form")
         out["missing"][name] = miss
 
     out["news_usd_high"] = news
     out["rules"] = RULES
+    if all_day:  # the operator's rule for these symbols: no clock, Kill Zone or session-time element at all
+        out["time"] = {"et": clock["et"]}
+        for key in ("F_time_distortion", "I_large_range_day"):
+            out["checks"].pop(key, None)
+        out["sessions"] = {"judas_swing": sess["judas_swing"]}
+        out["entry_models"].pop("model_2", None)
+        for name in ("LONG", "SHORT"):
+            (out["entry_models"][name].get("model_2022") or {}).pop("ny_kz_7_9_now", None)
+            for key in ("M3 Kill Zone active", "M4 no Time Distortion"):
+                out["confirmations"][name].pop(key, None)
+            for model in ("Silver Bullet", "Opening Range", "Model 2"):
+                out["model_criteria"][name].pop(model, None)
+        out["rules"] = {k: v for k, v in RULES.items() if k not in ("time_distortion", "hour_rules")}
     return clean(out, digits)
 
 
@@ -865,11 +885,10 @@ def head(symbol, now, mark):
 
 def plan_text(symbol, plan, bid, now, digits):
     """Telegram, to copy as it is into Claude / Gemini: a plan of the last analysis has completed."""
-    if symbol.upper().startswith(CRYPTO):
-        kz = "24/7"
-    else:
+    kz = ""
+    if not no_hours(symbol):
         zones = [z for z in time_context(now)["kill_zones"] if z in TRADE_ZONES]
-        kz = "Kill Zone: " + (", ".join(zones) or "—")
+        kz = " · Kill Zone: " + (", ".join(zones) or "—")
     f = lambda v: f"{v:.{digits}f}"  # noqa: E731
     tps = " · ".join(f"TP{i} {f(plan[k])}" for i, k in ((1, "tp1"), (2, "tp2"), (3, "tp3")) if plan.get(k))
     lines = [head(symbol, now, "🔔"), f"Plani {plan['side']} u plotësua ({plan['model']}):"]
@@ -878,7 +897,7 @@ def plan_text(symbol, plan, bid, now, digits):
     if plan.get("note"):
         lines.append(f"Shënimi: {plan['note']}")
     tirana = datetime.fromtimestamp(now / 1000, ZoneInfo("Europe/Tirane")).strftime("%H:%M")
-    lines.append((f"Bid {bid:.{digits}f} · " if bid else "") + f"{tirana} Tiranë · {kz}")
+    lines.append((f"Bid {bid:.{digits}f} · " if bid else "") + f"{tirana} Tiranë{kz}")
     lines.append("👉 Kopjoje gjithë këtë mesazh dhe dërgoja Claude-it ose Gemini-t.")
     return "\n".join(lines)
 

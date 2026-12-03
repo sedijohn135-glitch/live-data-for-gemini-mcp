@@ -987,8 +987,8 @@ class Plan(BaseModel):
     tp2: float | None = Field(None, gt=0)
     tp3: float | None = Field(None, gt=0)
     in_kill_zone: bool | None = Field(None, description=(
-        "The last condition counts only inside a trade Kill Zone with no Time Distortion. Default: yes for gold and "
-        "every non-crypto symbol, no for crypto (24/7)"))
+        "The last condition counts only inside a trade Kill Zone with no Time Distortion. Default: no for XAUUSD "
+        "and crypto (no hour rule), yes for other symbols"))
     note: str = Field("", max_length=200, description="Short, in the user's language: it goes in the Telegram message")
 
 
@@ -1062,7 +1062,7 @@ async def raw_set_alarms(
     """Telegram alarms for the complete plans of a NO TRADE: a plan is the setup the analysis would take, with every
     condition still missing for a TRADE in order, its invalidation, and entry / SL / TP (RR at least 1:2). The server
     only watches: it sends one Telegram message when a whole plan has completed (each condition after the one
-    before; for gold the last one inside a Kill Zone) or when its invalidation came first, never for a single
+    before, at any time for XAUUSD and crypto) or when its invalidation came first, never for a single
     condition. Replaces the symbol's plans; [] clears them (after a TRADE). Plans end at the next daily close (17:10
     ET), or the one after when that is less than 6 hours away. Levels are Bid prices."""
     name = account_symbol(symbol)
@@ -1077,7 +1077,7 @@ async def raw_set_alarms(
     for i, p in enumerate(plans, 1):
         rr = check_plan(i, p, bid)
         x = p.model_dump()
-        x.update(rr=rr, met=[], in_kill_zone=(not name.upper().startswith(v11.CRYPTO)) if p.in_kill_zone is None
+        x.update(rr=rr, met=[], in_kill_zone=(not v11.no_hours(name)) if p.in_kill_zone is None
                  else p.in_kill_zone)
         watched.append(x)
     until = alarms_end(now)

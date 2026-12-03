@@ -124,7 +124,7 @@ def check_missing():
     happened yet)."""
     now, m1, m5, m15, h1 = walk()
     bid = m1[-1][4]
-    out = v11.pack("XAUUSD", m1, m5, m15, h1, bid, bid + 0.3, now, 2, ath=bid + 200, news=[])
+    out = v11.pack("EURUSD", m1, m5, m15, h1, bid, bid + 0.3, now, 2, ath=bid + 200, news=[])  # full V11
     assert not {"candidates", "checklist", "wait_for", "alarm"} & set(out) and len(json.dumps(out)) < 30_000
     assert set(out["structure_breaks"]) == {"D1", "H4", "H1", "M15", "M5"} and set(out["ltf_bias"]) == {"M15", "M5"}
     assert set(out["swing_points"]["M5"]) == {"bullish", "bearish"} and out["time"]["next_model_window"]
@@ -148,34 +148,45 @@ def check_missing():
 
 
 def check_24_7():
-    """BTCUSD trades 24/7: no trading-hour rule blocks it (M3, M4, CHECK F, CHECK I's hour, the 2022 Model window);
-    gold keeps them. The same candles at 12:30 ET (NY Lunch, no Kill Zone)."""
+    """XAUUSD and BTCUSD (the operator's rule): no clock, Kill Zone or session-time element at all (no M3 / M4, no
+    CHECK F / I, no Silver Bullet / Opening Range / Model 2, no day profile); another symbol keeps them all. The
+    same candles at 12:30 ET (NY Lunch, no Kill Zone)."""
     now, m1, m5, m15, h1 = walk()
     lunch = v11.at_et(date(2026, 12, 3), 750)
     rows = [[b for b in tfs if b[0] + v11.TF_MIN[tf] * v11.MIN <= lunch] for tf, tfs in
             (("M1", m1), ("M5", m5), ("M15", m15), ("H1", h1))]
     bid = rows[0][-1][4]
-    btc = v11.pack("BTCUSD", *rows, bid, bid + 5, lunch, 2, ath=bid + 9000, news=[])
-    xau = v11.pack("XAUUSD", *rows, bid, bid + 0.3, lunch, 2, ath=bid + 200, news=[])
-    assert btc["time"]["hour_rules"].startswith("off: trades 24/7") and "hour_rules" not in xau["time"]
-    assert btc["checks"]["F_time_distortion"] == "not applied: 24/7" and xau["checks"]["F_time_distortion"] is True
-    assert btc["checks"]["I_large_range_day"]["btc_no_trade_now"] == "not applied: 24/7"
-    for side in ("LONG", "SHORT"):
-        c, g = btc["confirmations"][side], xau["confirmations"][side]
-        assert c["M3 Kill Zone active"] == c["M4 no Time Distortion"] == "✓ not applied: 24/7", c
-        assert g["M3 Kill Zone active"].startswith("✗") and g["M4 no Time Distortion"] == "✗ NY Lunch", g
-        assert "7-9 AM" not in btc["model_criteria"][side]["2022 Model"]
-        assert not [x for x in btc["missing"][side] if x.get("when") == "time"], btc["missing"][side]  # no hour to wait for
-    assert any(x["item"] == "M3" for x in xau["missing"]["LONG"] + xau["missing"]["SHORT"])
-    text = v11.plan_text("BTCUSD", {"side": "LONG", "model": "Turtle Soup", "entry": 90000.0, "sl": 89500.0,
+    eur = v11.pack("EURUSD", *rows, bid, bid + 0.3, lunch, 2, ath=bid + 200, news=[])
+    assert eur["checks"]["F_time_distortion"] is True and "kill_zones" in eur["time"]
+    assert eur["confirmations"]["LONG"]["M3 Kill Zone active"].startswith("✗")
+    assert any(x["item"] == "M3" for x in eur["missing"]["LONG"] + eur["missing"]["SHORT"])
+    for name in ("BTCUSD", "XAUUSD"):
+        out = v11.pack(name, *rows, bid, bid + 0.3, lunch, 2, ath=bid + 200, news=[])
+        assert out["time"] == {"et": "Thu 12-03 12:30"}, out["time"]
+        assert not {"F_time_distortion", "I_large_range_day"} & set(out["checks"]) and list(out["sessions"]) == ["judas_swing"]
+        assert "model_2" not in out["entry_models"] and not {"time_distortion", "hour_rules"} & set(out["rules"])
+        for side in ("LONG", "SHORT"):
+            assert [k.split()[0] for k in out["confirmations"][side]] == ["M1", "M2", "S1", "S2", "S3", "S4", "S5",
+                                                                          "S6", "S7"], out["confirmations"][side]
+            assert not {"Silver Bullet", "Opening Range", "Model 2"} & set(out["model_criteria"][side])
+            assert "7-9 AM" not in out["model_criteria"][side]["2022 Model"]
+            assert not [x for x in out["missing"][side] if x["item"] in ("M3", "SECTION 5")], out["missing"][side]
+        text = json.dumps(out)
+        for word in ("Kill Zone", "Silver Bullet", "Lunch", "Time Distortion", "macro", "7-9 AM"):
+            assert word not in text, (name, word)
+    for name in ("BTCUSD", "XAUUSD"):
+        text = v11.plan_text(name, {"side": "LONG", "model": "Turtle Soup", "entry": 90000.0, "sl": 89500.0,
                                     "tp1": 91200.0, "rr": 2.4, "met": [lunch],
                                     "conditions": [{"when": "price_below", "level": 89900.0}]}, 90100.0, lunch, 2)
-    assert "(btc)" in text and "· 24/7" in text and "Kill Zone" not in text, text
+        assert "Kill Zone" not in text and "orari" not in text and "Bid 90100.00 · 18:30 Tiranë\n" in text, text
+    assert "Kill Zone: —" in v11.plan_text("EURUSD", {"side": "LONG", "model": "x", "entry": 1.0, "sl": 0.9,
+                                                       "tp1": 1.3, "rr": 3.0, "met": [lunch], "conditions": [
+                                                           {"when": "price_below", "level": 0.95}]}, 1.0, lunch, 2)
 
 
 def check_plans():
-    """A watched plan completes only when all its conditions happened in order, the last one inside a Kill Zone for
-    gold; its invalidation, when it comes first, cancels it. And the Telegram texts."""
+    """A watched plan completes only when all its conditions happened in order, the last one inside a Kill Zone when
+    the plan asks; its invalidation, when it comes first, cancels it. And the Telegram texts."""
     d = date(2026, 12, 3)
     at = lambda minute: v11.at_et(d, minute)  # noqa: E731
 
@@ -203,7 +214,7 @@ def check_plans():
     for part in ("🔔 ALARMI V11 · XAUUSD (xau) · Thu 12-03 10:20 ET", "Plani SHORT u plotësua (2022 Model):",
                  "✓ çmimi kaloi mbi 101.00 (10:01 ET)", "✓ M15 mbylli nën 99.50 (10:15 ET)",
                  "Plani: Entry 100.00 · SL 102.20 · TP1 95.00 · TP2 93.00 · RR 1:2.3", "Shënimi: SHORT te FVG",
-                 "Bid 99.30 · 16:20 Tiranë · Kill Zone: London Close, Silver Bullet AM",
+                 "Bid 99.30 · 16:20 Tiranë\n",
                  "👉 Kopjoje gjithë këtë mesazh dhe dërgoja Claude-it ose Gemini-t."):
         assert part in text, (part, text)
     text = v11.cancel_text("BTCUSD", dict(plan(), cancelled=at(605)), at(606), 2)
@@ -218,7 +229,7 @@ def check_real_candles():
     out = v11.pack("XAUUSD", m1, m5, m15, h1, 3639.80, 3640.10, now, 2, ath=4381.0, news=[])
     text = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
     assert len(text) < 25_000, len(text)
-    assert out["time"]["silver_bullet"] == "AM Session Silver Bullet" and out["quote"]["spread"] == 0.3
+    assert out["time"] == {"et": "Wed 12-02 10:30"} and out["quote"]["spread"] == 0.3  # gold: no clock rule
     liq = out["liquidity"]
     assert (liq["PDH"], liq["PDL"], liq["ny_midnight_open"]) == (3677.38, 3587.57, 3601.48), liq
     assert (liq["asian_range"]["high"], liq["asian_range"]["low"]) == (3606.47, 3570.77)
@@ -228,7 +239,7 @@ def check_real_candles():
     assert out["checks"]["H_ath"] == {"ath": 4381.0, "at_or_above_ath": False, "source": "whole monthly history"}
     assert all(r["age_days"] <= 60 and r["status"] != "INVALID" for rows in out["pda_arrays"].values() for r in rows)
     assert not {"candidates", "checklist"} & set(out)  # the analysis decides entry / SL / TP and the trade
-    assert out["confirmations"]["LONG"]["M3 Kill Zone active"] == "✓ London Close, Silver Bullet AM"
+    assert "M3 Kill Zone active" not in out["confirmations"]["LONG"]  # gold: no hour rule
     assert all(set(out[k]) == {"LONG", "SHORT"} for k in ("confirmations", "model_criteria", "missing"))
 
 if __name__ == "__main__":
