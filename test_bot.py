@@ -164,10 +164,23 @@ def check_step():
         sent.append((url, token, json.loads(text)))
         return {"ok": True, "session_id": "s", "session_url": "https://claude.ai/code/s"}
 
+    async def telegram(text):
+        alerts.append(text)
+        return True
+
+    alerts = []
     live.fire = fire
     d = SimpleNamespace(quote=quote, candles=candles, snapshot=snapshot, news=news, state={}, save=lambda: None,
-                        log_path=log_path, env={"CLAUDE_TASK_URL": "https://api", "CLAUDE_TASK_TOKEN": "tok"}.get)
+                        log_path=log_path, env={"CLAUDE_TASK_URL": "https://api", "CLAUDE_TASK_TOKEN": "tok"}.get,
+                        telegram=telegram)
     asyncio.run(live.step(d, core.ny_ms(datetime(2026, 12, 2, 15, 50))))
+    status = live.status(d, core.ny_ms(datetime(2026, 12, 2, 15, 52)))  # bot_status
+    assert (status["last_step"], status["minutes_since_last_step"], status["calls_left_today"]) == \
+        ("12-02 15:50 MT5 (14:50 Tirana)", 2.0, 5), status
+    assert status["candidates_today"] == [{"candidate_id": "XAUUSD-1202-1545-BUY", "placed": "12-02 15:45 MT5 (14:45 Tirana)",
+                                           "side": "BUY", "skip": None, "claude": "sent"}], status
+    assert status["claude_calls_today"] == [{"candidate_id": "XAUUSD-1202-1545-BUY", "at": "12-02 15:50 MT5 (14:50 Tirana)",
+                                             "ok": True, "session_url": "https://claude.ai/code/s"}] and alerts == []
     assert len(sent) == 1, sent
     body = sent[0][2]
     assert body["candidate_id"] == "XAUUSD-1202-1545-BUY" and body["context"] == {"meta": {"symbol": "XAUUSD"}}
@@ -188,6 +201,43 @@ def check_step():
     assert {e["strategy_version"] for e in events} == {"1.1"} and all("ms" in e for e in events)
     total, samples = d.state["spreads"]["15"]  # the hour-of-day spread table: 15:50 and 15:55
     assert samples == 2 and round(total, 6) == 0.6
+
+
+def check_failed_call():
+    """A call to Claude that fails (HTTP error, timeout): a Telegram alert, and bot_status shows the error."""
+    m5, m15, h1 = tc.load("M5"), tc.load("M15"), tc.load("H1")
+    alerts = []
+
+    async def candles(symbol, tf, count):
+        return {"M5": m5, "M15": m15, "H1": h1, "M1": m5}[tf]
+
+    async def quote(symbol):
+        return 2, 3650.10, 3650.40
+
+    async def snapshot(symbol):
+        return {}
+
+    async def news(now):
+        return {"news_status": "ok", "events": []}
+
+    async def telegram(text):
+        alerts.append(text)
+        return True
+
+    async def failing(url, token, text):
+        return {"ok": False, "error": "HTTP 500: boom"}
+
+    live.fire = failing
+    d = SimpleNamespace(quote=quote, candles=candles, snapshot=snapshot, news=news, state={}, save=lambda: None,
+                        log_path=Path(tempfile.mkdtemp()) / "hybrid.jsonl", telegram=telegram,
+                        env={"CLAUDE_TASK_URL": "https://api", "CLAUDE_TASK_TOKEN": "tok"}.get)
+    asyncio.run(live.step(d, core.ny_ms(datetime(2026, 12, 2, 15, 50))))
+    assert alerts == ["Boti: thirrja e Opus-it dështoi – HTTP 500: boom"], alerts
+    status = live.status(d, core.ny_ms(datetime(2026, 12, 2, 15, 55)))
+    assert status["candidates_today"][0]["claude"] == "call failed: HTTP 500: boom"
+    assert status["claude_calls_today"] == [{"candidate_id": "XAUUSD-1202-1545-BUY", "at": "12-02 15:50 MT5 (14:50 Tirana)",
+                                             "ok": False, "error": "HTTP 500: boom"}]
+    assert status["calls_left_today"] == 6 and status["claude_configured"] and not status["trading_enabled"]
 
 
 def check_v11_pricing():
@@ -273,6 +323,7 @@ if __name__ == "__main__":
     check_prefilter()
     check_fire()
     check_step()
+    check_failed_call()
     check_v11_pricing()
     check_first_test_m5()
     check_weekly()

@@ -556,7 +556,7 @@ async def check_http():
             assert result.is_error and "Unknown timeframe" in result.content[0].text, result.content[0].text
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data", "get_sniper_context", "send_telegram"}
+            assert set(tools) == {"get_prices", "get_market_data", "get_sniper_context", "send_telegram", "bot_status"}
             assert {n for n, t in tools.items() if not t.annotations.read_only_hint} == {"send_telegram"}
             words = " ".join(tools[n].description or "" for n in ("get_prices", "get_market_data"))
             assert not any(w in words for w in ("ILOS", "FVG", "BSL", "liquidity", "LEVELS", "skill")), words
@@ -574,6 +574,9 @@ async def check_http():
             assert result.is_error and "EURJPY is not a symbol on this IC Markets account" in result.content[0].text
             await check_sniper_context(client)
             await check_send_telegram(client)
+            status = json.loads((await client.call_tool("bot_status", {})).content[0].text)
+            assert {"last_step", "candidates_today", "claude_calls_today", "calls_left_today"} <= set(status), status
+            assert status["calls_left_today"] == 6 and status["trading_enabled"] is False, status
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",

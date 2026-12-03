@@ -76,6 +76,15 @@ nuk duhet mbushje. Me të shkon edhe një `get_sniper_context`. Claude e kontrol
 Çdo kandidat, thirrje, përgjigje e Claude-it dhe çfarë bëri çmimi pas saj shkruhen te `/data/hybrid.jsonl`, me
 `strategy_version`. Boti regjistron edhe spread-in live sipas orës (`/raw/<MCP_SECRET>/spreads`).
 
+**`bot_status`** (read-only, te lidhja IC Markets Raw Data) tregon gjendjen e botit:
+- kur bëri hapin e fundit M5, dhe gabimin e fundit nëse pati;
+- kandidatët e sotëm: ora, BUY/SELL, pse u ndal ose nëse shkoi te Claude;
+- thirrjet e sotme te Claude: ok me `session_url`, ose gabimi;
+- sa thirrje kanë mbetur sot.
+
+Kur një thirrje te Claude dështon (gabim HTTP ose timeout), vjen në Telegram:
+"Boti: thirrja e Opus-it dështoi – <gabimi>".
+
 **Çdo të hënë në 08:00 (ora e Durrësit)** vjen në Telegram raporti i javës:
 - sa kandidatë pati, sa pranoi dhe sa refuzoi Claude;
 - R-ja e të pranuarve, e të refuzuarve dhe e të gjithëve;

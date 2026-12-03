@@ -197,6 +197,8 @@ async def step(d, now):
         if res["ok"]:
             st["fires"].append(now)
             st["sweeps"].append(o["id"])
+        else:  # an HTTP error or a timeout: the operator must know Claude was not woken
+            await d.telegram(f"Boti: thirrja e Opus-it dështoi – {res['error']}")
     t1 = [b[0] for b in bars["M1"]]
     for item in list(st["open"]):  # what price did: the same engine as the backtest
         o = item["order"]
@@ -213,7 +215,53 @@ async def step(d, now):
     st["seen"] = {k: v for k, v in st["seen"].items() if v > week}
     st["fires"] = [f for f in st["fires"] if f > week]
     st["sweeps"] = st["sweeps"][-50:]
+    st["last_step"] = now
     d.save()
+
+
+def status(d, now):
+    """bot_status: the last M5 step, today's candidates and Claude calls (the MT5 trading day), the calls left today."""
+    day = core.bucket(now, "D1")
+    start = core.ny_ms(day)
+    lines = []
+    if d.log_path.exists():  # ponytail: reads the whole log; keep only the tail if it grows past a few MB
+        for raw in d.log_path.read_text().splitlines():
+            try:
+                x = json.loads(raw)
+            except ValueError:
+                continue
+            if x.get("ms", 0) >= start:
+                lines.append(x)
+    at = lambda ms: ms and f"{core.when(ms)} MT5 ({tirana(ms)} Tirana)"  # noqa: E731
+    fires = {x["candidate_id"]: x for x in lines if x.get("event") == "fire"}
+    unsent = {x["candidate_id"] for x in lines if x.get("event") == "not fired"}
+    st, err = d.state.get("hybrid", {}), d.state.get("hybrid_error")
+    last = st.get("last_step")
+
+    def claude(cid, skip):
+        if skip:
+            return "not sent"
+        if cid in unsent:
+            return "not sent: CLAUDE_TASK_URL / CLAUDE_TASK_TOKEN not set"
+        f = fires.get(cid)
+        return "sent" if f and f.get("ok") else f"call failed: {f.get('error')}" if f else "pending"
+
+    used = sum(core.bucket(f, "D1") == day for f in st.get("fires", []))
+    return {
+        "strategy_version": VERSION, "trading_enabled": CONFIG["trading"]["enabled"],
+        "claude_configured": bool(d.env("CLAUDE_TASK_URL") and d.env("CLAUDE_TASK_TOKEN")),
+        "now": at(now), "trading_day": f"{day:%m-%d}",
+        "last_step": at(last), "minutes_since_last_step": last and round((now - last) / core.MIN, 1),
+        "last_step_error": err and {"at": at(err["ms"]), "error": err["error"]},
+        "candidates_today": [{"candidate_id": x["candidate_id"], "placed": x["candidate"].get("placed"),
+                              "side": x["candidate"].get("side"), "skip": x.get("skip"),
+                              "claude": claude(x["candidate_id"], x.get("skip"))}
+                             for x in lines if x.get("event") == "candidate"],
+        "claude_calls_today": [{"candidate_id": cid, "at": at(f["ms"]), "ok": f.get("ok"),
+                                **({"session_url": f.get("session_url")} if f.get("ok") else {"error": f.get("error")})}
+                               for cid, f in fires.items()],
+        "calls_left_today": max(0, CONFIG["hybrid"]["max_fires_per_day"] - used),
+    }
 
 
 def last_monday_8(now):
@@ -317,6 +365,7 @@ async def run(d):
             await step(d, now)
         except Exception as e:
             log.warning("hybrid step failed: %s", e)
+            d.state["hybrid_error"] = {"ms": now, "error": str(e)[:300]}
         try:
             await weekly(d, now)
         except Exception as e:

@@ -1088,6 +1088,22 @@ async def hybrid_news(now):
     return {**out, "events": [{"ms": t, "title": title} for t, title, _ in news_cache["events"]]}
 
 
+HYBRID = SimpleNamespace(  # the hybrid mode shares this process's cTrader connection, candle cache and core/
+    ready=lambda: ct.ready.is_set(), quote=quote, news=hybrid_news, env=env, state=state, save=save,
+    log_path=HYBRID_LOG, telegram=lambda text: telegram(text),
+    candles=lambda symbol, tf, count: history(symbol, tf, count, None, now_ms()),
+    snapshot=lambda symbol: sniper_json(symbol))
+
+
+@tool(on=raw, name="bot_status")
+async def bot_status() -> str:
+    """The XAUUSD sniper bot (hybrid mode) right now, read-only: the time of its last M5 step (and its last error),
+    today's candidates (MT5 trading day: placed time, BUY/SELL, why the bot skipped it, whether Claude was woken),
+    today's calls to the Claude scheduled task (ok with the session_url, or the error) and how many calls are left
+    today. Times in MT5 server time and Tirana."""
+    return json.dumps(live.status(HYBRID, now_ms()), ensure_ascii=False, separators=(",", ":"))
+
+
 async def history_csv(request):
     """GET /raw/<secret>/history?symbol=XAUUSD&tf=M1&from=2025-01-01&to=2025-02-01 (UTC dates, at most 32 days):
     closed Bid candles as CSV (open time in UTC ms), for the offline backtest. Read-only."""
@@ -1142,12 +1158,7 @@ async def main():
     app = build_app(secret)
     # access_log off: every request line would print the secret URL into the logs
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT", "8080")), access_log=False))
-    hybrid = SimpleNamespace(  # the hybrid mode shares this process's cTrader connection, candle cache and core/
-        ready=ct.ready.is_set, quote=quote, news=hybrid_news, env=env, state=state, save=save, log_path=HYBRID_LOG,
-        telegram=telegram,
-        candles=lambda symbol, tf, count: history(symbol, tf, count, None, now_ms()),
-        snapshot=lambda symbol: sniper_json(symbol))
-    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(hybrid))]
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(HYBRID))]
     try:
         await server.serve()
     finally:
