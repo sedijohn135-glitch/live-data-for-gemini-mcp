@@ -62,6 +62,14 @@ Lidhja `https://<domain>/raw/<MCP_SECRET>` ka katër tool-e:
   - `missing`: çfarë mungon, me nivelin ose orën e saktë, gati për alarm.
 - **Lajmet:** lajmet USD me ndikim të lartë.
 
+**BTC 24/7:** BTCUSD (dhe kripto të tjera) tregtohet natë e ditë, prandaj asnjë rregull orari i V11 nuk e bllokon:
+- M3 dhe M4 dalin "✓ not applied: 24/7";
+- CHECK F dhe rregulli 9:30–10:30 i CHECK I nuk zbatohen;
+- modeli 2022 nuk ka dritaren 7–9 AM;
+- "missing" nuk ka pritje orësh.
+
+Kill Zones mbeten vetëm si kontekst. Ari (XAUUSD) i mban të gjitha rregullat e orarit.
+
 Pragjet që V11 i lë të hapura janë te fusha `rules`. Entry/SL/TP nuk i jep serveri: i ndërton AI-ja nga këto
 nivele të sakta.
 

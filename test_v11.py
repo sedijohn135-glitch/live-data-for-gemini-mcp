@@ -147,6 +147,31 @@ def check_missing():
     assert d1 and (d1[0]["when"], d1[0]["timeframe"]) == ("close_below", "D1") and d1[0]["level"] < bid
 
 
+def check_24_7():
+    """BTCUSD trades 24/7: no trading-hour rule blocks it (M3, M4, CHECK F, CHECK I's hour, the 2022 Model window);
+    gold keeps them. The same candles at 12:30 ET (NY Lunch, no Kill Zone)."""
+    now, m1, m5, m15, h1 = walk()
+    lunch = v11.at_et(date(2026, 12, 3), 750)
+    rows = [[b for b in tfs if b[0] + v11.TF_MIN[tf] * v11.MIN <= lunch] for tf, tfs in
+            (("M1", m1), ("M5", m5), ("M15", m15), ("H1", h1))]
+    bid = rows[0][-1][4]
+    btc = v11.pack("BTCUSD", *rows, bid, bid + 5, lunch, 2, ath=bid + 9000, news=[])
+    xau = v11.pack("XAUUSD", *rows, bid, bid + 0.3, lunch, 2, ath=bid + 200, news=[])
+    assert btc["time"]["hour_rules"].startswith("off: trades 24/7") and "hour_rules" not in xau["time"]
+    assert btc["checks"]["F_time_distortion"] == "not applied: 24/7" and xau["checks"]["F_time_distortion"] is True
+    assert btc["checks"]["I_large_range_day"]["btc_no_trade_now"] == "not applied: 24/7"
+    for side in ("LONG", "SHORT"):
+        c, g = btc["confirmations"][side], xau["confirmations"][side]
+        assert c["M3 Kill Zone active"] == c["M4 no Time Distortion"] == "✓ not applied: 24/7", c
+        assert g["M3 Kill Zone active"].startswith("✗") and g["M4 no Time Distortion"] == "✗ NY Lunch", g
+        assert "7-9 AM" not in btc["model_criteria"][side]["2022 Model"]
+        assert not [x for x in btc["missing"][side] if x.get("when") == "time"], btc["missing"][side]  # no hour to wait for
+    assert any(x["item"] == "M3" for x in xau["missing"]["LONG"] + xau["missing"]["SHORT"])
+    text = v11.alarm_text("BTCUSD", [{"when": "price_below", "level": 90000.0, "side": "LONG", "note": "SSL"}],
+                          90100.0, lunch, 2, 0)
+    assert "(btc)" in text and "24/7: pa kufizim orari" in text and "Kill Zone" not in text, text
+
+
 def check_alarms():
     """The alarms the analysis sets: a wick beyond a level (M1), a close beyond a level on the candle that ends a
     timeframe (M15 at :15, D1 at 17:00 ET), a time; and the Telegram text with the analysis' own note."""
@@ -205,6 +230,7 @@ if __name__ == "__main__":
     check_next_window()
     check_break_level()
     check_missing()
+    check_24_7()
     check_alarms()
     check_real_candles()
     print("v11 checks passed")

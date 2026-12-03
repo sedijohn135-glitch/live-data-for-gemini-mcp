@@ -37,6 +37,10 @@ unchanged.
   - SECTIONS 8 and 9 are yours: the decision, and entry / SL / TP / RR built from the exact levels in the JSON
     (entry at a PDA level, SL beyond a swing point's extreme, TPs at the listed liquidity, FVGs or 50% EQ).
   - news_usd_high → high-impact USD news in ET. rules → how each element was measured.
+- BTCUSD (and any crypto) trades 24/7, night and day: no trading-hour rule of V11 applies to it. M3 and M4 count
+  as ✓ (not applied: 24/7), CHECK F and the 9:30-10:30 AM rule of CHECK I are not applied, the 2022 Model has no
+  7-9 AM window, and NY Lunch or Time Distortion never blocks it. Kill Zones and macros are context only
+  (time.hour_rules says so). XAUUSD keeps every V11 time rule.
 - NO TRADE → end SECTION 8 with WHAT WE WAIT FOR: per direction, what is missing for a trade, with exact levels and
   times (missing lists them ready: keep, drop or add as you judge), and what would cancel the idea. Then call
   set_alarms(symbol, alarms) with the ones you choose, each {when, level, timeframe, time_et, side, note}; the note

@@ -31,6 +31,8 @@ SILVER_BULLETS = (("London Open Silver Bullet", 180, 240), ("AM Session Silver B
 OPENING_RANGES = (("London OR", 90, 120), ("NY KZ OR", 420, 450), ("Equities OR", 570, 600), ("PM OR", 810, 840))
 RANK = (("breaker", 1), ("mitigation", 2), ("FVG", 4), ("OB", 5), ("rejection", 6))  # STEP 2 priority
 PDA_MAX_DAYS = 60  # CHECK E
+CRYPTO = ("BTC", "ETH", "LTC", "XRP", "BCH", "SOL", "ADA", "DOGE", "DOT", "XLM", "LNK", "UNI", "AVAX", "BNB")
+NO_HOURS = "off: trades 24/7, night and day: Kill Zones, macros and Time Distortion are context only, never a block"
 USABLE = ("VALID", "CE REACHED", "INVERSION", "valid", "mitigated")  # statuses a PDA still works with
 RULES = {  # what V11 leaves open, as computed here
     "swings": "strict 3-candle formation (one candle each side)",
@@ -51,6 +53,8 @@ RULES = {  # what V11 leaves open, as computed here
     "displacement": "the FVG's middle candle range >= 2 x ATR10 (M1)",
     "swing_point_tf": "valid for the PDA timeframe or one below; an M1 swing point only for M5/M15 context",
     "structure_breaks": "per timeframe, the last strict swing high (up) / low (down) no candle has closed beyond yet: a close beyond it is the next BOS / MSS that way (BMS on M15 / M5)",
+    "hour_rules": "crypto (BTCUSD...) trades 24/7: M3, M4, CHECK F, the 9:30-10:30 AM rule of CHECK I and the "
+                  "2022 Model's 7-9 AM window are not applied to it; gold keeps every V11 time rule",
     "levels": "Bid prices as on the MT5 chart; a BUY limit fills on the Ask (Bid + spread)",
 }
 
@@ -401,6 +405,9 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
     day = session_day(now)
     t_ = lambda minute, d=day: at_et(d, minute)  # noqa: E731
     clock = time_context(now)
+    all_day = symbol.upper().startswith(CRYPTO)  # 24/7: no trading-hour rule (RULES["hour_rules"])
+    if all_day:
+        clock["hour_rules"] = NO_HOURS
     window_name, window_at = next_window(now, symbol)
     clock["next_model_window"] = f"{window_name} at {stamp(window_at)[-5:]} ET"
     minute = et_minute(now)
@@ -418,17 +425,17 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
     top = max([b[2] for b in h1] + ([ath] if ath else []))
     at_ath = bid >= top - 0.25 * atr.get("H1", 0)
     large = bool(prev and adr20 and prev[2] - prev[3] >= 1.5 * adr20)
-    btc_block = large and symbol.upper().startswith("BTC") and 570 <= minute < 630
+    btc_block = large and symbol.upper().startswith("BTC") and 570 <= minute < 630 and not all_day
     out["checks"] = {
         "B_C_candles": {k: len(tf[k]) for k in ("D1", "H4", "H1", "M15", "M5", "M1")},
         "D_live_candle": "the forming candle of every timeframe is left out",
         "E_pda_staleness": f"PDAs older than {PDA_MAX_DAYS} days are left out",
-        "F_time_distortion": clock["time_distortion"],
+        "F_time_distortion": "not applied: 24/7" if all_day else clock["time_distortion"],
         "G_gap_risk": {"large_gap_active": big(ndog) or big(nwog), "ndog": ndog, "nwog": nwog},
         "H_ath": {"ath": top, "at_or_above_ath": at_ath,
                   "source": "whole monthly history" if ath else "the H1 candles only (monthly history failed)"},
         "I_large_range_day": {"prev_day_range": prev and prev[2] - prev[3], "adr20": adr20, "large": large,
-                              "btc_no_trade_now": btc_block}}
+                              "btc_no_trade_now": "not applied: 24/7" if all_day else btc_block}}
 
     # SECTION 1, 2, OTE
     htf = {k: bias(tf[k][-300:]) for k in ("D1", "H4", "H1")}
@@ -679,9 +686,11 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
             "M1 HTF bias D1 and H4": (d1b == want and h4b != "UNCLEAR", f"D1 {d1b}, H4 {h4b}"),
             "M2 PDA of this side, MED/HIGH": (bool(near), "; ".join(f"{x['tf']} {x['pda']} {r(x['lo'])}-{r(x['hi'])}"
                                                                   for x in near[:3]) or "none within reach"),
-            "M3 Kill Zone active": (clock["kill_zone_active"], ", ".join(clock["kill_zones"]) or "none"),
-            "M4 no Time Distortion": (not clock["time_distortion"], "NY Lunch" if clock["ny_lunch"] else
-                                      "outside every Kill Zone and macro" if clock["time_distortion"] else "none"),
+            "M3 Kill Zone active": (True, "not applied: 24/7") if all_day else
+            (clock["kill_zone_active"], ", ".join(clock["kill_zones"]) or "none"),
+            "M4 no Time Distortion": (True, "not applied: 24/7") if all_day else
+            (not clock["time_distortion"], "NY Lunch" if clock["ny_lunch"] else
+             "outside every Kill Zone and macro" if clock["time_distortion"] else "none"),
             "S1 " + ("Discount" if up else "Premium") + " (H4)": (
                 h4pd.get("position") == ("DISCOUNT" if up else "PREMIUM"),
                 f"H4 {h4pd['position']} {r(h4pd['pct'])}%" if h4pd else "N/V"),
@@ -707,7 +716,7 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
             "2022 Model": [("a raid (" + ("SSL" if up else "BSL") + " swept)", bool(swept[s])),
                            ("a BOS after the raid", bool(m22.get("bos_after_raid"))),
                            ("an FVG after the raid", bool(m22.get("fvg_after_raid"))),
-                           ("the 7-9 AM ET window", 420 <= minute < 540)],
+                           ("the 7-9 AM ET window", all_day or 420 <= minute < 540)],
             "Turtle Soup": [("an old " + ("low" if up else "high") + " swept and price back inside",
                              any(t["back_inside"] for t in models[name].get("turtle_soup", []))),
                             ("discount" if up else "premium", ok["S1"]), ("a Kill Zone", ok["M3"])],
@@ -778,7 +787,7 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
                      when=f"price_{toward}", level=o15["0.618"])
             elif not (o15 and o15["side"] == name):
                 need("S7", f"an M15 leg {'up' if up else 'down'} first, for an OTE this way")
-        if not any(all(v for _, v in c) for c in crit.values()):
+        if not all_day and not any(all(v for _, v in c) for c in crit.values()):  # 24/7: no hour to wait for
             window_name, at = next_window(now, symbol)
             need("SECTION 5", f"{window_name} starts at {stamp(at)[-5:]} ET: a window where a model can form",
                  when="time", time_et=stamp(at)[-5:])
@@ -835,6 +844,8 @@ def alarm_text(symbol, hits, bid, now, digits, left):
     name, _, wait = next_zone(now)
     later = f"{wait // 60}h{wait % 60:02d}m" if wait >= 60 else f"{wait} min"
     kz = "Kill Zone: " + ", ".join(zones) if zones else f"jashtë Kill Zone (e radhës: {name} pas {later})"
+    if symbol.upper().startswith(CRYPTO):
+        kz = "24/7: pa kufizim orari"
     tirana = datetime.fromtimestamp(now / 1000, ZoneInfo("Europe/Tirane")).strftime("%H:%M")
     word = {"XAUUSD": "xau", "BTCUSD": "btc"}.get(symbol.upper(), symbol.lower())
     lines = [f"🔔 ALARMI V11 · {symbol} ({word}) · {stamp(now)} ET",
