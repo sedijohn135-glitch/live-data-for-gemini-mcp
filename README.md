@@ -25,78 +25,31 @@ Ky server (në Railway) lexon çmimet e sakta nga llogaria jote IC Markets në c
     (të paprekura ose pjesërisht të mbushura), order block-et dhe breaker-at (me statusin "untouched"/"tapped") dhe
     SWEEP/BREAK-et e fundit.
 
-## `get_sniper_context` (lidhja `/raw/`, për Claude me skill-in gold-sniper-entry)
-Një thirrje e vetme, ~1 s me historinë në cache, kthen një JSON kompakt (~10–13 KB) me të gjithë numrat e analizës
-snajper, të llogaritur nga qirinjtë Bid të IC Markets, në orën MT5. Kështu Claude nuk i rishkruan qirinjtë në CSV.
-Përmbajtja:
-- meta, ATR14 (H1/M15/M5) dhe ADR5;
-- nivelet PDH/PDL, PWH/PWL, PMH/PML, mesnata dhe sesionet;
-- pool-et me "taken"/"untaken": swing-et e paprekura, EQH/EQL, numrat e rrumbullakët;
-- PDA-të për H4–M1: FVG me CE dhe kuadrantet, OB, breaker, propulsion, rebalance;
-- strong zones, struktura (BOS/MSS) dhe premium/discount;
-- day_bias (Judas / mesnata) dhe runs_today;
-- zero_float: statistika e testit të parë mbi M5 të 20 ditëve të fundit, me hyrjen e rekomanduar e* = p30;
-- lajmet USD me impakt të lartë;
-- me `check_order`, statusi i një limit-i: untouched / filled / first_test_missed (anuloje) / expired.
+## V11 original në Claude dhe Gemini (lidhja `/raw/`)
+Lidhja `https://<domain>/raw/<MCP_SECRET>` jep **vetëm të dhëna**, pa asnjë llogaritje dhe pa asnjë metodë:
+- `get_prices`: Bid, Ask, spread dhe ora (UTC, Tiranë, New York, MT5);
+- `get_market_data`: qirinjtë e çdo simboli të llogarisë, nga MN1 deri M1, të njëjtët si në MT5.
 
-Përkufizimet janë te paketa `core/`, e njëjta që do të përdorë boti, që boti dhe Claude të shohin të njëjtët numra.
-Lajmet vijnë nga kalendari publik i ForexFactory (`NEWS_URL`, ose `off`); kur nuk lexohet, JSON-i thotë
-`news_status: unavailable`, kurrë "s'ka lajme".
+Analizën e bën vetë AI-ja, me skill-in **`skill/v11-original`**: teksti origjinal i ICT Sniper V11 (PDF-ja), i
+pandryshuar. Në krye i është shtuar vetëm një bllok i shkurtër:
+- qirinjtë e lidhjes zëvendësojnë 6 screenshot-et (D1, H4, H1, M15, M5, M1, në orën e New York-ut);
+- kur shkruan "xau" ose "btc", analiza nis menjëherë.
 
-## Boti snajper XAUUSD (`docs/TASK_bot.md`)
-Boti punon brenda këtij serveri, pa shërbim të dytë në Railway. **Nuk vendos asnjë urdhër:** kodi i urdhrave nuk
-ekziston dhe `config.yaml` ka `trading.enabled: false`.
+Si ta përdorësh:
+1. **Claude:** ngarko `v11-original.zip` te Skills. Si konektor përdor lidhjen raw. Shkruaj `xau` ose `btc`.
+2. **Gemini:** ngarko të njëjtin skill. Si konektor përdor lidhjen raw, jo `/mcp/`, sepse `/mcp/` shton nivelet
+   LEVELS. Shkruaj `xau` ose `btc`.
 
-**Strategjia v1.1** (`strategy/` mbi `core/`, `config.yaml`) është e njëjta në backtest dhe live:
-1. Merret një pool likuiditeti: PDH/PDL, Asian, London KZ, NY KZ i mëparshëm, swing M15 ose EQH/EQL.
-2. Një mbyllje M5 thyen swing-un e kundërt para X-it (CHoCH), brenda 12 qirinjve, me një qiri displacement.
-3. Limit-i vendoset **0.10×ATR(M15) para** buzës së afërt të FVG-së së parë të pambushur (M15), kurrë më thellë.
-4. SL vendoset përtej skajit të largët të FVG-së, TP në 2R.
-5. Të gjitha nivelet llogariten në **Bid** për të dyja anët. Për MT5: BUY hyrja + spread; SELL SL dhe TP + spread.
-6. **Testi i parë** gjykohet me qirinj M5 të mbyllur: një M5 erdhi brenda 0.2×ATR pa e mbushur, një M5 më vonë u
-   largua 0.5×ATR, dhe atëherë limit-i anulohet. Limit-i anulohet edhe kur skadon (120 min).
-7. Asnjë mbushje ±30 min nga lajmet USD me impakt të lartë.
-8. Koha: çdo orë përveç NY Lunch (19–20 MT5) dhe 23:00–01:00. Dritaret V17 janë kontekst, jo filtër:
-   - London OR, NY OR, PM OR dhe Last Hour;
-   - macro-t ICT ±10 min;
-   - kill zone-t dhe Silver Bullet-et.
+## Boti snajper XAUUSD — i ndalur
+Boti është ndalur me `config.yaml`: `hybrid.enabled: false`, dhe `trading.enabled: false` si gjithmonë. Tani:
+- nuk kërkon kandidatë dhe nuk zgjon Claude-in;
+- nuk dërgon mesazhe në Telegram dhe nuk dërgon raportin e së hënës;
+- tool-et e tij (`get_sniper_context`, `send_telegram`, `bot_status`) u hoqën nga lidhja raw.
 
-   Ato dalin te kandidati dhe te `meta.window`.
-
-**Modi hibrid (§6H)** kontrollon në çdo mbyllje M5. Kur gjen një kandidat, e filtron:
-- duhet të mund të mbushet brenda orarit;
-- jo në NY lunch;
-- asnjë lajm i fortë ±30 min;
-- maksimum 6 në ditë, 20 min pushim mes tyre, një herë për sweep.
-
-Pastaj zgjon task-un tënd të Claude-it me kandidatin: nivelet Bid, çmimet MT5, dritaret V17 dhe dritaret e lajmeve ku
-nuk duhet mbushje. Me të shkon edhe një `get_sniper_context`. Claude e kontrollon dhe ta dërgon në Telegram me tool-in
-**`send_telegram`** (vetëm te chat-i yt, maksimum 20 mesazhe në orë).
-
-Çdo kandidat, thirrje, përgjigje e Claude-it dhe çfarë bëri çmimi pas saj shkruhen te `/data/hybrid.jsonl`, me
-`strategy_version`. Boti regjistron edhe spread-in live sipas orës (`/raw/<MCP_SECRET>/spreads`).
-
-**`bot_status`** (read-only, te lidhja IC Markets Raw Data) tregon gjendjen e botit:
-- kur bëri hapin e fundit M5, dhe gabimin e fundit nëse pati;
-- kandidatët e sotëm: ora, BUY/SELL, pse u ndal ose nëse shkoi te Claude;
-- thirrjet e sotme te Claude: ok me `session_url`, ose gabimi;
-- sa thirrje kanë mbetur sot.
-
-Kur një thirrje te Claude dështon (gabim HTTP ose timeout), vjen në Telegram:
-"Boti: thirrja e Opus-it dështoi – <gabimi>".
-
-**Çdo të hënë në 08:00 (ora e Durrësit)** vjen në Telegram raporti i javës:
-- sa kandidatë pati, sa pranoi dhe sa refuzoi Claude;
-- R-ja e të pranuarve, e të refuzuarve dhe e të gjithëve;
-- e njëjta ndarje sipas dritareve V17.
-
-Raporti i parë vjen të hënën pas deploy-it.
-
-**Si ta lidhësh Claude-in (një herë):**
-1. Hap **claude.ai/code/routines** → scheduled task i ri: modeli Opus, konektori **IC Markets Raw Data**. Ngjit
-   prompt-in e seksionit 6H te `docs/TASK_bot.md`.
-2. Shto një **API trigger**. Kopjo URL-në dhe token-in `sk-ant-oat01-…`: tregohet vetëm një herë.
-3. Në Railway → Variables shto `CLAUDE_TASK_URL` dhe `CLAUDE_TASK_TOKEN`. Pa to, kandidatët vetëm regjistrohen.
+Kodi mbetet në repo, me gjithë historinë në git, nëse do t'i rikthehesh:
+- `core/`, `strategy/`, `live/`, `backtest/`;
+- dosjet e detyrave te `docs/`;
+- raportet e backtest-eve te `report/out/`.
 
 **Phase 1, backtest-i, që bëhet offline, jo në Railway:**
 1. Instalo: `pip install -r requirements-backtest.txt`.
@@ -147,14 +100,15 @@ nëse porta kalon.
    | `DATA_DIR` | `/data` |
    | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë; bosh = llogaria e parë **live** |
    | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | për HYR TANI: token-i nga @BotFather, ID-ja nga @userinfobot |
-   | `NEWS_URL` | opsionale: kalendari i lajmeve për `get_sniper_context` (default: ForexFactory; `off` = pa lajme) |
-   | `CLAUDE_TASK_URL`, `CLAUDE_TASK_TOKEN` | për modin hibrid: URL-ja dhe token-i i API trigger-it të scheduled task-ut të Claude-it |
+   | `NEWS_URL`, `CLAUDE_TASK_URL`, `CLAUDE_TASK_TOKEN` | nuk përdoren më: ishin për botin, që tani është i ndalur |
 
 3. **Attach Volume** me mount path `/data`. Aty ruhet token-i i rinovuar: cTrader e ndryshon çdo ~30 ditë dhe
    serveri e rinovon vetë.
 4. **Settings → Networking → Generate Domain**.
 
-Linku për Gemini: `https://<domain>/mcp/<MCP_SECRET>`. Për një AI që analizon vetë, pa asnjë metodë (p.sh. Claude), përdor `https://<domain>/raw/<MCP_SECRET>`: jep vetëm çmimet dhe qirinjtë e çdo simboli të llogarisë IC Markets (ar, kripto, forex, indekse si US30), pa LEVELS dhe pa tool-et e ILOS-it. Mos e ndaj: kushdo me të lexon çmimet (tregtim nuk bëhet
+Linku për ILOS në Gemini: `https://<domain>/mcp/<MCP_SECRET>`. Për V11 në Claude dhe Gemini përdor
+`https://<domain>/raw/<MCP_SECRET>`: jep vetëm çmimet dhe qirinjtë e çdo simboli të llogarisë IC Markets (ar,
+kripto, forex, indekse si US30), pa LEVELS dhe pa tool-et e ILOS-it. Mos e ndaj: kushdo me të lexon çmimet (tregtim nuk bëhet
 dot).
 
 ### 3. Gemini

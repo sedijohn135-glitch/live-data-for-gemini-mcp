@@ -26,7 +26,7 @@ import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import Field
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
@@ -860,11 +860,6 @@ async def warm_up():
             await ct.symbol(s)
         except Exception as e:
             log.warning("warm-up %s: %s", s, e)
-    try:  # the gold history of get_sniper_context, so its first call is already fast
-        for tf, count in (("M1", 2000), ("M5", 20 * 288 + 300), ("M15", 20 * 96 + 100), ("H1", 1500)):
-            await history("XAUUSD", tf, count, None, now_ms())
-    except Exception as e:
-        log.warning("warm-up sniper history: %s", e)
 
 
 RAW_SYMBOL = Annotated[str, Field(description="Any symbol of the user's IC Markets account, named as there, "
@@ -955,89 +950,8 @@ async def news(now):
                        if now - 3_600_000 <= t <= now + 3 * 3_600_000]}
 
 
-def mt5_input(text, now):
-    """'MM-DD HH:MM' MT5 server time -> ms (this year, or last year for a date far ahead of now)."""
-    try:
-        moment = datetime.strptime(f"{server_time(now).year}-{text.strip()}", "%Y-%m-%d %H:%M")
-    except ValueError:
-        raise ValueError(f"Time {text!r} must be MM-DD HH:MM in MT5 server time, e.g. 12-02 15:30") from None
-    return ny_ms(moment.replace(year=moment.year - 1) if moment > server_time(now) + timedelta(days=180) else moment)
-
-
-class CheckOrder(BaseModel):
-    side: Literal["BUY", "SELL"]
-    entry: float = Field(description="The limit price as placed in MT5 (a BUY fills when the Ask reaches it)")
-    placed_at: str = Field(description="MM-DD HH:MM, MT5 server time")
-    expires_at: str = Field(description="MM-DD HH:MM, MT5 server time")
-
-
-@tool(on=raw, name="get_sniper_context")
-async def sniper_context(
-    symbol: RAW_SYMBOL = "XAUUSD",
-    lookback_days: Annotated[int, Field(ge=1, le=60, description="Trading days of M5 history for zero_float")] = 20,
-    range_atr_mult: Annotated[float, Field(gt=0, le=20, description="Pools and PDAs within this many ATR14(H1) of the bid")] = 3.0,
-    check_order: Annotated[CheckOrder | None, Field(description="A pending limit order to check, or null")] = None,
-) -> str:
-    """Every number a gold sniper analysis needs, computed in one call from the user's IC Markets candles:
-    compact JSON. Call it once per analysis instead of re-computing from get_market_data.
-    Read-only. Prices are Bid (as the MT5 chart), points = price units; times are MT5 server time (New York + 7h),
-    MM-DD HH:MM, candle open times; HH:MM alone = today. Closed candles only for ATR, swings, structure, displacement
-    and statistics; the forming candle counts for filled / taken / touched.
-    - meta: bid, ask, spread, time, last_m1, market_open (last M1 candle <= 5 min old), window = the V17 windows
-      now (ICT Asian range 02-07, Asia session 01-09, London OR 08:30-09, London KZ 09-12, London Silver Bullet
-      10-11, NY OR 14-14:30, NY KZ 14-17, NY AM Silver Bullet 17-18, NY lunch 19-20, PM OR 20:30-21, PM Silver
-      Bullet 21-22, Last Hour 22-23, ICT macro HH:MM = ±10 min around 09:33, 11:03, 15:00, 16:00, 17:00, 18:00,
-      20:20, 22:00, 22:15, 22:40, 22:50), trading_day.
-    - atr: ATR14 (simple mean true range) of H1, M15, M5; ADR5 = mean range of the last 5 closed days.
-    - levels: day open/high/low, midnight_open (open of the 07:00 candle), PDH/PDL, PWH/PWL, PMH/PML; sessions
-      today (asian 02-07, london_kz 09-12, ny_kz 14-17; done=false while still running) and prev_ny_kz.
-    - pools: liquidity within range_atr_mult x ATR14(H1) of the bid, nearest first, one line each: name, price,
-      xN members, timeframes, swing time(s), then "taken HH:MM" (the first trade beyond it today) or "untaken".
-      Names: the levels above and the finished sessions' H / L; swing high / low = untaken swings (beyond the 2
-      candles on each side, no later trade beyond) of M5/M15/H1/H4, 8 nearest per timeframe, one line when the same
-      price is a swing on several timeframes; EQH / EQL = untaken M1/M5/M15 swings within max(0.30, 0.05 x ATR14
-      M15) of each other, at the extreme one; round = xx00 / xx50. Highs hold buy stops (BSL), lows sell stops (SSL).
-    - pdas: per H4/H1/M15/M5/M1, the 8 nearest within range. FVG (wick: bull when High c1 < Low c3; t = c1): zone,
-      ce, q = [25%, 75%], unfilled = the part no later candle has traded into (null when filled), status unfilled /
-      partial / filled / inverted (inverted_at = the first later close beyond the far edge). OB = the last opposite
-      candle before a displacement candle that closed beyond the last swing: zone = its low-high, open, mt = 50% of
-      its body, status valid / mitigated (traded into) / broken (broken_at = the first close beyond the far side): a
-      broken OB is a breaker, now the opposite role. PB = propulsion block, the opposite candle right before a
-      displacement candle: zone = its body, mt. rebalance = [level, candle price points (any OHLC) within 0.20 of it
-      since the PDA formed] for the edges and CE / mt with >= 2.
-    - displacement: per timeframe the last 3 candles with range >= 2 x ATR10 of the candles before:
-      [time, up/down, range / ATR10]; >= 3 = institutional.
-    - strong_zones: where an unfilled H1/M15 FVG overlaps an unfilled M5/M1 FVG or a M5/M1 OB: zone and members.
-    - structure: per D1/H4/H1/M15/M5 trend (direction of the last break), high / low = the last swing [price, time],
-      bos = the last close beyond the last swing with the trend, mss = the last MSS/CHoCH (the first close beyond the
-      last swing against the trend), as [up/down, swing level, time of that close].
-    - premium_discount: position % of the bid in today's, the previous day's, the H4 dealing (last H4 swing low to
-      high), the IPDA 20/40/60-day and this week's range: 0 = at the low, 100 = at the high (outside = beyond).
-    - day_bias: the Judas / midnight-open bias BULLISH / BEARISH / UNCLEAR of today, with AH, AL (Asian range
-      02-07), MO, ssl_taken, bsl_taken and every move (time, M15 close, new bias).
-    - runs_today: pools taken today in time order (one line when several pools are the same price).
-    - zero_float: every M5 swing level L of the last lookback_days. A = ATR14(M15) at the test. First test = the
-      first candle back within 0.2 A of L; it is a BREAK when price goes more than 0.5 A beyond L, a REV when it
-      comes back 0.5 A from its extreme; d = how far it went beyond L before a REV (negative = it turned before L).
-      Counts of first and second tests, quantiles of d/A, entries = the table per offset e/A (fill% = REVs reaching
-      e, win% = those fills / (fills + all BREAKs), avg/max float = d - e, in A and in points at A_now) and
-      recommended = e* = the 30th percentile of d/A (fills ~70% of the reactions), e_pts in points. Entry from e:
-      BUY at an SSL level = L - e, SELL at a BSL level = L + e (negative e = before the level). by_window = the
-      same per Asia session (01-09) / London KZ (09-12) / NY KZ (14-17) when it has >= 30 first tests.
-    - news: high-impact USD events from 60 min ago to 180 min ahead (MT5 time), or news_status unavailable: then
-      check the news elsewhere, never assume there are none.
-    - order_check (with check_order): untouched / filled (time) / first_test_missed (judged on closed M5 candles: one
-      came within 0.2 A of the entry, a later one 0.5 A away, without a fill: cancel it) / expired (now is past
-      expires_at)."""
-    now = now_ms()
-    order = check_order and (check_order.side, check_order.entry, mt5_input(check_order.placed_at, now),
-                             mt5_input(check_order.expires_at, now))
-    out = await sniper_json(account_symbol(symbol), lookback_days, range_atr_mult, order)
-    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
-
-
 async def sniper_json(name, lookback_days=20, range_atr_mult=3.0, order=None):
-    """The get_sniper_context JSON as a dict (the tool, and the hybrid mode's snapshot)."""
+    """The get_sniper_context JSON as a dict, for the hybrid mode's snapshot (the bot, now stopped)."""
     digits, bid, ask = await quote(name)
     now = now_ms()
     m1 = await history(name, "M1", 2000, bid, now)
@@ -1053,28 +967,6 @@ async def sniper_json(name, lookback_days=20, range_atr_mult=3.0, order=None):
                        zf=cached[1] if cached and cached[0] == last_m5 else None)
     ZERO_FLOAT[(name, lookback_days)] = (last_m5, out["zero_float"])
     return out
-
-
-SENT = []  # times of the send_telegram messages in the last hour
-
-
-@tool(on=raw, name="send_telegram", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
-                                                                idempotent_hint=False, open_world_hint=True))
-async def send_telegram(
-    text: Annotated[str, Field(min_length=1, max_length=4000, description="The message, in Albanian")],
-    candidate_id: Annotated[str, Field(min_length=1, max_length=100, description="The candidate_id of the bot's JSON this answers")],
-) -> str:
-    """Send a message to the operator's Telegram (the one chat set on the server). For the sniper checker scheduled
-    task: its single answer to a candidate of the bot (ORDER ... or NO TRADE ...). At most 20 messages per hour."""
-    now = time.time()
-    SENT[:] = [t for t in SENT if now - t < 3600]
-    if len(SENT) >= 20:
-        raise ValueError("Limit reached: 20 Telegram messages per hour. Try again later.")
-    if not await telegram(text):
-        raise ValueError("Telegram did not take the message (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID on the server)")
-    SENT.append(now)
-    live.record(HYBRID_LOG, {"event": "claude answer", "candidate_id": candidate_id, "text": text})
-    return "sent"
 
 
 HYBRID_LOG = DATA / "hybrid.jsonl"
@@ -1093,15 +985,6 @@ HYBRID = SimpleNamespace(  # the hybrid mode shares this process's cTrader conne
     log_path=HYBRID_LOG, telegram=lambda text: telegram(text),
     candles=lambda symbol, tf, count: history(symbol, tf, count, None, now_ms()),
     snapshot=lambda symbol: sniper_json(symbol))
-
-
-@tool(on=raw, name="bot_status")
-async def bot_status() -> str:
-    """The XAUUSD sniper bot (hybrid mode) right now, read-only: the time of its last M5 step (and its last error),
-    today's candidates (MT5 trading day: placed time, BUY/SELL, why the bot skipped it, whether Claude was woken),
-    today's calls to the Claude scheduled task (ok with the session_url, or the error) and how many calls are left
-    today. Times in MT5 server time and Tirana."""
-    return json.dumps(live.status(HYBRID, now_ms()), ensure_ascii=False, separators=(",", ":"))
 
 
 async def history_csv(request):

@@ -24,8 +24,9 @@ strategy:
   slippage: 0.05
 
 # §6H: the bot wakes the operator's Claude scheduled task (Railway env CLAUDE_TASK_URL, CLAUDE_TASK_TOKEN).
+# STOPPED by the operator: the raw link serves only live data, and Claude / Gemini analyse on their own (V11).
 hybrid:
-  enabled: true
+  enabled: false
   symbol: XAUUSD
   max_fires_per_day: 6
   cooldown_min: 20
