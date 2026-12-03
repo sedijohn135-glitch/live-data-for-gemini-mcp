@@ -13,7 +13,8 @@ import core
 MIN = core.MIN
 TF_MS = {"M5": 5 * MIN, "M15": 15 * MIN}
 # fill-time filters, MT5 hours [from, to): KZ = London 09-12 + NY 14-17; all_day = all but NY lunch and 23:00-01:00
-TIME_FILTERS = {"kz": ((9, 12), (14, 17)), "kz+07-09": ((7, 12), (14, 17)), "all_day": ((1, 19), (20, 23))}
+TIME_FILTERS = {"kz": ((9, 12), (14, 17)), "kz+07-09": ((7, 12), (14, 17)), "all_day": ((1, 19), (20, 23)),
+                "all_day_lunch_18_2030": ((1, 18), (20.5, 23))}  # H7: the lunch widened to 18:00-20:30
 NEWS_TIMES = ((15, 15), (15, 30), (17, 0))  # MT5, weekdays: the US data times
 
 
@@ -31,6 +32,7 @@ class Params:
     bias: str = "none"  # {none, judas: only the day bias direction, dol: judas + counter-bias once its pool is taken}
     news: str = "tag"  # fills within 30 min of the US data times {tag, exclude}
     first_test_tf: str = "M1"  # v1.1: M5 = the first test judged on closed M5 candles
+    leg_half: bool = False  # H5: BUY only when the FVG bottom is <= 50% of the leg X -> highest high (SELL mirror)
     bid_levels: bool = False  # v1.1: True = every level in Bid for both sides, MT5 prices = BUY entry + spread,
     #                           SELL SL / TP + spread (v1: a BUY limit filled on the Ask at the Bid-level entry)
     spread: float = 0.15  # Ask = Bid + spread
@@ -50,6 +52,21 @@ def news_tagged(ms):
         return False
     minutes = s.hour * 60 + s.minute
     return any(abs(minutes - (h * 60 + m)) <= 30 for h, m in NEWS_TIMES)
+
+
+def seek_destroy_blackouts(m5):
+    """H6 Seek & Destroy: on an MT5 day whose 09:00-12:00 traded beyond both the Asian range high and low (02:00-07:00),
+    no fills 14:00-18:00. -> [(from_ms, to_ms)]: known at 12:00, so causal for every fill it blocks."""
+    days = {}
+    for b in m5:
+        s = core.server_time(b[0])
+        x = days.setdefault(s.replace(hour=0, minute=0, second=0, microsecond=0), {})
+        for key, a, z in (("asian", 2, 7), ("london", 9, 12)):
+            if a <= s.hour < z:
+                hl = x.get(key)
+                x[key] = (max(hl[0], b[2]), min(hl[1], b[3])) if hl else (b[2], b[3])
+    return [(core.ny_ms(d + timedelta(hours=14)), core.ny_ms(d + timedelta(hours=18))) for d, x in sorted(days.items())
+            if "asian" in x and "london" in x and x["london"][0] > x["asian"][0] and x["london"][1] < x["asian"][1]]
 
 
 def trading_days(h1):
@@ -152,6 +169,11 @@ def detect(m5, m15, h1, p=Params(), spread=None, stats=None, trace=None):
             return "no ATR"
         if zlo <= c <= zhi:
             return "price inside the zone"
+        if p.leg_half:  # H5 (2022 model): the FVG in the discount (BUY) / premium (SELL) of the leg X -> extreme so far
+            leg = m5[s["xj"]:j + 1]
+            mid = (s["x"] + (max(b[2] for b in leg) if buy else min(b[3] for b in leg))) / 2
+            if (zlo > mid) if buy else (zhi < mid):
+                return "FVG not in discount" if buy else "FVG not in premium"
         entry = zhi - p.e * a if buy else zlo + p.e * a  # the near edge; e > 0 = deeper into the zone
         far = (zlo if buy else zhi) if p.sl_mode == "fvg" else s["x"]
         stop = far - sgn * (spread + 0.25 * a)

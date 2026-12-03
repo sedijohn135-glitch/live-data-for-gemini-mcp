@@ -1,0 +1,323 @@
+<!doctype html><html lang='sq'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Hipotezat H5-H7</title><style>body{font:15px/1.5 system-ui,sans-serif;max-width:1000px;margin:auto;padding:16px;color:#111;background:#fff}table{border-collapse:collapse;display:block;overflow-x:auto;font-size:13px}td,th{border:1px solid #ddd;padding:4px 8px;text-align:right}th{background:#f3f4f6}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}th{background:#222}td,th{border-color:#333}}</style><h1>Hipotezat H5 / H6 / H7 kundrejt v1.1</h1>
+<p>Të njëjtat 24 muaj: in-sample 12-01 00:00 → 04-01 00:00 (342 ditë), out-of-sample → 12-02 19:40 (175 ditë). Secila hipotezë vetëm mbi v1.1, pa tuning.</p>
+<ul>
+<li><strong>H5</strong>: BUY vetëm kur buza e poshtme e FVG-së është ≤ 50% e këmbës nga X te high-i më i lartë para urdhrit (SELL pasqyrë). Hyrja, SL, TP si v1.1.</li>
+<li><strong>H6</strong>: Seek &amp; Destroy: ditët kur 09:00–12:00 mori edhe high-in edhe low-in e Asian range (02:00–07:00) → pa mbushje 14:00–18:00. U gjetën 20 ditë të tilla në 24 muaj. ("Pa hyrje të reja" = pa mbushje.)</li>
+<li><strong>H7</strong>: pa mbushje 18:00–20:30 MT5, në vend të 19:00–20:00.</li>
+</ul>
+<h2>Rregulli i vendimit</h2>
+<p>Rregulli i vendimit, i deklaruar para ekzekutimit (ai i Phase 1): vetëm mbi muajt in-sample, fiton expectancy më e lartë mes v1.1 dhe H5 / H6 / H7 (secila veçmas mbi v1.1) që kanë të paktën 150 trade. Vetëm fituesi ekzekutohet një herë mbi out-of-sample, me portën. Out-of-sample i të tjerave mbetet i paparë, që të mbetet i pastër për teste të ardhshme.</p>
+<h2>In-sample</h2>
+<table>
+<thead>
+<tr>
+<th>variant</th>
+<th>trades</th>
+<th>trades/day</th>
+<th>win %</th>
+<th>expectancy R</th>
+<th>PF</th>
+<th>max DD R</th>
+<th>losing streak</th>
+<th>% months +</th>
+<th>fill %</th>
+<th>total R</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>v1.1</td>
+<td>179</td>
+<td>0.52</td>
+<td>34.1</td>
+<td>-0.061</td>
+<td>0.91</td>
+<td>16.7</td>
+<td>8</td>
+<td>37.5</td>
+<td>40.4</td>
+<td>-10.9</td>
+</tr>
+<tr>
+<td>H5 FVG në discount/premium të këmbës</td>
+<td>140</td>
+<td>0.41</td>
+<td>32.9</td>
+<td>-0.091</td>
+<td>0.86</td>
+<td>23.0</td>
+<td>9</td>
+<td>37.5</td>
+<td>40.0</td>
+<td>-12.8</td>
+</tr>
+<tr>
+<td>H6 Seek &amp; Destroy (pa mbushje 14–18)</td>
+<td>179</td>
+<td>0.52</td>
+<td>34.1</td>
+<td>-0.061</td>
+<td>0.91</td>
+<td>16.7</td>
+<td>8</td>
+<td>37.5</td>
+<td>40.4</td>
+<td>-10.9</td>
+</tr>
+<tr>
+<td>H7 lunch 18:00–20:30</td>
+<td>173</td>
+<td>0.51</td>
+<td>35.3</td>
+<td>-0.028</td>
+<td>0.96</td>
+<td>12.4</td>
+<td>8</td>
+<td>43.8</td>
+<td>39.1</td>
+<td>-4.9</td>
+</tr>
+</tbody>
+</table>
+<p>Si mbaruan urdhrat (in-sample):</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>v1.1</th>
+<th>H5 FVG në discount/premium të këmbës</th>
+<th>H6 Seek &amp; Destroy (pa mbushje 14–18)</th>
+<th>H7 lunch 18:00–20:30</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SL</td>
+<td>118</td>
+<td>94</td>
+<td>118</td>
+<td>112</td>
+</tr>
+<tr>
+<td>TP</td>
+<td>61</td>
+<td>46</td>
+<td>61</td>
+<td>61</td>
+</tr>
+<tr>
+<td>daily limit</td>
+<td>23</td>
+<td>7</td>
+<td>23</td>
+<td>23</td>
+</tr>
+<tr>
+<td>expired</td>
+<td>92</td>
+<td>80</td>
+<td>92</td>
+<td>92</td>
+</tr>
+<tr>
+<td>fill outside the time filter</td>
+<td>16</td>
+<td>14</td>
+<td>16</td>
+<td>22</td>
+</tr>
+<tr>
+<td>first test missed</td>
+<td>83</td>
+<td>65</td>
+<td>83</td>
+<td>83</td>
+</tr>
+<tr>
+<td>news excluded</td>
+<td>50</td>
+<td>44</td>
+<td>50</td>
+<td>50</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Fitoi rregulli:</strong> <code>H7 lunch 18:00–20:30</code>.</p>
+<h2>Out-of-sample (vetëm fituesi, një herë)</h2>
+<table>
+<thead>
+<tr>
+<th>variant</th>
+<th>trades</th>
+<th>trades/day</th>
+<th>win %</th>
+<th>expectancy R</th>
+<th>PF</th>
+<th>max DD R</th>
+<th>losing streak</th>
+<th>% months +</th>
+<th>fill %</th>
+<th>total R</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>H7 lunch 18:00–20:30</td>
+<td>87</td>
+<td>0.5</td>
+<td>26.4</td>
+<td>-0.246</td>
+<td>0.67</td>
+<td>31.7</td>
+<td>12</td>
+<td>33.3</td>
+<td>41.4</td>
+<td>-21.4</td>
+</tr>
+</tbody>
+</table>
+<h3>Porta për Phase 2</h3>
+<table>
+<thead>
+<tr>
+<th>kushti</th>
+<th>vlera</th>
+<th>duhet</th>
+<th>kaloi</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>expectancy (R/trade)</td>
+<td>-0.246</td>
+<td>&gt;= +0.15</td>
+<td>JO</td>
+</tr>
+<tr>
+<td>profit factor</td>
+<td>0.67</td>
+<td>&gt;= 1.25</td>
+<td>JO</td>
+</tr>
+<tr>
+<td>trades</td>
+<td>87</td>
+<td>&gt;= 100</td>
+<td>JO</td>
+</tr>
+<tr>
+<td>max drawdown (R)</td>
+<td>31.7</td>
+<td>&lt;= 15</td>
+<td>JO</td>
+</tr>
+<tr>
+<td>positive months %</td>
+<td>33.3</td>
+<td>&gt;= 60</td>
+<td>JO</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Porta: NUK KALOI.</strong></p>
+<h2>Vetëm info: v1.1 sipas orës së mbushjes (MT5)</h2>
+<p>Pa rregull dhe pa vendim; dritaret mbivendosen (15:30–18:00 përfshin 16:00–16:30).</p>
+<p><strong>in-sample</strong></p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>trades</th>
+<th>win %</th>
+<th>expectancy R</th>
+<th>total R</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>14:00–14:30</td>
+<td>3</td>
+<td>0.0</td>
+<td>-1.0</td>
+<td>-3.0</td>
+</tr>
+<tr>
+<td>15:00–15:30</td>
+<td>0</td>
+<td>0</td>
+<td>0</td>
+<td>0</td>
+</tr>
+<tr>
+<td>16:00–16:30</td>
+<td>6</td>
+<td>50.0</td>
+<td>0.414</td>
+<td>2.5</td>
+</tr>
+<tr>
+<td>15:30–18:00</td>
+<td>8</td>
+<td>37.5</td>
+<td>0.06</td>
+<td>0.5</td>
+</tr>
+</tbody>
+</table>
+<p><strong>out-of-sample</strong></p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>trades</th>
+<th>win %</th>
+<th>expectancy R</th>
+<th>total R</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>14:00–14:30</td>
+<td>2</td>
+<td>50.0</td>
+<td>0.423</td>
+<td>0.8</td>
+</tr>
+<tr>
+<td>15:00–15:30</td>
+<td>0</td>
+<td>0</td>
+<td>0</td>
+<td>0</td>
+</tr>
+<tr>
+<td>16:00–16:30</td>
+<td>2</td>
+<td>100.0</td>
+<td>1.926</td>
+<td>3.9</td>
+</tr>
+<tr>
+<td>15:30–18:00</td>
+<td>3</td>
+<td>66.7</td>
+<td>0.951</td>
+<td>2.9</td>
+</tr>
+</tbody>
+</table>
+<h2>Shënime (pas ekzekutimit, pa ndryshuar asgjë)</h2>
+<ul>
+<li><strong>H6 nuk ndryshoi asnjë trade.</strong> Në 24 muaj, v1.1 ka vetëm 25 mbushje në 14:00–18:00, dhe asnjëra nuk bie në 20
+  ditët Seek &amp; Destroy. H6 nuk mund të testohet me këto të dhëna: as pa përjashtimin e lajmeve nuk do të kishte më
+  shumë se 2 mbushje në ato orë.</li>
+<li><strong>Pse v1.1 mbushet kaq rrallë në NY në backtest:</strong> pa kalendar historik, përjashtimi i lajmeve (±30 min) përdor
+  orët fikse USD 15:15, 15:30 dhe 17:00 çdo ditë pune (dosja, §3.10). Kjo bllokon 14:45–16:00 dhe 16:30–17:30 çdo
+  ditë dhe heq 69 mbushje (14:00–18:00) në 24 muaj; prandaj 15:00–15:30 ka 0 trade. Live, boti përdor kalendarin e
+  vërtetë, pra bllokon vetëm ditët me lajme. Backtest-i dhe live ndryshojnë pikërisht në seancën e NY-së. Me një
+  kalendar historik CSV (ora, monedha, impakti), backtest-i mund ta përdorë atë, siç e lejon dosja.</li>
+<li><strong>H5</strong> ra nën 150 trade in-sample (140), ndaj rregulli nuk e lejonte, edhe pse expectancy-ja e tij ishte gjithsesi
+  më e ulët se v1.1.</li>
+<li><strong>Krahasimi out-of-sample i H7 me v1.1</strong> (−0.246R kundrejt −0.271R) është vetëm informativ: out-of-sample i v1.1
+  ishte parë tashmë në kontrollin e v1.1.</li>
+</ul></html>

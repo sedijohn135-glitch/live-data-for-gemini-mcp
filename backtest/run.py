@@ -178,7 +178,7 @@ class Lab:
         self.day_of = lambda ms: core.bucket(ms, "D1")
 
     def orders(self, p):
-        key = (p.fvg_tf, p.e, p.sl_mode, p.sl_max, p.exit, p.bias, p.spread)
+        key = (p.fvg_tf, p.e, p.sl_mode, p.sl_max, p.exit, p.bias, p.spread, p.leg_half)  # all that detect() reads
         if key not in self.cache:
             stats, trace = Counter(), []
             t0 = time.time()
@@ -187,9 +187,9 @@ class Lab:
             print(f"  detect {key}: {len(found)} orders in {time.time() - t0:.0f} s", flush=True)
         return self.cache[key]
 
-    def run(self, p):
+    def run(self, p, blackouts=()):
         found, stats, _ = self.orders(p)
-        return run_orders(found, self.m1, p, self.day_of), found, stats
+        return run_orders(found, self.m1, p, self.day_of, blackouts), found, stats
 
 
 def trading_days(m5, start, end):
@@ -350,6 +350,51 @@ def check(name):
     print(f"report: {write_check(rep, res, is_end)}")
 
 
+H_RULE = ("Rregulli i vendimit, i deklaruar para ekzekutimit (ai i Phase 1): vetëm mbi muajt in-sample, fiton "
+          f"expectancy më e lartë mes v1.1 dhe H5 / H6 / H7 (secila veçmas mbi v1.1) që kanë të paktën {MIN_TRADES} "
+          "trade. Vetëm fituesi ekzekutohet një herë mbi out-of-sample, me portën. Out-of-sample i të tjerave mbetet "
+          "i paparë, që të mbetet i pastër për teste të ardhshme.")
+INFO_SPANS = {"14:00–14:30": (840, 870), "15:00–15:30": (900, 930), "16:00–16:30": (960, 990), "15:30–18:00": (930, 1080)}
+
+
+def hypotheses():
+    """H5 / H6 / H7 each alone on top of v1.1 (config.yaml), decided by H_RULE on the in-sample months; the pick
+    runs once on the out-of-sample months. Info only: v1.1 by fill-time spans. Writes report/out/hypotheses/."""
+    import live
+    base = live.params()
+    lab = Lab(load("M1"))
+    _, is_start, is_end, oos_end = periods(lab)
+    days_is, days_oos = trading_days(lab.m5, is_start, is_end), trading_days(lab.m5, is_end, oos_end)
+    sd = strategy.seek_destroy_blackouts(lab.m5)
+    tests = {"v1.1": (base, ()), "H5 FVG në discount/premium të këmbës": (replace(base, leg_half=True), ()),
+             "H6 Seek & Destroy (pa mbushje 14–18)": (base, sd),
+             "H7 lunch 18:00–20:30": (replace(base, time_filter="all_day_lunch_18_2030"), ())}
+    rep = {"rule": H_RULE, "params": asdict(base), "seek_destroy_days": len(sd), "in_sample": {}, "sweeps": {},
+           "data": {"in_sample": [core.when(is_start), core.when(is_end)], "out_of_sample": [core.when(is_end), core.when(oos_end)],
+                    "days_is": days_is, "days_oos": days_oos}}
+    results = {}
+    for name, (p, blackouts) in tests.items():
+        res, _, stats = lab.run(p, blackouts)
+        results[name] = res
+        rep["in_sample"][name] = metrics(res, is_start, is_end, days_is)
+        rep["sweeps"][name] = dict(stats)
+    eligible = {n: m for n, m in rep["in_sample"].items() if m["trades"] >= MIN_TRADES}
+    pick = max(eligible, key=lambda n: eligible[n]["expectancy"]) if eligible else "v1.1"
+    rep["selected"] = pick
+    rep["oos"] = metrics(results[pick], is_end, oos_end, days_oos)  # the one out-of-sample run
+    rep["gate"] = gate(rep["oos"])
+
+    def spans_of(r):
+        s = core.server_time(r["fill_t"])
+        minute = s.hour * 60 + s.minute
+        return [k for k, (a, b) in INFO_SPANS.items() if a <= minute < b]
+
+    rep["info"] = {part: grouped(results["v1.1"], a, b, spans_of)
+                   for part, (a, b) in (("in_sample", (is_start, is_end)), ("out_of_sample", (is_end, oos_end)))}
+    from report import write_hypotheses
+    print(f"report: {write_hypotheses(rep)}")
+
+
 if __name__ == "__main__":
     import sys
-    check("v1.1 (config.yaml)") if sys.argv[1:] == ["check"] else main()
+    {"check": lambda: check("v1.1 (config.yaml)"), "hypotheses": hypotheses}.get(sys.argv[1] if sys.argv[1:] else "", main)()

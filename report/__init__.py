@@ -248,3 +248,47 @@ def write_check(rep, res, split):
         "@media(prefers-color-scheme:dark){body{background:#111;color:#eee}th{background:#222}td,th{border-color:#333}}</style>"
         + html + "</html>")
     return out / "REPORT.md"
+
+
+def write_hypotheses(rep):
+    """H5 / H6 / H7 against v1.1 -> report/out/hypotheses/REPORT.md and report.html."""
+    out = OUT / "hypotheses"
+    out.mkdir(parents=True, exist_ok=True)
+    pick = rep["selected"]
+    md = ["# Hipotezat H5 / H6 / H7 kundrejt v1.1\n",
+          f"Të njëjtat 24 muaj: in-sample {rep['data']['in_sample'][0]} → {rep['data']['in_sample'][1]} ({rep['data']['days_is']} "
+          f"ditë), out-of-sample → {rep['data']['out_of_sample'][1]} ({rep['data']['days_oos']} ditë). Secila hipotezë vetëm mbi "
+          "v1.1, pa tuning.\n",
+          "- **H5**: BUY vetëm kur buza e poshtme e FVG-së është ≤ 50% e këmbës nga X te high-i më i lartë para urdhrit "
+          "(SELL pasqyrë). Hyrja, SL, TP si v1.1.",
+          f"- **H6**: Seek & Destroy: ditët kur 09:00–12:00 mori edhe high-in edhe low-in e Asian range (02:00–07:00) → pa "
+          f"mbushje 14:00–18:00. U gjetën {rep['seek_destroy_days']} ditë të tilla në 24 muaj. (\"Pa hyrje të reja\" = pa mbushje.)",
+          "- **H7**: pa mbushje 18:00–20:30 MT5, në vend të 19:00–20:00.\n",
+          "## Rregulli i vendimit", rep["rule"], "", "## In-sample",
+          table(HEAD, [row_of(n, m) for n, m in rep["in_sample"].items()]), "",
+          "Si mbaruan urdhrat (in-sample):\n"]
+    keys = sorted({k for m in rep["in_sample"].values() for k in m["statuses"]})
+    md += [table(["", *rep["in_sample"]], [[k, *(m["statuses"].get(k, 0) for m in rep["in_sample"].values())] for k in keys]), "",
+           f"**Fitoi rregulli:** `{pick}`.\n", "## Out-of-sample (vetëm fituesi, një herë)",
+           table(HEAD, [row_of(pick, rep["oos"])]), "", "### Porta për Phase 2",
+           table(["kushti", "vlera", "duhet", "kaloi"], [[n, v, need, "PO" if ok else "JO"] for n, v, need, ok in rep["gate"]]),
+           "", f"**Porta: {'KALOI' if all(x[3] for x in rep['gate']) else 'NUK KALOI'}.**\n",
+           "## Vetëm info: v1.1 sipas orës së mbushjes (MT5)", "Pa rregull dhe pa vendim; dritaret mbivendosen (15:30–18:00 "
+           "përfshin 16:00–16:30).\n"]
+    for part in ("in_sample", "out_of_sample"):
+        md += [f"**{part.replace('_', '-')}**\n", table(["", "trades", "win %", "expectancy R", "total R"],
+               [[k, *(rep["info"][part].get(k, {}).get(c, 0) for c in ("trades", "win%", "expectancy", "total_R"))]
+                for k in ("14:00–14:30", "15:00–15:30", "16:00–16:30", "15:30–18:00")]), ""]
+    notes = Path(__file__).parent / "notes_hypotheses.md"  # written after reading the numbers
+    if notes.exists():
+        md.append(notes.read_text())
+    (out / "REPORT.md").write_text("\n".join(md) + "\n")
+    (out / "results.json").write_text(json.dumps(rep, indent=1, default=str))
+    (out / "report.html").write_text(
+        "<!doctype html><html lang='sq'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Hipotezat H5-H7</title><style>body{font:15px/1.5 system-ui,sans-serif;max-width:1000px;margin:auto;padding:16px;"
+        "color:#111;background:#fff}table{border-collapse:collapse;display:block;overflow-x:auto;font-size:13px}td,th{border:1px "
+        "solid #ddd;padding:4px 8px;text-align:right}th{background:#f3f4f6}@media(prefers-color-scheme:dark){body{background:"
+        "#111;color:#eee}th{background:#222}td,th{border-color:#333}}</style>"
+        + markdown.markdown("\n".join(md), extensions=["tables"]) + "</html>")
+    return out / "REPORT.md"

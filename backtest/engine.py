@@ -9,14 +9,15 @@ CANCELLED = {"first test missed": "first test missed", "expired": "expired", "tp
              "pending": "pending at data end"}
 
 
-def simulate(o, m1, k0, p, news_times=None):
+def simulate(o, m1, k0, p, news_times=None, blackouts=()):
     """One order from M1 index k0 (the first candle after placement) -> its result dict.
     Pricing: v1 (p.bid_levels False) treats the BUY entry as an Ask price and SELL SL / TP as Ask prices; v1.1
     (True) has every level in Bid for both sides, so a BUY fills when the Bid reaches the entry (MT5 price = entry +
     spread) and SELL SL / TP trigger when the Bid reaches them (MT5 = + spread). The spread is paid in the price.
     Before the fill (core.pending_limit): expiry, the first test (on M1 or closed M5 candles), the TP touch variant.
     After it: stops plus slippage; worst case in one candle: SL before TP, a fill and an SL = a loss, no TP in the
-    fill candle. news_times: high-impact news (ms) for the ±30 min check, default the US data times."""
+    fill candle. news_times: high-impact news (ms) for the ±30 min check, default the US data times. blackouts:
+    [(from_ms, to_ms)] with no fills (H6)."""
     buy, sp, a = o["side"] == "BUY", p.spread, o["a"]
     sgn, entry = (1 if buy else -1), o["entry"]
     res = {"id": o["id"], "side": o["side"], "placed_t": o["placed_t"], "fill_t": None, "exit_t": None, "r": None,
@@ -35,6 +36,8 @@ def simulate(o, m1, k0, p, news_times=None):
         return {**res, "status": "fill outside the time filter", "fill_t": None}
     if p.news == "exclude" and tagged:
         return {**res, "status": "news excluded", "fill_t": None}
+    if any(a_ <= t_fill < b_ for a_, b_ in blackouts):
+        return {**res, "status": "seek & destroy: no fills 14-18", "fill_t": None}
 
     cost = sp if p.bid_levels else 0.0  # v1.1: the spread is paid in the fill (BUY) or the exit (SELL) price
     price = entry + cost if buy else entry  # what the fill cost
@@ -72,7 +75,7 @@ def simulate(o, m1, k0, p, news_times=None):
             "mae": mae, "mae_a": mae / a}
 
 
-def run(orders, m1, p, day_of):
+def run(orders, m1, p, day_of, blackouts=()):
     """All orders in placement order, with the daily limits: at most 2 trades (fills) a day, and no new orders once
     the day is at -2R. day_of(ms) -> the trading day key."""
     t1 = [b[0] for b in m1]
@@ -84,7 +87,7 @@ def run(orders, m1, p, day_of):
             out.append({"id": o["id"], "side": o["side"], "placed_t": o["placed_t"], "status": "daily limit",
                         "fill_t": None, "r": None})
             continue
-        res = simulate(o, m1, bisect.bisect_left(t1, o["placed_t"]), p)
+        res = simulate(o, m1, bisect.bisect_left(t1, o["placed_t"]), p, blackouts=blackouts)
         if res["fill_t"] is not None and sum(x["fill_t"] < res["fill_t"] for x in d) >= 2:
             res = {**res, "status": "daily limit", "fill_t": None, "r": None}
         if res["fill_t"] is not None and res["r"] is not None:

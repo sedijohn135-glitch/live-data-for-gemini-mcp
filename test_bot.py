@@ -6,6 +6,7 @@ import tempfile
 import urllib.error
 from datetime import datetime
 from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 
 import core
@@ -316,6 +317,38 @@ def check_weekly():
     assert len(sent) == 1 and "30.11 08:00 → 07.12 08:00" in sent[0] and "Kandidatë: 4" in sent[0], sent
 
 
+def check_hypotheses():
+    """H5 / H6 / H7: options off by default, so v1.1 is unchanged."""
+    m5, m15, h1 = tc.load("M5"), tc.load("M15"), tc.load("H1")
+    p = live.params()
+    base = strategy.detect(m5, m15, h1, p)
+    h5 = strategy.detect(m5, m15, h1, replace(p, leg_half=True))
+
+    def in_half(o):  # H5: the FVG bottom <= 50% of the leg X -> highest high before the order (SELL mirror)
+        leg = [b for b in m5 if o["x_t"] <= b[0] < o["placed_t"]]
+        if o["side"] == "BUY":
+            return o["fvg"]["lo"] <= (o["x"] + max(b[2] for b in leg)) / 2
+        return o["fvg"]["hi"] >= (o["x"] + min(b[3] for b in leg)) / 2
+
+    assert [o["id"] for o in h5] == [o["id"] for o in base if in_half(o)], ([o["id"] for o in base], [o["id"] for o in h5])
+    assert "BUY-12-02 15:05" in {o["id"] for o in h5}  # c): FVG 3639.91 below the leg's middle (3630.48 -> 3679.85)
+    # H6: Asian range 02-07 H 105 / L 95; 09-12 traded above 105 AND below 95 on day 1, only above on day 2
+    day1, day2 = datetime(2026, 12, 1), datetime(2026, 12, 2)
+    bars = []
+    for day, london in ((day1, [(100, 106, 99, 100), (100, 101, 94, 95)]), (day2, [(100, 106, 99, 100), (100, 101, 96, 97)])):
+        bars += tc.candles([(100, 105, 95, 100)], 60, day.replace(hour=3))
+        bars += tc.candles(london, 60, day.replace(hour=9))
+    assert strategy.seek_destroy_blackouts(bars) == [(core.ny_ms(day1.replace(hour=14)), core.ny_ms(day1.replace(hour=18)))]
+    blocked = [(T0 - 60 * core.MIN, T0 + 3 * 60 * core.MIN)]  # 14:00-18:00 around T0 = 15:00
+    assert sim(order(), [(101, 99.7), (104.5, 101)])["status"] == "TP"
+    assert simulate(order(), m1([(101, 99.7), (104.5, 101)]), 0, P, blackouts=blocked)["status"] == "seek & destroy: no fills 14-18"
+    # H7: the lunch widened to 18:00-20:30
+    at = lambda h, m: core.ny_ms(datetime(2026, 12, 2, h, m))  # noqa: E731
+    wide, plain = strategy.TIME_FILTERS["all_day_lunch_18_2030"], strategy.TIME_FILTERS["all_day"]
+    assert [strategy.in_windows(at(h, m), wide) for h, m in ((17, 59), (18, 30), (20, 15), (20, 30))] == [True, False, False, True]
+    assert [strategy.in_windows(at(h, m), plain) for h, m in ((18, 30), (19, 30), (20, 15))] == [True, False, True]
+
+
 if __name__ == "__main__":
     check_engine()
     check_daily_limits()
@@ -327,4 +360,5 @@ if __name__ == "__main__":
     check_v11_pricing()
     check_first_test_m5()
     check_weekly()
+    check_hypotheses()
     print("bot checks passed")
