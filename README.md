@@ -47,11 +47,42 @@ Serveri llogarit gjithçka që V11 e mat me numra:
   - RTH ORG.
 - **Sesioni:** Judas swing, referenca 6:30, opening ranges me First Presented FVG, Silver Bullet, Lunch Macro,
   PM inversion dhe profili i ditës.
-- **Modelet e hyrjes:** 2022, Turtle Soup, Venom, IOFED, Market Anchor dhe Model 2.
+- **Modelet e hyrjes (SECTION 5):** 2022 Model, Turtle Soup (edhe Deferred), Silver Bullet, Venom, Anchor,
+  Opening Range dhe Model 2. Secili kontrollohet me kriteret e tij mbi të dhënat. Kur asnjë nuk plotësohet,
+  rezultati është "no entry model identified" dhe NO TRADE, siç e kërkon V11.
 - **Për LONG dhe SHORT:** checklist-i M1–M4 / S1–S7, arsyet e bllokimit, dhe Entry / SL / TP1–TP3 / RR.
+- **Çfarë presim (`wait_for`):**
+  - **Ana që lejon bias-i D1/H4.** Merr kushtet që i mungojnë:
+    - Kill Zone e radhës;
+    - një mbyllje M5 përtej swing-ut të fundit M5 (BMS);
+    - likuiditeti i kundërt më i afërt;
+    - vija 45%/55% e range-it H4;
+    - çmimi brenda PDA-së ku RR bëhet 1:2;
+    - kur mungon modeli, dritarja e radhës ku mund të formohet një model (Opening Range, Silver Bullet).
+
+    Ka edhe mbylljen që thyen PDA-në kryesore, që e anulon idenë.
+  - **Ana tjetër.** Merr vetëm mbylljen D1 që e kthen bias-in.
 - **Lajmet:** lajmet USD me ndikim të lartë.
 
 Pragjet që V11 i lë të hapura janë shkruar te fusha `rules` e JSON-it.
+
+**Alarmi në Telegram pas një NO TRADE.** Kur të dyja anët janë të bllokuara, `get_v11_data` i kthen kushtet e
+`wait_for` në alarme për atë simbol. Analiza e radhës i zëvendëson, dhe një TRADE i fshin.
+- **Kontrolli:** serveri kontrollon çdo 30 sekonda:
+  - wick-et në M1 për nivelet e çmimit;
+  - mbylljet e qirinjve M5/M15/H1/H4/D1 (D1 mbyllet në 17:00 ET);
+  - orën e Kill Zone.
+- **Mesazhi:** sapo ndodh një kusht, vjen një mesazh në Telegram me:
+  - çfarë ndodhi;
+  - Bid-in;
+  - orën ET dhe të Tiranës;
+  - Kill Zone-n;
+  - "kthehu te Claude ose Gemini dhe shkruaj xau/btc".
+- **Kohëzgjatja:** çdo alarm bie vetëm një herë. Alarmet skadojnë në mbylljen ditore të radhës (17:10 ET) dhe
+  ruhen në `state.json`, kështu që mbijetojnë rinisjet.
+- **Konfigurimi:** përdoren të njëjtat `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID`.
+- **Leja në Claude:** meqë vendos alarme, `get_v11_data` nuk është më tool vetëm për lexim. Claude mund të kërkojë
+  leje një herë: zgjidh "Always allow".
 
 AI-ja nuk i llogarit më vetë nga qirinjtë, por i merr gati dhe vetëm gjykon. Skill-i **`skill/v11-original`** është
 teksti origjinal i V11, i pandryshuar. Në krye ka vetëm një bllok të shkurtër:

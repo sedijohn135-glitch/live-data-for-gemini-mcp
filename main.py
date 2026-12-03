@@ -82,9 +82,9 @@ def load_state():
         return {}
 
 
-state = {k: v for k, v in load_state().items()
-         if k in ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads",
-                  "hybrid_report")}
+STATE_KEYS = ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads",
+              "hybrid_report", "v11_alarms")
+state = {k: v for k, v in load_state().items() if k in STATE_KEYS}
 state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
 state.setdefault("journal", [])  # every ILOS plan, entry and NO TRADE, for the Sunday-evening report
 
@@ -358,7 +358,8 @@ raw = MCPServer(
     "IC Markets Raw Data",
     instructions="Live market data of any symbol of the user's IC Markets account (gold, crypto, forex, indices...): "
                  "the current quotes and the candles, the same as the user's MT5 charts, and get_v11_data: the ICT "
-                 "Sniper V11 analysis computed from those candles, ready to read.",
+                 "Sniper V11 analysis computed from those candles, ready to read. After a NO TRADE it arms Telegram "
+                 "alarms for what V11 is waiting for.",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -831,6 +832,11 @@ async def watch():
         if not ct.ready.is_set():
             continue
         now = now_ms()
+        if tick % 3 == 0:
+            try:
+                await v11_alarm_step(now)
+            except Exception as e:
+                log.warning("V11 alarms: %s", e)
         await step_plans(now)
         for e in state["journal"]:
             if e["status"] in ("entered", "pending") or (e["status"] == "watching" and tick % 6 == 0):
@@ -849,7 +855,8 @@ async def telegram_check():
     """One message when the Telegram settings are new, so a wrong token shows up now, not at the first entry."""
     key = hashlib.sha256(f"{env('TELEGRAM_BOT_TOKEN', '')}|{env('TELEGRAM_CHAT_ID', '')}".encode()).hexdigest()[:16]
     if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") and state.get("telegram_checked") != key:
-        if await telegram("✅ IC Markets Live Data: Telegram-i u lidh. Këtu do të vijë vetëm HYR TANI me SL dhe TP-të."):
+        if await telegram("✅ IC Markets Live Data: Telegram-i u lidh. Këtu vijnë HYR TANI (ILOS) dhe alarmet e V11 "
+                          "(pas një NO TRADE: kur ndodh ajo që presim)."):
             state["telegram_checked"] = key
             save()
 
@@ -945,7 +952,55 @@ async def news_et(now):
             for t, title, _ in news_cache["events"] if -3_600_000 <= t - now <= 12 * 3_600_000]
 
 
-@tool(on=raw, name="get_v11_data")
+ALARM = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+
+
+def arm_alarms(name, out, now, digits):
+    """NO TRADE both ways -> the wait_for items become this symbol's Telegram alarms, replacing the last ones, until
+    the next daily close (17:10 ET); a direction without a blocking condition (a TRADE) clears them."""
+    book = state.setdefault("v11_alarms", {})
+    items = [dict(x, side=side) for side in ("LONG", "SHORT") for x in out["wait_for"][side]]
+    trade = not all(out["checklist"][side]["blocking"] for side in ("LONG", "SHORT"))
+    if trade or not items:
+        if book.pop(name, None):
+            save()
+        return {"armed": False, "reason": "a direction has no blocking condition" if trade else "nothing to watch"}
+    day = v11.session_day(now)
+    until = v11.at_et(day, 17 * 60 + 10)
+    if until <= now:  # in the daily break (17:00-18:00 ET): the next day's close
+        until = v11.at_et(day + timedelta(days=1), 17 * 60 + 10)
+    book[name] = {"items": items, "checked": now, "until": until, "digits": digits}
+    save()
+    return {"armed": True, "alarms": len(items), "until": v11.stamp(until) + " ET",
+            "telegram": bool(env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID"))}
+
+
+async def v11_alarm_step(now):
+    """The armed V11 alarms (every 30 s from watch): what happened since the last check -> one Telegram message per
+    symbol. Each alarm goes off once; a symbol's alarms end at their close time or when all have gone off."""
+    book = state.get("v11_alarms", {})
+    for name in list(book):
+        a = book.get(name)  # get_v11_data may have replaced or cleared it while this step awaited
+        if a is None:
+            continue
+        live = [x for x in a["items"] if not x.get("fired")]
+        if now >= a["until"] or not live:
+            del book[name]
+            save()
+            continue
+        _, bid, _ = await quote(name)
+        m1 = await history(name, "M1", min(600, (now - a["checked"]) // 60_000 + 3), bid, now)
+        m5 = await history(name, "M5", min(300, (now - a["checked"]) // 300_000 + 3), bid, now)
+        hits = v11.due(live, m1, m5, a["checked"], now)
+        a["checked"] = now
+        if hits:
+            for x in hits:
+                x["fired"] = now
+            save()
+            await telegram(v11.alarm_text(name, hits, bid, now, a["digits"], len(live) - len(hits)))
+
+
+@tool(annotations=ALARM, on=raw, name="get_v11_data")
 async def raw_v11_data(symbol: RAW_SYMBOL) -> str:
     """ICT Sniper Analysis V11 computed from the live IC Markets candles of a symbol, ready for the V11 output: one
     call replaces reading the candles. JSON: ET time, Kill Zones, macros, Time Distortion; checks D-I (gaps, ATH from
@@ -954,7 +1009,9 @@ async def raw_v11_data(symbol: RAW_SYMBOL) -> str:
     suspension blocks, BPRs, ages, immediate rebalance); institutional swing points; liquidity (PDH/PDL, PWH/PWL,
     Asian range with SDs, session highs/lows, BSL/SSL, EQH/EQL, what was taken today); RTH opening range gaps; Judas
     swing; opening ranges; Silver Bullet; Lunch Macro; day profile; entry-model signals; the 4+7 checklist and
-    candidate entry / SL / TP / RR for LONG and SHORT; high-impact USD news. Prices are Bid, closed candles only."""
+    candidate entry / SL / TP / RR for LONG and SHORT; wait_for: what each side still waits for; high-impact USD news.
+    Prices are Bid, closed candles only. On a NO TRADE it also arms Telegram alarms for wait_for (field alarm): the
+    user gets a message when one happens, so they know when to ask again."""
     name = account_symbol(symbol)
     digits, bid, ask = await quote(name)
     if not (bid and ask):
@@ -973,6 +1030,7 @@ async def raw_v11_data(symbol: RAW_SYMBOL) -> str:
         week = None
     out = v11.pack(name, closed["M1"], closed["M5"], closed["M15"], closed["H1"], bid, ask, now, digits,
                    ath=await all_time_high(name, now), week_fvg=week, news=await news_et(now))
+    out["alarm"] = arm_alarms(name, out, now, digits)
     return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
 
 

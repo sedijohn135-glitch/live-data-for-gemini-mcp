@@ -496,7 +496,9 @@ async def check_http():
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == {"get_prices", "get_market_data", "get_v11_data"}  # data, and V11 computed from it
-            assert all(t.annotations.read_only_hint for t in tools.values())
+            assert tools["get_prices"].annotations.read_only_hint and tools["get_market_data"].annotations.read_only_hint
+            v11_tool = tools["get_v11_data"].annotations  # it arms the NO TRADE alarms: a write, never destructive
+            assert v11_tool.read_only_hint is False and v11_tool.destructive_hint is False
             words = " ".join(tools[n].description or "" for n in ("get_prices", "get_market_data"))
             assert not any(w in words for w in ("ILOS", "FVG", "BSL", "liquidity", "LEVELS", "skill")), words
             text = (await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})).content[0].text
@@ -520,6 +522,7 @@ async def check_http():
             assert v["checks"]["H_ath"]["ath"] == 2700.0 and v["news_usd_high"]["news_status"] == "unavailable"
             assert set(v["checklist"]) == {"LONG", "SHORT"} and v["candidates"] == {"LONG": None, "SHORT": None}
             assert v["htf_bias"]["D1"] == {"bias": "UNCLEAR"} and v["checks"]["B_C_candles"]["M1"] > 1000
+            assert v["wait_for"] == {"LONG": [], "SHORT": []} and v["alarm"] == {"armed": False, "reason": "nothing to watch"}
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
@@ -541,6 +544,38 @@ async def check_http():
         await task
 
 
+async def check_v11_alarms():
+    """V11 alarms: a NO TRADE arms wait_for; one Telegram message when one happens, and only once; a TRADE clears
+    them; they end at their close time; they survive a restart (state.json)."""
+    main.ct, n = FakeCT(), len(sent)
+    main.HISTORY.clear()
+    now = main.now_ms()
+    main.ct.data["M1"] = series(60_000, 30, now // 60_000 * 60_000, 2650.0)  # highs 2651, lows 2649
+    main.ct.data["M5"] = series(300_000, 10, now // 300_000 * 300_000, 2650.0)
+    out = {"wait_for": {"LONG": [], "SHORT": [
+        {"check": "S2", "type": "trade_above", "tf": "M1", "level": 2650.5, "name": "PDH", "what": "BSL swept"},
+        {"check": "M1", "type": "close_below", "tf": "D1", "level": 2000.0, "what": "D1 bias turns BEARISH"}]},
+        "checklist": {"LONG": {"blocking": ["M1"]}, "SHORT": {"blocking": ["RR below 1:2"]}}}
+    alarm = main.arm_alarms("XAUUSD", out, now - 120_000, 2)
+    assert alarm["armed"] and alarm["alarms"] == 2 and alarm["until"].endswith("17:10 ET"), alarm
+    assert "v11_alarms" in main.STATE_KEYS and json.loads(main.STATE_FILE.read_text())["v11_alarms"]["XAUUSD"]
+    await main.v11_alarm_step(now)
+    assert len(sent) == n + 1, sent[n:]
+    for part in ("🔔 XAUUSD", "• SHORT: çmimi kaloi mbi 2650.50 (PDH) → u mor BSL", "Bid 2650.12",
+                 "Alarme të tjera në pritje: 1", "shkruaj xau."):
+        assert part in sent[-1], (part, sent[-1])
+    await main.v11_alarm_step(now + 30_000)
+    assert len(sent) == n + 1  # once
+    out["checklist"]["LONG"]["blocking"] = []  # a TRADE clears the alarms
+    assert main.arm_alarms("XAUUSD", out, now, 2) == {"armed": False, "reason": "a direction has no blocking condition"}
+    assert "XAUUSD" not in main.state["v11_alarms"]
+    out["checklist"]["LONG"]["blocking"] = ["M1"]
+    main.arm_alarms("XAUUSD", out, now, 2)
+    main.state["v11_alarms"]["XAUUSD"]["until"] = now - 1  # past its close: dropped without a message
+    await main.v11_alarm_step(now)
+    assert "XAUUSD" not in main.state["v11_alarms"] and len(sent) == n + 1
+
+
 if __name__ == "__main__":
     check_pure()
     check_levels()
@@ -550,4 +585,5 @@ if __name__ == "__main__":
     asyncio.run(check_qm_limit())
     asyncio.run(check_journal())
     asyncio.run(check_http())
+    asyncio.run(check_v11_alarms())
     print("all checks passed")

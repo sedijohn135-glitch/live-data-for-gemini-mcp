@@ -1,6 +1,7 @@
 """Runnable check of v11/ (the V11 calculator behind get_v11_data): python test_v11.py
 Synthetic candles for the V11 definitions, then the real XAUUSD candles in fixtures/."""
 import json
+import random
 from datetime import date, datetime
 
 import core
@@ -72,6 +73,126 @@ def check_swing_points():
     assert [(x["pda"], x["side"], x["mt"]) for x in sp] == [("bull inversion mitigation block", 1, 16.5)], sp
 
 
+def check_entry_pda():
+    """SECTION 3 / 4: a PDA that holds the price can be the primary (the H1 bear breaker around the bid, not the FVG
+    above it); the SL anchor is a swing point of the trade's side valid for the PDA's timeframe, beyond the whole PDA."""
+    breaker = {"pda": "bear breaker", "lo": 95, "hi": 105, "side": -1, "dir": -1, "tf": "H1", "status": "valid",
+               "extreme": 110, "type": "STOP RUN / BREAKER", "t": 1}
+    fvg = {"pda": "bear FVG (SIBI)", "lo": 101, "hi": 103, "side": -1, "tf": "M15", "status": "VALID", "t": 2}
+    primary, anchors = v11.entry_pda([breaker, fvg], {}, 100, -1, 0.01)
+    assert primary is breaker and anchors == [breaker]  # the breaker's own stop-run high, beyond the zone
+    bull_fvg = {"pda": "bull FVG (BISI)", "lo": 97, "hi": 99, "side": 1, "tf": "M5", "status": "VALID", "t": 3}
+    bull_ob = {"pda": "bull OB", "lo": 101, "hi": 102, "side": 1, "tf": "M5", "status": "valid", "t": 4}  # above: out
+    sp = lambda tf, extreme, t: {"dir": 1, "extreme": extreme, "t": t, "type": "FAILURE SWING", "tf": tf}  # noqa: E731
+    sps = {"M1": [sp("M1", 96, 5)], "H1": [sp("H1", 95, 6)], "M5": [sp("M5", 98, 7)]}
+    primary, anchors = v11.entry_pda([bull_fvg, bull_ob], sps, 100, 1, 0.01)
+    # M5 at 98 sits inside the FVG; H1 is no timeframe for an M5 PDA; M1 at 96 is below the whole FVG
+    assert primary is bull_fvg and [a["tf"] for a in anchors] == ["M1"], anchors
+    assert v11.entry_pda([bull_ob], sps, 100, 1, 0.01) == (None, [])
+
+
+def check_model_helpers():
+    """5.4.1: a wick into the PDA no deeper than its CE with the body outside; the next window where a SECTION 5
+    model can form."""
+    fvg = {"lo": 97, "hi": 99}  # CE 98
+    assert v11.deferred(fvg, bars([(100, 100.5, 98.5, 100.2)]), 1)  # wick to 98.5, body above 99
+    assert not v11.deferred(fvg, bars([(100, 100.5, 97.5, 100.2)]), 1)  # wick below the CE
+    assert not v11.deferred(fvg, bars([(100, 100.5, 98.5, 98.8)]), 1)  # body inside
+    assert v11.deferred(fvg, bars([(96, 97.6, 95.5, 96.5)]), -1) and not v11.deferred(None, bars([(1, 2, 0, 1)]), 1)
+    at = lambda h, m: v11.at_et(date(2026, 12, 3), h * 60 + m)  # noqa: E731
+    assert v11.next_window(at(11, 8), "XAUUSD") == ("PM OR", at(13, 30))
+    assert v11.next_window(at(8, 0), "XAUUSD") == ("AM Session Silver Bullet", at(10, 0))  # no Equities OR for gold
+    assert v11.next_window(at(8, 0), "US30") == ("Equities OR", at(9, 30))
+
+
+def check_break_level():
+    """The close that breaks the structure next: the last strict swing high / low nobody closed beyond yet."""
+    rows = [(10, 11, 9.5, 10.5), (10.5, 12, 10.4, 11.8), (11.8, 11.9, 10.8, 11), (11, 11.2, 10.2, 10.4),
+            (10.4, 10.9, 10.3, 10.8)]
+    assert (v11.break_level(bars(rows), 1), v11.break_level(bars(rows), -1)) == (12, 10.2)
+    assert v11.break_level(bars(rows + [(10.8, 12.5, 10.7, 12.3)]), 1) is None  # closed above 12: already broken
+
+
+def walk(seed=7, days=100):
+    """A deterministic gold-like random walk ending Thu 12-03 10:42 ET, with the daily break and the weekend."""
+    rnd = random.Random(seed)
+    now = v11.at_et(date(2026, 12, 3), 642)
+    t, p, m1 = now - now % v11.MIN - days * v11.DAY, 4000.0, []
+    while t < now - v11.MIN:
+        d = v11.et(t)
+        if not (d.weekday() == 5 or (d.weekday() == 4 and d.hour >= 17) or (d.weekday() == 6 and d.hour < 18)
+                or d.hour == 17):
+            path = [p]
+            for _ in range(4):
+                path.append(path[-1] + rnd.gauss(0, 0.35))
+            m1.append((t, path[0], max(path), min(path), path[-1], 10))
+            p = path[-1]
+        t += v11.MIN
+
+    def agg(minutes):
+        out = []
+        for b in m1:
+            k = b[0] - b[0] % (minutes * v11.MIN)
+            if out and out[-1][0] == k:
+                o = out[-1]
+                out[-1] = (k, o[1], max(o[2], b[2]), min(o[3], b[3]), b[4], o[5] + b[5])
+            else:
+                out.append((k, *b[1:]))
+        return out
+    return now, m1[-1500:], agg(5)[-2200:], agg(15)[-600:], agg(60)[-1600:]
+
+
+def check_wait_for():
+    """NO TRADE -> what each side waits for: the side against the D1 bias only its D1 close, the other side what its
+    checklist lacks plus the close that breaks its PDA; every level on the side that has not happened yet."""
+    now, m1, m5, m15, h1 = walk()
+    bid = m1[-1][4]
+    out = v11.pack("XAUUSD", m1, m5, m15, h1, bid, bid + 0.3, now, 2, ath=bid + 200, news=[])
+    assert set(out["wait_for"]) == {"LONG", "SHORT"} and len(json.dumps(out)) < 30_000
+    for side, items in out["wait_for"].items():
+        aligned = out["checklist"][side]["M1 HTF bias clear on D1 and H4"] == "✓"
+        for x in items:
+            assert x["what"] and x["type"] in ("close_above", "close_below", "trade_above", "trade_below", "time"), x
+            assert x["check"] in (("TIME", "S5", "S2", "S1", "RR", "INV") if aligned else ("M1",)), (side, x)
+            if x["type"] == "trade_above":
+                assert x["level"] > bid, x
+            if x["type"] == "trade_below":
+                assert x["level"] < bid, x
+            if x["type"].startswith("close"):
+                assert x["tf"] in ("M5", "M15", "H1", "H4", "D1"), x
+    assert [x["check"] for x in out["wait_for"]["LONG"]] == ["S5", "INV"], out["wait_for"]  # this walk: D1 bullish
+    assert [(x["check"], x["tf"]) for x in out["wait_for"]["SHORT"]] == [("M1", "D1")], out["wait_for"]
+
+
+def check_alarms():
+    """The alarm checks: a wick beyond a level (M1), a close beyond a level on the candle that ends a timeframe
+    (M15 at :15, D1 at 17:00 ET), the time; and the Telegram text."""
+    d = date(2026, 12, 3)
+    at = lambda minute: v11.at_et(d, minute)  # noqa: E731
+    items = [{"check": "S2", "type": "trade_above", "tf": "M1", "level": 101, "name": "PDH"},
+             {"check": "S1", "type": "trade_below", "tf": "M1", "level": 99},
+             {"check": "S5", "type": "close_below", "tf": "M15", "level": 99.5},
+             {"check": "M1", "type": "close_above", "tf": "D1", "level": 100.5},
+             {"check": "TIME", "type": "time", "at": at(810), "name": "PM Opening Range"}]
+    m1 = [(at(601), 100, 101.2, 99.6, 100.1, 1)]  # a wick above 101, never below 99
+    m5 = [(at(600), 100, 100, 99, 99.4, 1),  # ends 10:05: not the end of an M15 candle
+          (at(610), 100, 100, 99, 99.4, 1),  # ends 10:15: an M15 close below 99.5
+          (at(1015), 100, 101, 100, 100.6, 1)]  # ends 17:00 ET: the D1 close, above 100.5
+    fired = v11.due(items, m1, m5, at(600), at(1025))
+    assert [x["check"] for x in fired] == ["S2", "S5", "M1", "TIME"], fired
+    assert v11.due(items, m1, m5, at(600), at(612)) == [items[0]]  # only the wick so far
+    rr = {"check": "RR", "type": "trade_above", "tf": "M1", "level": 3763.13, "sl": 3790.75, "tp1": 3707.9}
+    text = v11.alarm_text("XAUUSD", [dict(items[2], side="SHORT", level=3754.34),
+                                     dict(items[3], side="LONG", level=3704.69), dict(rr, side="SHORT")],
+                          3752.1, at(1025), 2, 1)
+    for part in ("🔔 XAUUSD", "• SHORT: M15 mbylli nën 3754.34 → BMS poshtë në M15, swing point i ri bearish",
+                 "• LONG: D1 mbylli mbi 3704.69 → bias-i D1 bëhet BULLISH", "Bid 3752.10 · 17:05 ET · 23:05 Tiranë",
+                 "• SHORT: çmimi u ngjit mbi 3763.13 → SHORT arrin RR 1:2 (SL 3790.75, TP1 3707.90)",
+                 "jashtë Kill Zone (e radhës: London Opening Range pas 8h25m)", "Alarme të tjera në pritje: 1",
+                 "shkruaj xau."):
+        assert part in text, (part, text)
+
+
 def check_real_candles():
     """The pack on IC Markets XAUUSD, 12-02 10:30 ET: the levels match the ones core/ was checked against."""
     m1, m5, m15, h1 = load("M1"), load("M5"), load("M15"), load("H1")
@@ -104,5 +225,10 @@ if __name__ == "__main__":
     check_body_fvg()
     check_opening_gap()
     check_swing_points()
+    check_entry_pda()
+    check_model_helpers()
+    check_break_level()
+    check_wait_for()
+    check_alarms()
     check_real_candles()
     print("v11 checks passed")
