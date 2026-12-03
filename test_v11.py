@@ -46,6 +46,15 @@ def check_body_fvg():
     assert back[0]["status"] == "INVALID"
 
 
+def check_opening_gap():
+    """NDOG: the latest break in trading since the session opened; an older one does not count."""
+    rows = bars([(10, 11, 9, 10.5)] * 3)
+    rows += [(rows[-1][0] + 65 * v11.MIN, 11, 12, 10.8, 11.5, 1), (rows[-1][0] + 70 * v11.MIN, 11.5, 12, 11, 11.2, 1)]
+    g = v11.opening_gap(rows, 30 * v11.MIN, v11.DAY, rows[0][0])
+    assert (g["close"], g["open"], g["size"], g["filled"]) == (10.5, 11, 0.5, False), g
+    assert v11.opening_gap(rows, 30 * v11.MIN, v11.DAY, rows[-1][0]) is None
+
+
 def check_swing_points():
     """1.2: a high (20), a low (15), a higher high (22) and a close below 15 = STOP RUN / BREAKER; the block is the
     up-close candle of the swing low, full range. A lower high (19.8) instead = FAILURE SWING."""
@@ -85,13 +94,15 @@ def check_real_candles():
         cand = out["candidates"][side]
         if cand:  # the SL sits beyond the entry, the TPs on the other side, RR = TP1 / risk
             s = 1 if side == "LONG" else -1
-            assert (cand["entry"] - cand["sl"]) * s > 0 and (cand["tp1"] - cand["entry"]) * s > 0
+            far = cand["entry_zone"][0] if s > 0 else cand["entry_zone"][1]  # SL beyond the whole PDA, never inside
+            assert (cand["entry"] - cand["sl"]) * s > 0 and (far - cand["sl"]) * s > 0 and (cand["tp1"] - cand["entry"]) * s > 0
             assert abs(cand["rr_tp1"] - (cand["tp1"] - cand["entry"]) / (cand["entry"] - cand["sl"])) < 0.02
 
 
 if __name__ == "__main__":
     check_time()
     check_body_fvg()
+    check_opening_gap()
     check_swing_points()
     check_real_candles()
     print("v11 checks passed")

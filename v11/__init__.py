@@ -129,10 +129,12 @@ def first_gap(rows):
     return next(((k, *g) for k in range(2, len(rows)) if (g := gap3(rows[k - 2], rows[k]))), None)
 
 
-def opening_gap(bars, longer, shorter=INF):
-    """NDOG / NWOG: the latest break in trading (consecutive candles more than `longer` ms apart): the close before,
-    the open after, and whether price has traded back to that close since."""
+def opening_gap(bars, longer, shorter, since):
+    """NDOG / NWOG: the latest break in trading since `since` (consecutive candles more than `longer` ms apart):
+    the close before, the open after, and whether price has traded back to that close since."""
     for i in range(len(bars) - 1, 0, -1):
+        if bars[i][0] < since:
+            break
         if longer < bars[i][0] - bars[i - 1][0] < shorter:
             c, o = bars[i - 1][4], bars[i][1]
             return {"close": c, "open": o, "size": o - c, "ce": (c + o) / 2, "opened": stamp(bars[i][0]),
@@ -379,7 +381,8 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
     prev = days[-1] if days else None
     ranges = [b[2] - b[3] for b in days[-21:-1]]
     adr20 = sum(ranges) / len(ranges) if ranges else None
-    ndog, nwog = opening_gap(m5, 30 * MIN, DAY), opening_gap(m5, DAY)
+    ndog = opening_gap(m5, 30 * MIN, DAY, t_(-420))  # this session's daily open (none for a 24/7 symbol)
+    nwog = opening_gap(m5, DAY, INF, now - 7 * DAY)
     big = lambda g: bool(g and not g["filled"] and abs(g["size"]) >= atr.get("H1", INF))  # noqa: E731
     top = max([b[2] for b in h1] + ([ath] if ath else []))
     at_ath = bid >= top - 0.25 * atr.get("H1", 0)
@@ -650,7 +653,8 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
             entry = min(level, bid) if s > 0 else max(level, bid)
             own = [primary] if "extreme" in primary and "inverted" not in primary else []  # a breaker's own SL
             recent = sorted((x for v in sp.values() for x in v), key=lambda x: -x["t"])
-            anchor = next((x for x in own + recent if (entry - x["extreme"]) * s > 0), None)
+            far = primary["lo"] if s > 0 else primary["hi"]  # the SL also sits beyond the whole PDA, never inside it
+            anchor = next((x for x in own + recent if (far - x["extreme"]) * s > 0), None)
             if anchor:
                 sl = anchor["extreme"] - s * tol
                 beyond = lambda v: v is not None and (v - entry) * s > 0  # noqa: E731
@@ -674,7 +678,8 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
                     rr = (tp1 - entry) / (entry - sl)
                     cand = {"entry_pda": f"{primary['tf']} {primary['pda']} {round(primary['lo'], digits)}-"
                                          f"{round(primary['hi'], digits)}",
-                            "entry": entry, "entry_type": "limit" if entry == level else "market (level passed)",
+                            "entry_zone": [primary["lo"], primary["hi"]], "entry": entry,
+                            "entry_type": "limit" if entry == level else "market (level passed)",
                             "sl": sl, "sl_anchor": f"{anchor['type']} extreme {round(anchor['extreme'], digits)}",
                             "tp1": tp1, "tp2": tp2, "tp3": tp3, "rr_tp1": rr, "rr_ok": rr >= 2}
         blocks = [k for k, v in checks.items() if k[0] == "M" and not v]
