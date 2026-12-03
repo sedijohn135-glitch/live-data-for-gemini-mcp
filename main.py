@@ -359,7 +359,7 @@ raw = MCPServer(
     instructions="Live market data of any symbol of the user's IC Markets account (gold, crypto, forex, indices...): "
                  "the current quotes and the candles, the same as the user's MT5 charts, and get_v11_data: the ICT "
                  "Sniper V11 measured on those candles (every level exact, no decision: the analysis decides), and "
-                 "set_alarms: Telegram alarms for the levels an analysis decided to wait for.",
+                 "set_alarms: Telegram alarms for the complete plans an analysis decided to wait for.",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -956,104 +956,137 @@ ALARM = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent
 
 
 def alarms_end(now):
-    """Alarms last until the next daily close, 17:10 ET (the D1 closes at 17:00 ET)."""
+    """Plans last until the next daily close (17:10 ET); with less than 6 hours to it, until the one after, so an
+    evening analysis can wait for the next sessions."""
     day = v11.session_day(now)
     until = v11.at_et(day, 17 * 60 + 10)
-    return until if until > now else v11.at_et(day + timedelta(days=1), 17 * 60 + 10)
+    while until - now < 6 * 3_600_000:
+        day += timedelta(days=1)
+        until = v11.at_et(day, 17 * 60 + 10)
+    return until
 
 
-class Alarm(BaseModel):
-    when: Literal["price_above", "price_below", "close_above", "close_below", "time"] = Field(
+class Condition(BaseModel):
+    when: Literal["price_above", "price_below", "close_above", "close_below"] = Field(
         description="price_above / price_below: price trades beyond `level` (a wick is enough); close_above / "
-                    "close_below: a `timeframe` candle closes beyond `level`; time: the New York time `time_et`")
-    level: float | None = Field(None, description="The Bid price, for price_* and close_* (as in get_v11_data)")
+                    "close_below: a `timeframe` candle closes beyond `level`")
+    level: float = Field(gt=0, description="A Bid price, e.g. one get_v11_data lists under missing")
     timeframe: Literal["M5", "M15", "H1", "H4", "D1"] | None = Field(None, description="For close_*: whose close")
-    time_et: str | None = Field(None, description="For time: HH:MM New York time")
-    side: Literal["LONG", "SHORT", "BOTH"] = Field("BOTH", description="Which setup it is for")
-    note: str = Field(description="What it means for the setup, short, in the user's language: it is the Telegram "
-                                  "message", max_length=200)
 
 
-def describe(x):
-    """One alarm in words, for the tool's answer."""
-    what = {"price_above": f"price above {x.get('level')}", "price_below": f"price below {x.get('level')}",
-            "close_above": f"{x.get('timeframe')} close above {x.get('level')}",
-            "close_below": f"{x.get('timeframe')} close below {x.get('level')}",
-            "time": f"{x.get('time_et')} ET"}[x["when"]]
-    return f"{x['side']} · {what}: {x['note']}"
+class Plan(BaseModel):
+    side: Literal["LONG", "SHORT"]
+    model: str = Field(max_length=60, description="The SECTION 5 model of the setup")
+    conditions: list[Condition] = Field(min_length=1, max_length=5, description=(
+        "EVERY condition still missing for a TRADE, in the order they must happen: when the last one happens, V11 "
+        "gives TRADE with this plan. Never a single partial condition."))
+    invalidation: Condition | None = Field(None, description="If this happens first, the plan is off")
+    entry: float = Field(gt=0)
+    sl: float = Field(gt=0)
+    tp1: float = Field(gt=0)
+    tp2: float | None = Field(None, gt=0)
+    tp3: float | None = Field(None, gt=0)
+    in_kill_zone: bool | None = Field(None, description=(
+        "The last condition counts only inside a trade Kill Zone with no Time Distortion. Default: yes for gold and "
+        "every non-crypto symbol, no for crypto (24/7)"))
+    note: str = Field("", max_length=200, description="Short, in the user's language: it goes in the Telegram message")
+
+
+def check_plan(i, p, bid):
+    """A plan as V11 would take it when it completes, or a ValueError saying what is wrong with it."""
+    s = 1 if p.side == "LONG" else -1
+    for c in p.conditions + ([p.invalidation] if p.invalidation else []):
+        if c.when.startswith("close_") and not c.timeframe:
+            raise ValueError(f"plan {i}: {c.when} {c.level} needs timeframe: M5, M15, H1, H4 or D1")
+    first = p.conditions[0]
+    if bid and (first.when == "price_above" and first.level <= bid or first.when == "price_below" and first.level >= bid):
+        raise ValueError(f"plan {i}: {first.when} {first.level} is already true at the Bid {bid}: "
+                         "list only what is still missing")
+    tps = [t for t in (p.tp1, p.tp2, p.tp3) if t]
+    if not ((p.entry - p.sl) * s > 0 and all((b - a) * s > 0 for a, b in zip([p.entry] + tps, tps))):
+        raise ValueError(f"plan {i}: a {p.side} needs SL {'<' if s > 0 else '>'} entry {'<' if s > 0 else '>'} "
+                         "TP1, then TP2, TP3 further")
+    rr = (p.tp1 - p.entry) / (p.entry - p.sl)
+    if rr < 2:
+        raise ValueError(f"plan {i}: RR 1:{rr:.2f} is below 1:2, so V11 would refuse it when it completes")
+    return rr
+
+
+def describe(p, digits):
+    """A watched plan in words, for the tool's answer."""
+    f = lambda v: f"{v:.{digits}f}"  # noqa: E731
+    conds = " → ".join(v11.what(c, digits) for c in p["conditions"])
+    inv = f"; off if {v11.what(p['invalidation'], digits)}" if p.get("invalidation") else ""
+    zone = " (the last one in a Kill Zone)" if p["in_kill_zone"] else " (any time)"
+    return (f"{p['side']} {p['model']}: {conds}{zone}{inv}; entry {f(p['entry'])}, SL {f(p['sl'])}, "
+            f"TP1 {f(p['tp1'])}, RR 1:{p['rr']:.1f}")
 
 
 async def v11_alarm_step(now):
-    """The armed V11 alarms (every 30 s from watch): what happened since the last check -> one Telegram message per
-    symbol. Each alarm goes off once; a symbol's alarms end at their close time or when all have gone off."""
+    """The watched plans (every 30 s from watch): each plan's conditions in order; a completed plan or one its
+    invalidation cancelled -> one Telegram message, and it is no longer watched."""
     book = state.get("v11_alarms", {})
     for name in list(book):
-        a = book.get(name)  # get_v11_data may have replaced or cleared it while this step awaited
+        a = book.get(name)  # set_alarms may have replaced or cleared it while this step awaited
         if a is None:
             continue
-        live = [x for x in a["items"] if not x.get("fired")]
-        if now >= a["until"] or not live or any("when" not in x for x in live):  # ended, or set by the old server
+        if now >= a["until"] or not a.get("plans"):  # ended, emptied, or set by an older server
             del book[name]
             save()
             continue
         _, bid, _ = await quote(name)
         m1 = await history(name, "M1", min(600, (now - a["checked"]) // 60_000 + 3), bid, now)
         m5 = await history(name, "M5", min(300, (now - a["checked"]) // 300_000 + 3), bid, now)
-        hits = v11.due(live, m1, m5, a["checked"], now)
-        a["checked"] = now
-        if hits:
-            for x in hits:
-                x["fired"] = now
+        before = sum(len(p.get("met", [])) for p in a["plans"])
+        texts, keep = [], []
+        for p in a["plans"]:
+            result = v11.advance(p, m1, m5, a["checked"], now)
+            if result == "done":
+                texts.append(v11.plan_text(name, p, bid, now, a["digits"]))
+            elif result == "cancelled":
+                texts.append(v11.cancel_text(name, p, now, a["digits"]))
+            else:
+                keep.append(p)
+        a["checked"], a["plans"] = now, keep
+        if texts or sum(len(p.get("met", [])) for p in keep) != before:
             save()
-            await telegram(v11.alarm_text(name, hits, bid, now, a["digits"], len(live) - len(hits)))
+        for text in texts:
+            await telegram(text)
 
 
 @tool(annotations=ALARM, on=raw, name="set_alarms")
 async def raw_set_alarms(
     symbol: RAW_SYMBOL,
-    alarms: Annotated[list[Alarm], Field(max_length=10, description="What the analysis decided to wait for; [] clears")],
+    plans: Annotated[list[Plan], Field(max_length=4, description="The complete plans of a NO TRADE; [] clears")],
 ) -> str:
-    """Telegram alarms for what an analysis decided to wait for (after a NO TRADE): price beyond a level, a candle
-    close beyond a level, or a New York time. The server only watches and sends the user one Telegram message when
-    one happens (with its note, the Bid, the time and the Kill Zone, and "back to Claude / Gemini"); it decides
-    nothing. Replaces the symbol's alarms; [] clears them (after a TRADE). Each goes off once; all end at the next
-    daily close, 17:10 ET. Levels are Bid prices, e.g. the exact ones get_v11_data lists under missing."""
+    """Telegram alarms for the complete plans of a NO TRADE: a plan is the setup the analysis would take, with every
+    condition still missing for a TRADE in order, its invalidation, and entry / SL / TP (RR at least 1:2). The server
+    only watches: it sends one Telegram message when a whole plan has completed (each condition after the one
+    before; for gold the last one inside a Kill Zone) or when its invalidation came first, never for a single
+    condition. Replaces the symbol's plans; [] clears them (after a TRADE). Plans end at the next daily close (17:10
+    ET), or the one after when that is less than 6 hours away. Levels are Bid prices."""
     name = account_symbol(symbol)
     book = state.setdefault("v11_alarms", {})
-    if not alarms:
+    if not plans:
         book.pop(name, None)
         save()
-        return f"{name}: no alarms (cleared)."
+        return f"{name}: no plans watched (cleared)."
     digits, bid, _ = await quote(name)
     now = now_ms()
+    watched = []
+    for i, p in enumerate(plans, 1):
+        rr = check_plan(i, p, bid)
+        x = p.model_dump()
+        x.update(rr=rr, met=[], in_kill_zone=(not name.upper().startswith(v11.CRYPTO)) if p.in_kill_zone is None
+                 else p.in_kill_zone)
+        watched.append(x)
     until = alarms_end(now)
-    items = []
-    for i, a in enumerate(alarms, 1):
-        x = a.model_dump()
-        if a.when == "time":
-            if not (a.time_et and re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", a.time_et.strip())):
-                raise ValueError(f"alarm {i}: time needs time_et as HH:MM, New York time")
-            h, m = map(int, a.time_et.strip().split(":"))
-            today = v11.et(now).date()
-            x["at"] = v11.at_et(today, h * 60 + m)
-            if x["at"] <= now:
-                x["at"] = v11.at_et(today + timedelta(days=1), h * 60 + m)
-            if x["at"] > until:
-                raise ValueError(f"alarm {i}: {a.time_et} ET comes after the alarms end ({v11.stamp(until)} ET)")
-        else:
-            if not (a.level and a.level > 0):
-                raise ValueError(f"alarm {i}: {a.when} needs level, a Bid price")
-            if a.when.startswith("close_") and not a.timeframe:
-                raise ValueError(f"alarm {i}: {a.when} needs timeframe: M5, M15, H1, H4 or D1")
-            if bid and (a.when == "price_above" and a.level <= bid or a.when == "price_below" and a.level >= bid):
-                raise ValueError(f"alarm {i}: {a.when} {a.level} is already true at the Bid {bid}: it would go off at once")
-        items.append(x)
-    book[name] = {"items": items, "checked": now, "until": until, "digits": digits}
+    book[name] = {"plans": watched, "checked": now, "until": until, "digits": digits}
     save()
     tg = "on" if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") else \
         "OFF: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set on the server"
-    return "\n".join([f"{name}: {len(items)} alarm(s) until {v11.stamp(until)} ET, Telegram {tg}:"] +
-                     [f"- {describe(x)}" for x in items])
+    return "\n".join([f"{name}: {len(watched)} plan(s) watched until {v11.stamp(until)} ET, Telegram {tg}:"] +
+                     [f"- {describe(x, digits)}" for x in watched])
 
 
 @tool(on=raw, name="get_v11_data")

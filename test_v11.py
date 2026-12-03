@@ -167,39 +167,48 @@ def check_24_7():
         assert "7-9 AM" not in btc["model_criteria"][side]["2022 Model"]
         assert not [x for x in btc["missing"][side] if x.get("when") == "time"], btc["missing"][side]  # no hour to wait for
     assert any(x["item"] == "M3" for x in xau["missing"]["LONG"] + xau["missing"]["SHORT"])
-    text = v11.alarm_text("BTCUSD", [{"when": "price_below", "level": 90000.0, "side": "LONG", "note": "SSL"}],
-                          90100.0, lunch, 2, 0)
-    assert "(btc)" in text and "24/7: pa kufizim orari" in text and "Kill Zone" not in text, text
+    text = v11.plan_text("BTCUSD", {"side": "LONG", "model": "Turtle Soup", "entry": 90000.0, "sl": 89500.0,
+                                    "tp1": 91200.0, "rr": 2.4, "met": [lunch],
+                                    "conditions": [{"when": "price_below", "level": 89900.0}]}, 90100.0, lunch, 2)
+    assert "(btc)" in text and "· 24/7" in text and "Kill Zone" not in text, text
 
 
-def check_alarms():
-    """The alarms the analysis sets: a wick beyond a level (M1), a close beyond a level on the candle that ends a
-    timeframe (M15 at :15, D1 at 17:00 ET), a time; and the Telegram text with the analysis' own note."""
+def check_plans():
+    """A watched plan completes only when all its conditions happened in order, the last one inside a Kill Zone for
+    gold; its invalidation, when it comes first, cancels it. And the Telegram texts."""
     d = date(2026, 12, 3)
     at = lambda minute: v11.at_et(d, minute)  # noqa: E731
-    items = [{"when": "price_above", "level": 101, "side": "SHORT", "note": "BSL swept"},
-             {"when": "price_below", "level": 99, "side": "LONG", "note": "discount"},
-             {"when": "close_below", "timeframe": "M15", "level": 99.5, "side": "SHORT", "note": "BMS down"},
-             {"when": "close_above", "timeframe": "D1", "level": 100.5, "side": "LONG", "note": "D1 turns bullish"},
-             {"when": "time", "time_et": "13:30", "at": at(810), "side": "BOTH", "note": "PM OR"}]
-    m1 = [(at(601), 100, 101.2, 99.6, 100.1, 1)]  # a wick above 101, never below 99
-    m5 = [(at(600), 100, 100, 99, 99.4, 1),  # ends 10:05: not the end of an M15 candle
-          (at(610), 100, 100, 99, 99.4, 1),  # ends 10:15: an M15 close below 99.5
-          (at(1015), 100, 101, 100, 100.6, 1)]  # ends 17:00 ET: the D1 close, above 100.5
-    fired = v11.due(items, m1, m5, at(600), at(1025))
-    assert [x["note"] for x in fired] == ["BSL swept", "BMS down", "D1 turns bullish", "PM OR"], fired
-    assert v11.due(items, m1, m5, at(600), at(612)) == [items[0]]  # only the wick so far
-    hits = [dict(items[2], level=3754.34, note="BMS poshtë: kthehu për SHORT"), dict(items[3], level=3704.69),
-            dict(items[4])]
-    text = v11.alarm_text("XAUUSD", hits, 3752.1, at(1025), 2, 1)
-    lines = text.split("\n")  # copied as it is into Claude / Gemini: the trigger first, the copy hint last
-    assert lines[0] == "🔔 ALARMI V11 · XAUUSD (xau) · Thu 12-03 17:05 ET" and lines[1].startswith("Ndodhi"), lines
-    assert lines[-1] == "👉 Kopjoje gjithë këtë mesazh dhe dërgoja Claude-it ose Gemini-t.", lines
-    for part in ("• SHORT · M15 mbylli nën 3754.34 — BMS poshtë: kthehu për SHORT",
-                 "• LONG · D1 mbylli mbi 3704.69 — D1 turns bullish", "• ora 13:30 ET — PM OR",
-                 "Bid 3752.10 · 23:05 Tiranë", "jashtë Kill Zone (e radhës: London Opening Range pas 8h25m)",
-                 "Alarme të tjera në pritje: 1"):
+
+    def plan(**kw):
+        return {"side": "SHORT", "model": "2022 Model", "entry": 100, "sl": 102.2, "tp1": 95, "tp2": 93, "rr": 2.27,
+                "conditions": [{"when": "price_above", "level": 101},
+                               {"when": "close_below", "timeframe": "M15", "level": 99.5}],
+                "invalidation": {"when": "close_above", "timeframe": "M5", "level": 102}, "in_kill_zone": True,
+                "note": "SHORT te FVG", **kw}
+    wick = [(at(601), 100, 101.2, 99.6, 100.1, 1)]  # 10:01 ET: a wick above 101 (London Close, AM Silver Bullet)
+    m5 = [(at(600), 100, 100, 99, 99.4, 1),  # ends 10:05: no M15 close
+          (at(610), 100, 100, 99, 99.4, 1)]  # ends 10:15: an M15 close below 99.5, after the wick
+    p = plan()
+    assert v11.advance(p, wick, m5, at(600), at(620)) == "done" and p["met"] == [at(601), at(615)], p["met"]
+    p = plan()  # the close before the wick does not count: in order only
+    assert v11.advance(p, wick, [(at(595), 100, 100, 99, 99.4, 1)], at(590), at(620)) is None and p["met"] == [at(601)]
+    lunch = [(at(730), 100, 100, 99, 99.4, 1)]  # an M15 close below 99.5 at 12:15 ET: NY Lunch
+    p = plan()
+    assert v11.advance(p, [(at(715), 100, 101.2, 99.6, 100.1, 1)], lunch, at(710), at(740)) is None  # gold waits
+    p = plan(in_kill_zone=False)  # 24/7
+    assert v11.advance(p, [(at(715), 100, 101.2, 99.6, 100.1, 1)], lunch, at(710), at(740)) == "done"
+    p = plan()  # the invalidation (an M5 close above 102 at 10:05) comes before the plan completes
+    assert v11.advance(p, wick, [(at(600), 100, 103, 99, 102.5, 1)], at(600), at(620)) == "cancelled"
+    text = v11.plan_text("XAUUSD", dict(plan(), met=[at(601), at(615)]), 99.3, at(620), 2)
+    for part in ("🔔 ALARMI V11 · XAUUSD (xau) · Thu 12-03 10:20 ET", "Plani SHORT u plotësua (2022 Model):",
+                 "✓ çmimi kaloi mbi 101.00 (10:01 ET)", "✓ M15 mbylli nën 99.50 (10:15 ET)",
+                 "Plani: Entry 100.00 · SL 102.20 · TP1 95.00 · TP2 93.00 · RR 1:2.3", "Shënimi: SHORT te FVG",
+                 "Bid 99.30 · 16:20 Tiranë · Kill Zone: London Close, Silver Bullet AM",
+                 "👉 Kopjoje gjithë këtë mesazh dhe dërgoja Claude-it ose Gemini-t."):
         assert part in text, (part, text)
+    text = v11.cancel_text("BTCUSD", dict(plan(), cancelled=at(605)), at(606), 2)
+    assert text.startswith("ℹ️ ALARMI V11 · BTCUSD (btc)") and \
+        "Plani SHORT (2022 Model) u anulua: M5 mbylli mbi 102.00 (10:05 ET)" in text and "S'ka nevojë" in text, text
 
 
 def check_real_candles():
@@ -231,6 +240,6 @@ if __name__ == "__main__":
     check_break_level()
     check_missing()
     check_24_7()
-    check_alarms()
+    check_plans()
     check_real_candles()
     print("v11 checks passed")

@@ -41,15 +41,19 @@ unchanged.
   as ✓ (not applied: 24/7), CHECK F and the 9:30-10:30 AM rule of CHECK I are not applied, the 2022 Model has no
   7-9 AM window, and NY Lunch or Time Distortion never blocks it. Kill Zones and macros are context only
   (time.hour_rules says so). XAUUSD keeps every V11 time rule.
-- NO TRADE → end SECTION 8 with WHAT WE WAIT FOR: per direction, what is missing for a trade, with exact levels and
-  times (missing lists them ready: keep, drop or add as you judge), and what would cancel the idea. Then call
-  set_alarms(symbol, alarms) with the ones you choose, each {when, level, timeframe, time_et, side, note}; the note
-  is the Telegram message, short, in the user's language. Say what set_alarms answered (until when, Telegram on).
-- TRADE → call set_alarms(symbol, []) to clear the alarms of an earlier NO TRADE.
-- A pasted Telegram alarm (a message that starts with "🔔 ALARMI V11"): the user is back because something an
-  earlier analysis waited for happened. Run the full protocol for its symbol with a fresh get_v11_data. Open
-  SECTION 8 by saying whether what the alarm reported still holds in the current data (its level, side and time
-  against time.et and the levels now), then decide as always. An alarm hours old is context only.
+- NO TRADE → end SECTION 8 with WHAT WE WAIT FOR, as complete plans. A plan is a setup you would take: its model,
+  EVERY condition still missing for a TRADE in the order it must happen (each a price beyond a level or a candle
+  close beyond a level; missing lists the exact levels), its invalidation, and its entry / SL / TP1-3 with RR of at
+  least 1:2. Build it so that when its last condition happens, V11 gives TRADE: every missing confirmation (bias,
+  model, BMS, PDA, RR) is in it, never one partial condition. Gold: the server counts the last condition only inside
+  a Kill Zone; BTCUSD 24/7: at any time. No complete plan → say so and set none. Then call set_alarms(symbol, plans)
+  (note: short, in the user's language) and say what it answered.
+- TRADE → call set_alarms(symbol, []) to clear the plans of an earlier NO TRADE.
+- A pasted "🔔 ALARMI V11 ... Plani ... u plotësua": your own plan completed, every condition in order (gold: the
+  last one in a Kill Zone). Run the protocol with a fresh get_v11_data and check the plan's conditions and
+  invalidation there. If they hold, the decision is TRADE with that plan (adjust a level only if the data moved,
+  RR still at least 1:2). Refuse it only for a rule the plan could not have known when it was made, and name it; a
+  reason already true then belonged in the plan. A pasted "ℹ️ ... u anulua": that plan is off.
 - Only if get_v11_data fails: get_prices, then get_market_data(symbol, "D1,H4", 60), ("H1,M15", 96), ("M5", 288)
   and ("M1", 120), all with time_zone "new_york" (the candle marked * is still forming: CHECK D), and analyse them.
 - Prices are Bid, as on the MT5 chart; never search the web for prices. "Observable across the 6 screenshots" in

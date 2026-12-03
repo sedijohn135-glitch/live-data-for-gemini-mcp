@@ -523,19 +523,26 @@ async def check_http():
             assert v["htf_bias"]["D1"] == {"bias": "UNCLEAR"} and v["checks"]["B_C_candles"]["M1"] > 1000
             assert not {"candidates", "checklist", "wait_for", "alarm"} & set(v)  # measurements only, no decision
             assert set(v["confirmations"]) == set(v["missing"]) == {"LONG", "SHORT"}
-            # the alarms an analysis decides on: checked, armed, cleared
-            bad = await client.call_tool("set_alarms", {"symbol": "XAUUSD", "alarms": [
-                {"when": "price_above", "level": 2600, "note": "x"}]})
-            assert bad.is_error and "already true at the Bid 2650.12" in bad.content[0].text, bad.content[0].text
-            bad = await client.call_tool("set_alarms", {"symbol": "XAUUSD", "alarms": [
-                {"when": "close_below", "level": 2600, "note": "x"}]})
+            # the plans an analysis decides on: checked as V11 would take them, armed, cleared
+            short = {"side": "SHORT", "model": "2022 Model", "entry": 2655, "sl": 2662, "tp1": 2640,
+                     "conditions": [{"when": "price_above", "level": 2660},
+                                    {"when": "close_below", "timeframe": "M5", "level": 2655}]}
+            bad = await client.call_tool("set_alarms", {"symbol": "XAUUSD", "plans": [dict(short, tp1=2650)]})
+            assert bad.is_error and "RR 1:0.71 is below 1:2" in bad.content[0].text, bad.content[0].text
+            bad = await client.call_tool("set_alarms", {"symbol": "XAUUSD", "plans": [dict(short, conditions=[
+                {"when": "close_below", "level": 2655}])]})
             assert bad.is_error and "needs timeframe" in bad.content[0].text, bad.content[0].text
-            text = (await client.call_tool("set_alarms", {"symbol": "xauusd", "alarms": [
-                {"when": "close_below", "timeframe": "M5", "level": 2640.5, "side": "SHORT", "note": "BMS poshtë"},
-                {"when": "price_above", "level": 2660, "side": "SHORT", "note": "BSL"}]})).content[0].text
-            assert text.startswith("XAUUSD: 2 alarm(s) until ") and "- SHORT · M5 close below 2640.5: BMS poshtë" in text, text
-            assert (await client.call_tool("set_alarms", {"symbol": "XAUUSD", "alarms": []})).content[0].text == \
-                "XAUUSD: no alarms (cleared)."
+            bad = await client.call_tool("set_alarms", {"symbol": "XAUUSD", "plans": [dict(short, conditions=[
+                {"when": "price_above", "level": 2600}])]})
+            assert bad.is_error and "already true at the Bid 2650.12" in bad.content[0].text, bad.content[0].text
+            bad = await client.call_tool("set_alarms", {"symbol": "XAUUSD", "plans": [dict(short, sl=2650)]})
+            assert bad.is_error and "needs SL > entry > TP1" in bad.content[0].text, bad.content[0].text
+            text = (await client.call_tool("set_alarms", {"symbol": "xauusd", "plans": [short]})).content[0].text
+            assert text.startswith("XAUUSD: 1 plan(s) watched until ") and \
+                "- SHORT 2022 Model: çmimi kaloi mbi 2660.00 → M5 mbylli nën 2655.00 (the last one in a Kill Zone); " \
+                "entry 2655.00, SL 2662.00, TP1 2640.00, RR 1:2.1" in text, text
+            assert (await client.call_tool("set_alarms", {"symbol": "XAUUSD", "plans": []})).content[0].text == \
+                "XAUUSD: no plans watched (cleared)."
             assert "XAUUSD" not in main.state["v11_alarms"]
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
@@ -559,36 +566,42 @@ async def check_http():
 
 
 async def check_v11_alarms():
-    """The analysis' alarms: set_alarms arms them; one Telegram message when one happens (with its note), and only
-    once; [] clears them; they end at their close time; they survive a restart (state.json)."""
+    """The analysis' plans: one Telegram message when a whole plan has completed, or when its invalidation came
+    first; then it is no longer watched; [] clears them; they end at their close time; they survive a restart."""
     main.ct, n = FakeCT(), len(sent)
     main.HISTORY.clear()
     now = main.now_ms()
     main.ct.data["M1"] = series(60_000, 30, now // 60_000 * 60_000, 2650.0)  # highs 2651, lows 2649
     main.ct.data["M5"] = series(300_000, 10, now // 300_000 * 300_000, 2650.0)
-    alarms = [main.Alarm(when="price_above", level=2650.5, side="SHORT", note="BSL u mor: shiko SHORT"),
-              main.Alarm(when="close_below", timeframe="D1", level=2000, side="LONG", note="D1 bëhet BEARISH")]
-    reply = await main.raw_set_alarms("XAUUSD", alarms)
-    assert reply.startswith("XAUUSD: 2 alarm(s) until ") and "17:10 ET, Telegram " in reply, reply
+    done = main.Plan(side="SHORT", model="Turtle Soup", entry=2650.5, sl=2655, tp1=2640, in_kill_zone=False,
+                     conditions=[main.Condition(when="price_above", level=2650.5)], note="SHORT nga BSL")
+    off = main.Plan(side="LONG", model="2022 Model", entry=1990, sl=1980, tp1=2020, in_kill_zone=False,
+                    conditions=[main.Condition(when="close_below", timeframe="M5", level=2000)],
+                    invalidation=main.Condition(when="price_above", level=2650.5))
+    reply = await main.raw_set_alarms("XAUUSD", [done, off])
+    assert reply.startswith("XAUUSD: 2 plan(s) watched until ") and "17:10 ET, Telegram " in reply, reply
     assert "v11_alarms" in main.STATE_KEYS and json.loads(main.STATE_FILE.read_text())["v11_alarms"]["XAUUSD"]
     main.state["v11_alarms"]["XAUUSD"]["checked"] = now - 120_000  # the wick above 2650.5 came after the arming
     await main.v11_alarm_step(now)
-    assert len(sent) == n + 1, sent[n:]
-    for part in ("🔔 ALARMI V11 · XAUUSD (xau) · ", "• SHORT · çmimi kaloi mbi 2650.50 — BSL u mor: shiko SHORT",
-                 "Bid 2650.12", "Alarme të tjera në pritje: 1", "👉 Kopjoje gjithë këtë mesazh"):
-        assert part in sent[-1], (part, sent[-1])
+    assert len(sent) == n + 2, sent[n:]
+    for part in ("🔔 ALARMI V11 · XAUUSD (xau) · ", "Plani SHORT u plotësua (Turtle Soup):",
+                 "✓ çmimi kaloi mbi 2650.50", "Plani: Entry 2650.50 · SL 2655.00 · TP1 2640.00 · RR 1:2.3",
+                 "Shënimi: SHORT nga BSL", "Bid 2650.12", "👉 Kopjoje gjithë këtë mesazh"):
+        assert part in sent[-2], (part, sent[-2])
+    assert "Plani LONG (2022 Model) u anulua: çmimi kaloi mbi 2650.50" in sent[-1], sent[-1]
     await main.v11_alarm_step(now + 30_000)
-    assert len(sent) == n + 1  # once
-    assert await main.raw_set_alarms("XAUUSD", []) == "XAUUSD: no alarms (cleared)."
+    assert len(sent) == n + 2  # once each; nothing left to watch
     assert "XAUUSD" not in main.state["v11_alarms"]
-    await main.raw_set_alarms("XAUUSD", alarms[1:])
+    await main.raw_set_alarms("XAUUSD", [off])
+    assert await main.raw_set_alarms("XAUUSD", []) == "XAUUSD: no plans watched (cleared)."
+    await main.raw_set_alarms("XAUUSD", [off])
     main.state["v11_alarms"]["XAUUSD"]["until"] = now - 1  # past its close: dropped without a message
     await main.v11_alarm_step(now)
-    assert "XAUUSD" not in main.state["v11_alarms"] and len(sent) == n + 1
-    main.state["v11_alarms"]["XAUUSD"] = {"items": [{"check": "RR", "type": "trade_above", "level": 1.0}],  # old format
+    assert "XAUUSD" not in main.state["v11_alarms"] and len(sent) == n + 2
+    main.state["v11_alarms"]["XAUUSD"] = {"items": [{"when": "price_above", "level": 1.0}],  # an older server's
                                           "checked": now, "until": now + 3_600_000, "digits": 2}
     await main.v11_alarm_step(now)
-    assert "XAUUSD" not in main.state["v11_alarms"] and len(sent) == n + 1  # the server's own alarms: dropped
+    assert "XAUUSD" not in main.state["v11_alarms"] and len(sent) == n + 2
 
 
 if __name__ == "__main__":

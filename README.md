@@ -73,30 +73,24 @@ Kill Zones mbeten vetëm si kontekst. Ari (XAUUSD) i mban të gjitha rregullat e
 Pragjet që V11 i lë të hapura janë te fusha `rules`. Entry/SL/TP nuk i jep serveri: i ndërton AI-ja nga këto
 nivele të sakta.
 
-**Alarmi në Telegram pas një NO TRADE.**
-- **Kush e vendos:** AI-ja tregon "WHAT WE WAIT FOR" dhe thërret `set_alarms` me kushtet që zgjedh vetë. Për çdo
-  kusht jep llojin, nivelin, TF-në ose orën, anën dhe një shënim në shqip. Llojet janë:
-  - çmimi kalon mbi/nën një nivel;
-  - qiriu M5/M15/H1/H4/D1 mbyllet mbi/nën një nivel;
-  - një orë e caktuar ET.
-- **Kontrolli:** serveri vetëm i ndjek, çdo 30 sekonda:
-  - wick-et në M1;
-  - mbylljet e qirinjve (D1 mbyllet në 17:00 ET);
-  - orën.
-- **Mesazhi:** kur ndodh një kusht, vjen një mesazh në Telegram, i shkruar që të kopjohet i tëri:
-  - **Fillimi:** "🔔 ALARMI V11 · XAUUSD (xau)", me datën dhe orën ET.
-  - **Përmbajtja:**
-    - çfarë ndodhi dhe shënimi i AI-së;
-    - Bid-i;
-    - ora e Tiranës;
-    - Kill Zone-n.
-  - **Fundi:** "Kopjoje gjithë këtë mesazh dhe dërgoja Claude-it ose Gemini-t".
-
-  Kur e ngjit te Claude ose Gemini, skill-i e njeh si alarm dhe nis analizën e re për atë simbol. Fillimisht thotë
-  nëse ajo që raportoi alarmi vlen ende, pastaj vendos.
-- **Kohëzgjatja:** çdo alarm bie një herë. Alarmet skadojnë te mbyllja ditore e radhës (17:10 ET) dhe ruhen në
-  `state.json`, kështu që mbijetojnë rinisjet.
-- **Ndryshimi dhe fshirja:** thirrja e radhës i zëvendëson, dhe `set_alarms` me listë bosh i fshin (pas një TRADE).
+**Alarmi në Telegram pas një NO TRADE: plane të plota, jo kushte të veçanta.**
+- **Kush e vendos:** AI-ja shkruan "WHAT WE WAIT FOR" si plane dhe thërret `set_alarms`. Plani është setup-i që do
+  ta merrte, me:
+  - modelin;
+  - **të gjitha** kushtet që mungojnë për TRADE, me radhë (çmimi kalon një nivel, ose qiriu M5/M15/H1/H4/D1
+    mbyllet përtej një niveli);
+  - invalidimin;
+  - entry/SL/TP me RR ≥ 1:2.
+- **Kontrolli:** serveri refuzon planin e gabuar (RR nën 1:2, SL/TP në anën e gabuar, kusht që është tashmë i
+  vërtetë). Çdo 30 sekonda e ndjek planin: çdo kusht duhet të ndodhë pas të mëparshmit, dhe për arin i fundit
+  brenda Kill Zone. Për BTC 24/7, në çdo orë.
+- **Mesazhi:** vjen vetëm kur plani plotësohet i tëri: "Plani SHORT u plotësua", me kushtet dhe orët, entry/SL/TP,
+  Bid-in, Kill Zone-n dhe "Kopjoje… dërgoja Claude-it ose Gemini-t". Po ndodhi invalidimi më parë, vjen "Plani u
+  anulua — s'ka nevojë të kthehesh".
+- **Kur e ngjit:** AI-ja kontrollon planin e vet mbi të dhënat e reja dhe jep TRADE me të. E refuzon vetëm për një
+  rregull që plani nuk mund ta dinte, dhe e emërton.
+- **Kohëzgjatja:** planet ndiqen deri te mbyllja ditore (17:10 ET). Nëse ajo është më pak se 6 orë larg, deri te
+  mbyllja e ditës pas saj. Ruhen në `state.json`. `set_alarms` me listë bosh i fshin (pas një TRADE).
 - **Konfigurimi:** përdoren të njëjtat `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID`.
 - **Leja në Claude:** `set_alarms` shkruan, prandaj Claude mund të kërkojë leje një herë. Zgjidh "Always allow".
 

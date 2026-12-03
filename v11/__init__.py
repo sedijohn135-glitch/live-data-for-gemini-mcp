@@ -754,7 +754,7 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
                              when=f"close_{word}", timeframe=k, level=lvl)
         if not (ok["M3"] and ok["M4"]):
             zone, at, _ = next_zone(now)
-            need("M3", f"{zone} starts at {stamp(at)[-5:]} ET", when="time", time_et=stamp(at)[-5:])
+            need("M3", f"{zone} starts at {stamp(at)[-5:]} ET (a plan's last condition waits for a Kill Zone)")
         if not ok["M2"]:
             need("M2", "a MED / HIGH PDA of this side within reach of the price")
         if not ok["S1"] and h4pd:
@@ -789,8 +789,7 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
                 need("S7", f"an M15 leg {'up' if up else 'down'} first, for an OTE this way")
         if not all_day and not any(all(v for _, v in c) for c in crit.values()):  # 24/7: no hour to wait for
             window_name, at = next_window(now, symbol)
-            need("SECTION 5", f"{window_name} starts at {stamp(at)[-5:]} ET: a window where a model can form",
-                 when="time", time_et=stamp(at)[-5:])
+            need("SECTION 5", f"{window_name} starts at {stamp(at)[-5:]} ET: a window where a model can form")
         out["missing"][name] = miss
 
     out["news_usd_high"] = news
@@ -798,7 +797,7 @@ def pack(symbol, m1, m5, m15, h1, bid, ask, now, digits=2, ath=None, week_fvg=No
     return clean(out, digits)
 
 
-# ---------- Telegram alarms: the levels the AI's NO TRADE waits for (set_alarms in main.py, checked every 30 s) ----------
+# ---------- Telegram alarms: the complete plans an analysis waits for (set_alarms in main.py, checked every 30 s) ----
 
 def ends(ms, tf):
     """True when a candle of `tf` (MT5 chart alignment: the day opens 17:00 ET) closes at `ms`."""
@@ -807,57 +806,89 @@ def ends(ms, tf):
     return core.ny_ms(core.bucket(ms, tf)) == ms
 
 
-def due(items, m1, m5, since, now):
-    """The alarms that happened in (since, now]: price traded beyond the level (the M1 highs / lows, the forming
-    candle included), a candle of the timeframe closed beyond it (judged on the M5 candle that ends that candle),
-    or the time came."""
-    hi, lo = hl([b for b in m1 if b[0] + MIN > since])
-    closes = [b for b in m5 if since < b[0] + 5 * MIN <= now]
-    out = []
-    for x in items:
-        kind, lvl = x["when"], x.get("level")
-        if kind == "time":
-            hit = now >= x["at"]
-        elif kind.startswith("price_"):
-            hit = (hi is not None and hi > lvl) if kind == "price_above" else (lo is not None and lo < lvl)
-        else:
-            hit = any(ends(b[0] + 5 * MIN, x["timeframe"]) and (b[4] > lvl if kind == "close_above" else b[4] < lvl)
-                      for b in closes)
-        if hit:
-            out.append(x)
-    return out
+def trade_zone(ms):
+    """Inside a trade Kill Zone (M3) with no Time Distortion (M4)."""
+    t = time_context(ms)
+    return t["kill_zone_active"] and not t["time_distortion"]
 
 
-def happened(x, digits):
-    """What an alarm saw, in Albanian."""
-    lv = f"{x['level']:.{digits}f}" if x.get("level") is not None else ""
+def event(cond, m1, m5, after, now, zone=False):
+    """When `cond` happened in (after, now]: the first M1 candle that traded beyond its level (price_*), or the end of
+    the first M5 candle that closed a `timeframe` candle beyond it (close_*); with zone, only inside a trade Kill Zone.
+    None when it has not happened."""
+    lvl, kind = cond["level"], cond["when"]
+    if kind.startswith("price_"):
+        for b in m1:
+            t = max(b[0], after + 1)
+            if b[0] + MIN > after and b[0] <= now and (b[2] > lvl if kind == "price_above" else b[3] < lvl) \
+                    and (not zone or trade_zone(t)):
+                return t
+        return None
+    for b in m5:
+        end = b[0] + 5 * MIN
+        if after < end <= now and ends(end, cond["timeframe"]) and \
+                (b[4] > lvl if kind == "close_above" else b[4] < lvl) and (not zone or trade_zone(end - 1)):
+            return end
+    return None
+
+
+def advance(plan, m1, m5, since, now):
+    """One check of a watched plan: its conditions in order, each after the one before, the last one inside a trade
+    Kill Zone when the plan asks; its invalidation, when it comes first, ends it. -> "done", "cancelled" or None."""
+    met, conds = plan.setdefault("met", []), plan["conditions"]
+    while len(met) < len(conds):
+        last = len(met) == len(conds) - 1
+        t = event(conds[len(met)], m1, m5, max([since] + met[-1:]), now, zone=last and plan["in_kill_zone"])
+        if t is None:
+            break
+        met.append(t)
+    done = met[-1] if len(met) == len(conds) else None
+    t_inv = event(plan["invalidation"], m1, m5, since, now) if plan.get("invalidation") else None
+    if t_inv is not None and (done is None or t_inv < done):
+        plan["cancelled"] = t_inv
+        return "cancelled"
+    return "done" if done is not None else None
+
+
+def what(cond, digits):
+    """A condition in Albanian."""
+    lv = f"{cond['level']:.{digits}f}"
     return {"price_above": f"çmimi kaloi mbi {lv}", "price_below": f"çmimi ra nën {lv}",
-            "close_above": f"{x.get('timeframe')} mbylli mbi {lv}", "close_below": f"{x.get('timeframe')} mbylli nën {lv}",
-            "time": f"ora {x.get('time_et')} ET"}[x["when"]]
+            "close_above": f"{cond.get('timeframe')} mbylli mbi {lv}",
+            "close_below": f"{cond.get('timeframe')} mbylli nën {lv}"}[cond["when"]]
 
 
-def alarm_text(symbol, hits, bid, now, digits, left):
-    """The Telegram message of the alarms that went off together for one symbol, written to be copied as it is into
-    Claude / Gemini: the symbol and its trigger word first, then what happened with the note the analysis gave it,
-    the date and time, the Bid and the Kill Zone."""
-    zones = [z for z in time_context(now)["kill_zones"] if z in TRADE_ZONES]
-    name, _, wait = next_zone(now)
-    later = f"{wait // 60}h{wait % 60:02d}m" if wait >= 60 else f"{wait} min"
-    kz = "Kill Zone: " + ", ".join(zones) if zones else f"jashtë Kill Zone (e radhës: {name} pas {later})"
-    if symbol.upper().startswith(CRYPTO):
-        kz = "24/7: pa kufizim orari"
-    tirana = datetime.fromtimestamp(now / 1000, ZoneInfo("Europe/Tirane")).strftime("%H:%M")
+def head(symbol, now, mark):
     word = {"XAUUSD": "xau", "BTCUSD": "btc"}.get(symbol.upper(), symbol.lower())
-    lines = [f"🔔 ALARMI V11 · {symbol} ({word}) · {stamp(now)} ET",
-             "Ndodhi ajo që priste analiza e fundit:"]
-    for x in hits:
-        side = f"{x['side']} · " if x.get("side") in ("LONG", "SHORT") else ""
-        lines.append(f"• {side}{happened(x, digits)}" + (f" — {x['note']}" if x.get("note") else ""))
+    return f"{mark} ALARMI V11 · {symbol} ({word}) · {stamp(now)} ET"
+
+
+def plan_text(symbol, plan, bid, now, digits):
+    """Telegram, to copy as it is into Claude / Gemini: a plan of the last analysis has completed."""
+    if symbol.upper().startswith(CRYPTO):
+        kz = "24/7"
+    else:
+        zones = [z for z in time_context(now)["kill_zones"] if z in TRADE_ZONES]
+        kz = "Kill Zone: " + (", ".join(zones) or "—")
+    f = lambda v: f"{v:.{digits}f}"  # noqa: E731
+    tps = " · ".join(f"TP{i} {f(plan[k])}" for i, k in ((1, "tp1"), (2, "tp2"), (3, "tp3")) if plan.get(k))
+    lines = [head(symbol, now, "🔔"), f"Plani {plan['side']} u plotësua ({plan['model']}):"]
+    lines += [f"✓ {what(c, digits)} ({et(t):%H:%M} ET)" for c, t in zip(plan["conditions"], plan["met"])]
+    lines.append(f"Plani: Entry {f(plan['entry'])} · SL {f(plan['sl'])} · {tps} · RR 1:{plan['rr']:.1f}")
+    if plan.get("note"):
+        lines.append(f"Shënimi: {plan['note']}")
+    tirana = datetime.fromtimestamp(now / 1000, ZoneInfo("Europe/Tirane")).strftime("%H:%M")
     lines.append((f"Bid {bid:.{digits}f} · " if bid else "") + f"{tirana} Tiranë · {kz}")
-    if left:
-        lines.append(f"Alarme të tjera në pritje: {left}")
     lines.append("👉 Kopjoje gjithë këtë mesazh dhe dërgoja Claude-it ose Gemini-t.")
     return "\n".join(lines)
+
+
+def cancel_text(symbol, plan, now, digits):
+    """Telegram: a plan was cancelled by its invalidation before it completed."""
+    return "\n".join([head(symbol, now, "ℹ️"),
+                      f"Plani {plan['side']} ({plan['model']}) u anulua: {what(plan['invalidation'], digits)} "
+                      f"({et(plan['cancelled']):%H:%M} ET), para se të plotësohej.",
+                      "S'ka nevojë të kthehesh për këtë plan."])
 
 
 def clean(x, digits):
