@@ -30,7 +30,7 @@ Lidhja `https://<domain>/raw/<MCP_SECRET>` ka tre tool-e, të gjitha vetëm për
 - `get_prices`: Bid, Ask, spread dhe ora (UTC, Tiranë, New York, MT5);
 - `get_market_data`: qirinjtë e çdo simboli të llogarisë, nga MN1 deri M1, të njëjtët si në MT5;
 - **`get_v11_data`**: ICT Sniper V11 i llogaritur nga serveri mbi qirinjtë live (`v11/`), në një JSON të vetëm
-  (~15–20 KB, rreth 1–3 sekonda).
+  (~17 KB, rreth 2–4 sekonda).
 
 Serveri llogarit gjithçka që V11 e mat me numra:
 - **Ora dhe kontrollet:** ora ET, Kill Zones, makrot, Time Distortion dhe kontrollet D–I. ATH-ja merret nga e gjithë
