@@ -121,14 +121,15 @@ Në krye ka vetëm një bllok të shkurtër që i zëvendëson screenshot-et me 
 - **Përgjigjja:** vetëm JSON-i i seksionit 14.
 
 ## Skill-i `master-v6` (MULTISNIPER07 v6.0)
-`skill/master-v6` është master v6 yt, me tekstin origjinal të pandryshuar. Në krye ka vetëm një bllok të shkurtër që
-i zëvendëson screenshot-et MT5 me të dhënat live:
+`skill/master-v6` është master v6 yt, me tekstin origjinal të pandryshuar. Në krye ka dy shtesa të shkurtra: të
+dhënat live në vend të screenshot-eve MT5, dhe dy skenarë gati te çdo NO TRADE:
 - **Thirrja:** një thirrje `get_market_data(symbol, "W1,D1,H4,H1,M15,M5,M1", bars 120, new_york)` te lidhja raw: ora,
   Bid/Ask/spread dhe qirinjtë W1 deri M1, pa asnjë llogaritje. Merr 3–5 sekonda dhe ~45 KB. Ora e saj zëvendëson
   `user_time_v0`.
 - **Nxitja:** `v6 xau`, `v6 btc`, ose `v6` me një simbol tjetër.
-- **Përgjigjja:** Formati A (Zero Float) ose B (NO TRADE) i prompt-it. Module 00 (ora, Kill Zone, NY Lunch) mbetet
-  siç është në prompt.
+- **Përgjigjja:** Formati A (Zero Float), ose NO TRADE me dy skenarë gati, si te output-i i Opus-it: 🅰️ ana që
+  favorizon teza dhe 🅱️ ana tjetër, secili me zonë, trigger, model, entry, SL, TP1–TP3, RR dhe invalidim. Module 00
+  (ora, Kill Zone, NY Lunch) mbetet siç është në prompt.
 
 Tool-et e të dhënave për çdo skill janë `get_prices` dhe `get_market_data` (çdo simbol, M1 deri MN1, deri 2000
 qirinj për TF). `get_v11_data` mbetet vetëm për V11.
