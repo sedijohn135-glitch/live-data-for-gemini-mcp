@@ -131,13 +131,20 @@ dhënat live në vend të screenshot-eve MT5, dy skenarë gati te çdo NO TRADE,
   favorizon teza dhe 🅱️ ana tjetër, secili me zonë, trigger, model, entry, SL, TP1–TP3, RR dhe invalidim. Module 00
   (ora, Kill Zone, NY Lunch) mbetet siç është në prompt.
 - **Monitorimi në Railway (`watch_v6` / `get_v6_status`):** Gemini regjistron automatikisht rezultatin në server
-  (`/data/state.json`, mbijeton çdo rinisje të serverit):
+  (`/data/state.json`, mbijeton çdo rinisje të serverit) me kontroll të sinkronizuar ~1.5 sekonda pas mbylljes së çdo
+  qiriri M1 (dhe çdo ≤ 5 sekonda për ritestime):
   - ruan njëkohësisht si **Skenarin 🅰️** ashtu edhe **Skenarin 🅱️** (ose Zero Float Entry me Conviction A/B);
-  - validon rreptësisht sipas rregullave të Master V6 (vetëm qirinj të mbyllur pa `*`, NY Lunch `12:00–13:00 NY ET`
-    bllokuar, prekja e zonës e detyrueshme para çdo MSS/CISD/displacement/Shadow Delta, SL përtej zonës, RR ≥ 1:2 dhe
-    anti-chase në çmimin live) që të mos japë konfirmime false;
-  - dërgon njoftim të vetëm në Telegram pa dublikime kur skenari konfirmohet ose anulohet, dhe **nuk hap kurrë urdhra
-    live në MT5/cTrader**.
+  - **Zero Fake Confirms:** kontrollon vetëm qirinj të mbyllur (pa `*`), bllokon NY Lunch (`12:00–13:00 NY ET`),
+    Rollover-in ditor (`16:55–18:05 NY ET`), lajmet e forta USD (`[-15 min, +10 min]`) dhe zgjerimet jonormale të
+    spread-it; filtron False-BOS / shooting-star traps (kërkon mbyllje të fortë ≥ 55%), ndalon kapjen e thikave kur M5
+    bie me marubozu të njëpasnjëshme, dhe brenda zonave të gjera HTF pranon konfirmime vetëm në xhepat e freskët M5;
+  - **Zero Missed Trades (2 Regjime Ekzekutimi):** kap si absorbimin 2-qirinjsh, impulset shkallë 2–3 qirinjsh dhe
+    front-run institucional (`0.10 × ATR_M5` me MSS + displacement), ashtu edhe shpërthimet e shpejta V: kur çmimi
+    është afër hyrjes dërgon direkt **U KONFIRMUA (HYR TANI)** me SL të verifikuar mbi ekstremin real të sweep-it; kur
+    shpërthimi largohet shpejt, dërgon menjëherë **U KONFIRMUA ME SHPËRTHIM — VENDOS LIMIT TE FVG/BREAKER** (që të mos
+    humbasësh lëvizjen dhe të mos e ndjekësh me Market me RR të prishur) dhe pastaj dërgon **RITESTIMI U KAP (HYR TANI)**
+    sapo çmimi kthehet;
+  - dërgon njoftime pa asnjë dublikim në Telegram dhe **nuk hap kurrë urdhra live në MT5/cTrader**.
 
 Tool-et e të dhënave për çdo skill janë `get_prices` dhe `get_market_data` (çdo simbol, M1 deri MN1, deri 2000
 qirinj për TF). `get_v11_data` mbetet vetëm për V11.

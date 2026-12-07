@@ -837,9 +837,29 @@ async def weekly_report(now):
     save()
 
 
+async def v6_watch():
+    """Candle-boundary synchronized MULTISNIPER07 v6.0 monitor: wakes ~1.5 s after every M1 candle close (zero 20 s
+    polling lag) and every <= 5 s in between to catch FVG pullback retests immediately."""
+    while True:
+        watches = state.get("v6", {}).get("watches")
+        if not watches or not ct.ready.is_set():
+            await asyncio.sleep(5)
+            continue
+        now = now_ms()
+        # Next M1 close occurs at the next 60_000 ms boundary; wake +1.5 s after it (capped at 5.0 s for retest fills).
+        to_close_s = ((60_000 - (now % 60_000)) + 1_500) / 1000.0
+        await asyncio.sleep(max(0.5, min(5.0, to_close_s)))
+        if not ct.ready.is_set():
+            continue
+        try:
+            await v6_step(now_ms())
+        except Exception as e:
+            log.warning("v6 watch: %s", e)
+
+
 async def watch():
-    """Every 10 s the waiting plans, the open trades and the pending limits; every 20 s MULTISNIPER07 v6.0; every
-    30 s V11 alarms; every minute the NO TRADE checks and the Sunday-evening report."""
+    """Every 10 s the waiting plans, the open trades and the pending limits; every 30 s V11 alarms; every minute the
+    NO TRADE checks and the Sunday-evening report."""
     tick = 0
     while True:
         await asyncio.sleep(10)
@@ -847,11 +867,6 @@ async def watch():
         if not ct.ready.is_set():
             continue
         now = now_ms()
-        if tick % 2 == 0:
-            try:
-                await v6_step(now)
-            except Exception as e:
-                log.warning("v6 watch: %s", e)
         if tick % 3 == 0:
             try:
                 await v11_alarm_step(now)
@@ -1158,9 +1173,15 @@ V6_TF = Literal["W1", "D1", "H4", "H1", "M30", "M15", "M5", "M1"]
 V6_TRIGGER = Literal["any_ltf", "mss", "displacement", "sweep_rejection", "wick_rejection", "cisd"]
 
 
+async def v6_news_events(now):
+    """Cached High-Impact USD news events [(ms, title, impact), ...] for the MULTISNIPER07 whip-saw shield."""
+    await news(now)
+    return news_cache.get("events") or []
+
+
 async def v6_step(now):
     """Advance every active MULTISNIPER07 v6.0 watch on closed candles and deliver deduplicated Telegram alerts."""
-    await v6.step(state, now, quote, history, lambda text: telegram(text), save)
+    await v6.step(state, now, quote, history, lambda text: telegram(text), save, news_events=await v6_news_events(now))
 
 
 async def _run_watch_v6(
@@ -1212,10 +1233,10 @@ async def _run_watch_v6(
     and monitoring engine without ever placing live MT5/cTrader orders:
     - mode='no_trade': validates and saves BOTH Scenario A (primary thesis side) and Scenario B (opposite side) in
       persistent state (/data/state.json, survives server restarts). Monitors closed candles only, blocks NY Lunch
-      (12:00-13:00 NY ET), rejects raw touches / unclosed spikes, and sends ONE deduplicated Telegram notification when
-      a scenario genuinely confirms or invalidates.
+      (12:00-13:00 NY ET), Daily Rollover (16:55-18:05 NY ET) and High-Impact USD News whip-saws, filters False-BOS
+      traps & M5 waterfalls, and sends deduplicated Telegram notifications on direct confirmation or explosive FVG retest.
     - mode='zero_float': validates Format A (Conviction A or B, Trap Score 7-9/9, SL beyond PDA + spread, RR >= 1:2,
-      outside NY Lunch); sends one Telegram confirmation if live price is still at entry, else watches for a retest.
+      outside NY Lunch); sends one Telegram confirmation if live price is still at entry, else arms smart FVG retest.
     - mode='clear': clears active MULTISNIPER07 v6.0 scenarios for the symbol."""
     name = await resolve_symbol(symbol)
     now = now_ms()
@@ -1237,7 +1258,7 @@ async def _run_watch_v6(
     return await v6.register(
         state, name, digits, bid, ask, now, save, lambda text: telegram(text),
         mode=mode, dol=dol, trap_score=trap_score, conviction=conviction, gate_failed=gate_failed,
-        scenarios_raw=[("A", sc_a), ("B", sc_b)],
+        scenarios_raw=[("A", sc_a), ("B", sc_b)], news_events=await v6_news_events(now),
     )
 
 
@@ -1401,7 +1422,7 @@ async def main():
     app = build_app(secret)
     # access_log off: every request line would print the secret URL into the logs
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT", "8080")), access_log=False))
-    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(HYBRID))]
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), v6_watch(), telegram_check(), live.run(HYBRID))]
     try:
         await server.serve()
     finally:

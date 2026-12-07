@@ -222,7 +222,8 @@ async def check_no_false_confirmations():
     ]
     assert v6.evaluate_scenario("XAUUSD", sc_lunch, lunch_bars, pre_m5, 2641.5, 2641.8, lunch_t + 2 * MIN, exp) is None
 
-    # Case E: Overextended candle (anti-chase gate) pauses confirmation, then confirms on pullback into valid RR!
+    # Case E: Overextended explosive displacement arms Regime 2 (retest_armed with Limit/Breaker level & RR >= 1:2.0),
+    # then confirms cleanly (retest_confirmed) on pullback without chasing Market!
     sc_pull = dict(sc)
     # Touch at t0+1m (low 2640.8), swing high at t0+2m (2643.8 > 2643.4), higher low t0+3m (2641.2), MSS at t0+4m!
     seq = pre_m1 + [
@@ -232,11 +233,11 @@ async def check_no_false_confirmations():
         (t0 + 3 * MIN, 2643.0, 2643.1, 2641.2, 2641.4, 12),  # higher low 2641.2
         (t0 + 4 * MIN, 2641.4, 2646.2, 2641.3, 2646.0, 35),  # strong displacement + MSS above 2643.8!
     ]
-    # Live quote overextended at 2646.50 (5.0 pts above 2641.50 entry, risk=3.5 -> chased!) -> pauses!
-    assert v6.evaluate_scenario("XAUUSD", sc_pull, seq, pre_m5, 2646.2, 2646.5, t0 + 5 * MIN, exp) is None
-    assert sc_pull.get("armed_evidence") and sc_pull["status"] == "watching"
-    # Next minute price retraces into FVG at 2642.20 / 2642.50 -> confirms cleanly without chasing!
-    assert v6.evaluate_scenario("XAUUSD", sc_pull, seq, pre_m5, 2642.2, 2642.5, t0 + 6 * MIN, exp) == "confirmed"
+    # Live quote overextended at 2646.50 (5.0 pts above 2641.50 entry, risk=3.5 -> chased!) -> arms Limit retest!
+    assert v6.evaluate_scenario("XAUUSD", sc_pull, seq, pre_m5, 2646.2, 2646.5, t0 + 5 * MIN, exp) == "retest_armed"
+    assert sc_pull["status"] == "awaiting_retest" and sc_pull["retest_level"] is not None and sc_pull["live_rr"] >= 2.0
+    # Next minute price retraces into FVG/Breaker at 2642.20 / 2642.50 -> confirms retest cleanly without chasing!
+    assert v6.evaluate_scenario("XAUUSD", sc_pull, seq, pre_m5, 2642.2, 2642.5, t0 + 6 * MIN, exp) == "retest_confirmed"
     assert sc_pull["status"] == "confirmed" and "MSS/CHoCH" in sc_pull["reason"], sc_pull["reason"]
 
     # Case F: Slow grind break (< 1.5x ATR, no FVG) does NOT falsely confirm MSS!
@@ -500,6 +501,177 @@ async def check_no_live_orders_and_secret_redaction():
         os.environ.pop("TELEGRAM_CHAT_ID", None)
 
 
+# ---------- 8. Deep Microstructure Anti-Fakeout & Zero-Missed-Trade Suite ----------
+
+async def check_deep_microstructure_engine():
+    reset_state()
+    main.ct = fake = FakeCT()
+    t0 = et_ms(9, 30)  # 09:30 NY ET (RTH Open)
+    exp = t0 + 12 * 3_600_000
+
+    base_sc = v6.validate_scenario(
+        "A", "XAUUSD", "no_trade", "LONG", "Discount Bull OB", 2640.0, 2642.0, "M15", "OB",
+        "any_ltf", "1 — ICT 2022", 2641.5, 2638.0, 2650.0, 2656.0, 0.0, 0.0, "",
+        2646.0, 2646.3, 2, t0,
+    )
+    base_sc["created"] = t0
+    pre_m1 = [(t0 - (15 - i) * MIN, 2646.0, 2646.5, 2645.5, 2646.0, 12) for i in range(15)]
+    pre_m5 = [(t0 - (15 - i) * P5, 2646.0, 2647.0, 2645.0, 2646.1, 60) for i in range(15)]
+
+    # 8A. False-BOS / Shooting-Star Bull Trap Rejected (breaks swing high 2643.2 up to 2645.4, closes weak at 2643.25)
+    trap_mss = pre_m1 + [
+        (t0, 2645.5, 2645.6, 2642.8, 2643.0, 15),
+        (t0 + MIN, 2643.0, 2643.2, 2640.8, 2641.4, 18),      # touch 2640-2642
+        (t0 + 2 * MIN, 2641.4, 2643.2, 2641.3, 2642.9, 14),  # swing high 2643.2
+        (t0 + 3 * MIN, 2642.9, 2643.0, 2641.5, 2641.7, 14),  # higher low
+        (t0 + 4 * MIN, 2641.7, 2645.4, 2641.6, 2643.25, 40), # closes > 2643.2, BUT close_strength = 0.43 < 0.55 (bull trap!)
+    ]
+    assert v6.evaluate_scenario("XAUUSD", dict(base_sc), trap_mss, pre_m5, 2643.0, 2643.3, t0 + 5 * MIN, exp) is None
+
+    # 8B. M5 Waterfall / Falling-Knife Veto: 2 huge bearish M5 marubozus crash into zone -> lone M1 wick is vetoed!
+    waterfall_m5 = pre_m5 + [
+        (t0 - P5, 2650.0, 2650.1, 2645.8, 2646.0, 120),      # -4.0 body, closes in bottom 5%
+        (t0, 2646.0, 2646.1, 2640.8, 2641.0, 150),           # -5.0 body, cumulative 9.0 > 2.4x ATR!
+    ]
+    lone_m1_wick = pre_m1 + [
+        (t0 + 4 * MIN, 2641.4, 2641.7, 2639.2, 2641.6, 25),  # 11x Shadow Delta wick, but M5 is waterfalling!
+    ]
+    assert v6.evaluate_scenario(
+        "XAUUSD", dict(base_sc), lone_m1_wick, waterfall_m5, 2641.4, 2641.7, t0 + 5 * MIN, exp
+    ) is None
+
+    # 8C. High-Impact USD News Shield [-15m, +10m], Daily Rollover (17:05 ET) & Broker Spread-Spike Veto
+    valid_wick_m1 = pre_m1 + [
+        (t0, 2641.4, 2641.7, 2639.2, 2641.6, 30),  # clean 11x Shadow Delta + institutional volume
+    ]
+    cpi_events = [(t0 + 5 * MIN, "USD Core CPI m/m", "High")]
+    assert v6.evaluate_scenario(
+        "XAUUSD", dict(base_sc), valid_wick_m1, pre_m5, 2641.4, 2641.7, t0 + MIN, exp, news_events=cpi_events
+    ) is None
+
+    roll_t = et_ms(17, 5)  # 17:05 NY ET daily market rollover
+    assert v6.time_gate(roll_t)["rollover"] is True
+    sc_roll = dict(base_sc, created=roll_t - 2 * MIN, checked_bar=roll_t - 2 * MIN)
+    roll_m1 = [(roll_t - (15 - i) * MIN, 2644.0, 2644.5, 2643.5, 2644.0, 12) for i in range(15)] + [
+        (roll_t, 2641.4, 2641.7, 2639.2, 2641.6, 30),
+    ]
+    assert v6.evaluate_scenario("XAUUSD", sc_roll, roll_m1, pre_m5, 2641.4, 2641.7, roll_t + MIN, roll_t + 3_600_000) is None
+
+    # Spread-Spike Veto: spread = $1.80 holds confirmation, then spread normalizing to $0.30 confirms 5s later!
+    sc_spread = dict(base_sc)
+    assert v6.evaluate_scenario("XAUUSD", sc_spread, valid_wick_m1, pre_m5, 2640.50, 2642.30, t0 + MIN, exp) is None
+    assert sc_spread.get("armed_evidence") and sc_spread["status"] == "watching"
+    assert v6.evaluate_scenario("XAUUSD", sc_spread, valid_wick_m1, pre_m5, 2641.40, 2641.70, t0 + MIN + 5_000, exp) == "confirmed"
+
+    # 8D. 2-Bar Institutional Absorption: sweep pinbar with small opposing body -> rejects if unfollowed, confirms if defended!
+    sc_short = v6.validate_scenario(
+        "A", "XAUUSD", "no_trade", "SHORT", "BSL Sweep Supply", 2658.0, 2662.0, "M15", "OB",
+        "any_ltf", "4 — Turtle Soup", 2659.0, 2664.0, 2648.0, 2638.0, 0.0, 0.0, "",
+        2654.0, 2654.3, 2, t0,
+    )
+    sc_short["created"] = t0
+    pre_s_m1 = [(t0 - (15 - i) * MIN, 2654.0, 2654.6, 2653.6, 2654.1, 12) for i in range(15)]
+    pre_s_m5 = [(t0 - (15 - i) * P5, 2654.0, 2655.0, 2653.0, 2654.2, 55) for i in range(15)]
+    # Bar 1 opens below zone (2657.8), sweeps to 2661.4, closes with small green opposing body (2658.4, 83% upper wick)
+    pin_only = pre_s_m1 + [(t0, 2657.8, 2661.4, 2657.7, 2658.4, 25)]
+    assert v6.evaluate_scenario("XAUUSD", dict(sc_short), pin_only, pre_s_m5, 2658.3, 2658.6, t0 + MIN, exp) is None
+    # Trap follow-through: Bar 2 closes higher at 2658.7 (no bearish defence) -> STILL None!
+    pin_trap = pin_only + [(t0 + MIN, 2658.4, 2659.5, 2658.1, 2658.7, 15)]
+    assert v6.evaluate_scenario("XAUUSD", dict(sc_short), pin_trap, pre_s_m5, 2658.6, 2658.9, t0 + 2 * MIN, exp) is None
+    # True 2-Bar Institutional Absorption: Bar 2 defends 2661.4 (high 2659.0) and closes strong bearish at 2657.2!
+    pin_defended = pin_only + [(t0 + MIN, 2658.4, 2659.0, 2657.0, 2657.2, 28)]
+    sc_abs = dict(sc_short)
+    assert v6.evaluate_scenario("XAUUSD", sc_abs, pin_defended, pre_s_m5, 2657.2, 2657.5, t0 + 2 * MIN, exp) == "confirmed"
+    assert "absorbim 2-qirinjsh" in sc_abs["reason"], sc_abs["reason"]
+
+    # 8E. 2-3 Bar Institutional Staircase Impulse (3 progressive bars, each < 1.3x ATR, net body = 2.1x ATR + MSS)
+    staircase = pre_m1 + [
+        (t0, 2645.0, 2645.1, 2642.6, 2642.7, 14),
+        (t0 + MIN, 2642.7, 2642.8, 2640.9, 2641.2, 16),       # touch zone 2640-2642
+        (t0 + 2 * MIN, 2641.2, 2642.4, 2641.1, 2642.1, 12),   # swing high 2642.4
+        (t0 + 3 * MIN, 2642.1, 2642.15, 2641.0, 2641.1, 12),  # higher low 2641.0
+        (t0 + 4 * MIN, 2641.1, 2641.9, 2641.05, 2641.85, 18), # bar 1 of staircase (+0.75)
+        (t0 + 5 * MIN, 2641.85, 2642.65, 2641.80, 2642.60, 20), # bar 2 of staircase (+0.75, breaks 2642.4)
+        (t0 + 6 * MIN, 2642.60, 2643.35, 2642.55, 2643.30, 22), # bar 3 of staircase (+0.70, net 2.20 > 1.9x ATR!)
+    ]
+    sc_stair = dict(base_sc, trigger="displacement")
+    assert v6.evaluate_scenario("XAUUSD", sc_stair, staircase, pre_m5, 2643.1, 2643.4, t0 + 7 * MIN, exp) == "confirmed"
+    assert "impulse" in sc_stair["reason"], sc_stair["reason"]
+
+    # 8F. 0.10 x ATR(M5) Institutional Front-Run: reverses 0.15 above zone_high (2642.15 <= 2642.0 + 0.10*2.0)
+    front_wick_only = pre_m1 + [
+        (t0, 2642.5, 2642.8, 2642.15, 2642.75, 25),  # front-run wick without MSS -> rejected!
+    ]
+    assert v6.evaluate_scenario("XAUUSD", dict(base_sc), front_wick_only, pre_m5, 2642.6, 2642.9, t0 + MIN, exp) is None
+    front_mss = pre_m1 + [
+        (t0, 2644.5, 2644.6, 2642.15, 2642.4, 16),           # front-run low 2642.15 (within 0.10 x M5 ATR = 0.20!)
+        (t0 + MIN, 2642.4, 2643.3, 2642.3, 2643.1, 14),      # swing high 2643.3
+        (t0 + 2 * MIN, 2643.1, 2643.15, 2642.3, 2642.4, 12), # higher low
+        (t0 + 3 * MIN, 2642.4, 2644.4, 2642.35, 2644.3, 30), # Grade-A MSS + Kill Candle!
+    ]
+    sc_fr = dict(base_sc)
+    assert v6.evaluate_scenario("XAUUSD", sc_fr, front_mss, pre_m5, 2644.0, 2644.3, t0 + 4 * MIN, exp) == "confirmed"
+
+    # 8G. Dynamic Trap-Extreme SL Verification: intra-M5 sweep pierces 2638.00 SL to 2637.75 while M5 body holds
+    deep_sweep_m1 = pre_m1 + [
+        (t0, 2641.5, 2641.9, 2637.75, 2641.8, 45),  # sweeps 2637.75 (< 2638.00 SL), closes strong inside 2641.80!
+    ]
+    sc_dyn = dict(base_sc)
+    assert v6.evaluate_scenario("XAUUSD", sc_dyn, deep_sweep_m1, pre_m5, 2641.5, 2641.8, t0 + MIN, exp) == "confirmed"
+    assert sc_dyn["confirmed_sl"] <= 2637.30, sc_dyn["confirmed_sl"]  # safely below 2637.75 sweep - spread buffer!
+
+    # 8H. Real IC Markets Nov 25 XAUUSD Tape Replay (test_xauusd_2026_11_25.json):
+    # Rejects 20:13, 20:16-20:18 & 20:23 traps, arms explosive SELL LIMIT at 20:31:00 UTC, catches 3576.58 retest!
+    fixture_path = REPO / "test_xauusd_2026_11_25.json"
+    if fixture_path.exists():
+        raw_tape = json.loads(fixture_path.read_text(encoding="utf-8"))
+        tape_m1, tape_m5 = raw_tape["M1"], raw_tape["M5"]
+        t_arm = next(
+            b[0] for b in tape_m1
+            if datetime.fromtimestamp(b[0] / 1000, v6. ZoneInfo("UTC")).strftime("%H:%M") == "18:45"
+        )
+        reset_state()
+        fake.prices[1] = {"bid": 3551.00, "ask": 3551.30}
+        orig_now = main.now_ms
+        main.now_ms = lambda: t_arm
+        try:
+            await main._run_watch_v6(
+                "XAUUSD", mode="no_trade", dol=3545.0,
+                a_side="SHORT", a_name="Fresh M5 Supply Inside H4",
+                a_zone_low=3580.37, a_zone_high=3588.73, a_timeframe="M15", a_pda="Supply OB",
+                a_trigger="any_ltf", a_model="1 — ICT 2022",
+                a_entry=3584.50, a_sl=3590.50, a_tp1=3565.00, a_tp2=3545.00,
+            )
+            fake.data["M5"] = [tuple(x) + (0,) * (6 - len(x)) for x in tape_m5]
+            all_m1 = [tuple(x) + (0,) * (6 - len(x)) for x in tape_m1]
+
+            for idx, b in enumerate(all_m1):
+                if b[0] < t_arm:
+                    continue
+                main.HISTORY.clear()
+                fake.data["M1"] = all_m1[:idx + 1]
+                watch_sc = main.state["v6"]["watches"].get("XAUUSD", {}).get("scenarios", {}).get("A")
+                if watch_sc and watch_sc["status"] == "awaiting_retest":
+                    # Simulate intra-minute 5s quote check catching the 20:31 M1 pullback high (3576.58)
+                    fake.prices[1] = {"bid": b[2], "ask": round(b[2] + 0.30, 2)}
+                    await main.v6_step(b[0] + 30_000)
+                if "XAUUSD" not in main.state["v6"]["watches"]:
+                    break
+                fake.prices[1] = {"bid": b[4], "ask": round(b[4] + 0.30, 2)}
+                await main.v6_step(b[0] + MIN)
+                ts_utc = datetime.fromtimestamp((b[0] + MIN) / 1000, v6.ZoneInfo("UTC")).strftime("%H:%M")
+                if ts_utc <= "20:30":
+                    assert len(sent) == 0, f"False confirmation before real 20:30 reversal at {ts_utc}: {sent}"
+
+            # Verify BOTH Regime 2 alerts fired once and in exact institutional order:
+            # 1) Explosive confirmation + SELL LIMIT @ 3577.52, then 2) Retest caught @ 3576.58 (HYR TANI)!
+            assert len(sent) == 2, sent
+            assert "U KONFIRMUA ME SHPËRTHIM" in sent[0] and "Vendos SELL LIMIT: 3577.52" in sent[0], sent[0]
+            assert "RITESTIMI U KAP (HYR TANI)" in sent[1] and "3576.58" in sent[1], sent[1]
+        finally:
+            main.now_ms = orig_now
+
+
 if __name__ == "__main__":
     check_master_v6_integrity()
     check_time_gate()
@@ -508,4 +680,5 @@ if __name__ == "__main__":
     asyncio.run(check_scenario_ab_and_persistence())
     asyncio.run(check_http_bridge_and_security())
     asyncio.run(check_no_live_orders_and_secret_redaction())
+    asyncio.run(check_deep_microstructure_engine())
     print("v6 checks passed")
