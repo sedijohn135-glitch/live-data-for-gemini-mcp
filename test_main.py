@@ -479,8 +479,8 @@ async def check_http():
     try:
         async with Client(f"http://127.0.0.1:8765{path}") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data", "watch_setup", "log_no_trade"}
-            assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data"}
+            assert set(tools) == {"get_prices", "get_market_data", "watch_setup", "log_no_trade", "watch_v6", "get_v6_status"}
+            assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data", "get_v6_status"}
             assert tools["get_market_data"].input_schema["properties"]["symbol"]["enum"] == ["XAUUSD", "BTCUSD"]
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
             assert "## M15 — 3 candles" in result.content[0].text
@@ -495,10 +495,12 @@ async def check_http():
             assert result.is_error and "Unknown timeframe" in result.content[0].text, result.content[0].text
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data", "get_v11_data", "set_alarms"}
-            assert all(tools[n].annotations.read_only_hint for n in ("get_prices", "get_market_data", "get_v11_data"))
+            assert set(tools) == {"get_prices", "get_market_data", "get_v11_data", "set_alarms", "watch_v6", "get_v6_status"}
+            assert all(tools[n].annotations.read_only_hint for n in ("get_prices", "get_market_data", "get_v11_data", "get_v6_status"))
             alarm_tool = tools["set_alarms"].annotations  # the analysis' alarms: a write, never destructive
             assert alarm_tool.read_only_hint is False and alarm_tool.destructive_hint is False
+            v6_tool = tools["watch_v6"].annotations
+            assert v6_tool.read_only_hint is False and v6_tool.destructive_hint is False
             words = " ".join(tools[n].description or "" for n in ("get_prices", "get_market_data"))
             assert not any(w in words for w in ("ILOS", "FVG", "BSL", "liquidity", "LEVELS", "skill")), words
             text = (await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})).content[0].text

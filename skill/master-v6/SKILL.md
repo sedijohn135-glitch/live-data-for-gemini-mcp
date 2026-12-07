@@ -3,9 +3,9 @@ name: master-v6
 description: MULTISNIPER07 v6.0 (master v6), the trap-centric ICT liquidity engine, on live IC Markets candles from the connector (get_market_data, W1 to M1) in place of MT5 screenshots; a Zero Float entry, or NO TRADE with two ready scenarios (LONG and SHORT zones with entry, SL and TPs). Use when the user writes v6 xau or v6 btc, or v6 followed by another symbol. Plain xau or btc belongs to the V11 skill, json xau to sniper-json.
 ---
 
-# ADDITIONS — live data and the NO TRADE scenarios
+# ADDITIONS — live data, the NO TRADE scenarios and the Railway bridge
 
-Two short additions by the user. Everything after them is the original prompt, unchanged.
+Three short additions by the user. Everything after them is the original prompt, unchanged.
 
 ## 1. LIVE DATA
 
@@ -101,6 +101,29 @@ Macro: [AKTIVE: time window | INAKTIVE]
 
 ════════════════════════════════════════════════════════════
 ```
+
+## 3. RAILWAY MONITORING & TELEGRAM BRIDGE
+
+Before emitting the final output block (after Module 08 and CHECK 1–5), register the outcome on the connector with
+`watch_v6` so the Railway server persists it on `/data/state.json`, validates closed candles without false signals,
+and notifies the user on Telegram (the server never executes live orders on MT5):
+
+- **Format A (ZERO FLOAT ENTRY, Conviction A or B):** call `watch_v6(symbol, mode="zero_float", dol=..., trap_score=...,
+  conviction=..., a_side=..., a_name=..., a_zone_low=..., a_zone_high=..., a_timeframe=..., a_pda=..., a_trigger=...,
+  a_model=..., a_entry=..., a_sl=..., a_tp1=..., a_tp2=..., a_tp3=..., a_invalidation=...)` with the exact Format A
+  numbers.
+- **Format B (NO TRADE — two ready scenarios):** call `watch_v6(symbol, mode="no_trade", dol=..., trap_score=...,
+  conviction=..., gate_failed=..., a_side=..., ..., b_side=..., ...)` passing **both** Scenario 🅰️ (`a_*`, thesis-favoured
+  side) and Scenario 🅱️ (`b_*`, opposite side; leave `b_side=""` only when one side has no valid zone). Map `trigger`
+  to `"mss"`, `"sweep_rejection"`, `"displacement"`, `"cisd"`, `"wick_rejection"`, or `"any_ltf"`.
+- **HALT / Termination (`THESIS INTEGRITY FAILURE` or `LIQUIDITY OBJECTIVE NOT CONFIRMED`):** call
+  `watch_v6(symbol, mode="clear")`.
+- If `watch_v6` rejects a parameter (e.g. SL inside zone, SL outside limits, RR < 1:2, price already past invalidation),
+  correct the level strictly from the live candle data and call `watch_v6` again before printing the card.
+- **Output Integrity (Rule 11):** never mention the `watch_v6` call in the user-facing response; print ONLY the exact
+  Format A or Format B card, nothing before the header and nothing after the footer.
+- When the user pastes a MULTISNIPER07 v6.0 Telegram message into the chat, call `get_market_data` fresh and run
+  Modules `00 → 08` on the new candles.
 
 ---
 

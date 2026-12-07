@@ -121,8 +121,8 @@ Në krye ka vetëm një bllok të shkurtër që i zëvendëson screenshot-et me 
 - **Përgjigjja:** vetëm JSON-i i seksionit 14.
 
 ## Skill-i `master-v6` (MULTISNIPER07 v6.0)
-`skill/master-v6` është master v6 yt, me tekstin origjinal të pandryshuar. Në krye ka dy shtesa të shkurtra: të
-dhënat live në vend të screenshot-eve MT5, dhe dy skenarë gati te çdo NO TRADE:
+`skill/master-v6` është master v6 yt, me tekstin origjinal të pandryshuar. Në krye ka tre shtesa të shkurtra: të
+dhënat live në vend të screenshot-eve MT5, dy skenarë gati te çdo NO TRADE, dhe ura e monitorimit në Railway:
 - **Thirrja:** një thirrje `get_market_data(symbol, "W1,D1,H4,H1,M15,M5,M1", bars 120, new_york)` te lidhja raw: ora,
   Bid/Ask/spread dhe qirinjtë W1 deri M1, pa asnjë llogaritje. Merr 3–5 sekonda dhe ~45 KB. Ora e saj zëvendëson
   `user_time_v0`.
@@ -130,6 +130,14 @@ dhënat live në vend të screenshot-eve MT5, dhe dy skenarë gati te çdo NO TR
 - **Përgjigjja:** Formati A (Zero Float), ose NO TRADE me dy skenarë gati, si te output-i i Opus-it: 🅰️ ana që
   favorizon teza dhe 🅱️ ana tjetër, secili me zonë, trigger, model, entry, SL, TP1–TP3, RR dhe invalidim. Module 00
   (ora, Kill Zone, NY Lunch) mbetet siç është në prompt.
+- **Monitorimi në Railway (`watch_v6` / `get_v6_status`):** Gemini regjistron automatikisht rezultatin në server
+  (`/data/state.json`, mbijeton çdo rinisje të serverit):
+  - ruan njëkohësisht si **Skenarin 🅰️** ashtu edhe **Skenarin 🅱️** (ose Zero Float Entry me Conviction A/B);
+  - validon rreptësisht sipas rregullave të Master V6 (vetëm qirinj të mbyllur pa `*`, NY Lunch `12:00–13:00 NY ET`
+    bllokuar, prekja e zonës e detyrueshme para çdo MSS/CISD/displacement/Shadow Delta, SL përtej zonës, RR ≥ 1:2 dhe
+    anti-chase në çmimin live) që të mos japë konfirmime false;
+  - dërgon njoftim të vetëm në Telegram pa dublikime kur skenari konfirmohet ose anulohet, dhe **nuk hap kurrë urdhra
+    live në MT5/cTrader**.
 
 Tool-et e të dhënave për çdo skill janë `get_prices` dhe `get_market_data` (çdo simbol, M1 deri MN1, deri 2000
 qirinj për TF). `get_v11_data` mbetet vetëm për V11.
@@ -214,6 +222,6 @@ Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an
 Kontroll i shpejtë i serverit: `https://<domain>/health`.
 
 ## Test
-`pip install -r requirements.txt && python test_main.py && python test_core.py && python test_bot.py` (pa llogari cTrader).
+`pip install -r requirements.txt && python test_main.py && python test_core.py && python test_bot.py && python test_v11.py && python test_v6.py` (pa llogari cTrader).
 `test_core.py` kontrollon përkufizimet me qirinj sintetikë dhe me qirinjtë realë XAUUSD të 01–02 dhjetorit te
 `fixtures/`.
