@@ -599,6 +599,50 @@ def check_env_file():
         assert os.environ["V6_TEST_C"] == "from-env"
 
 
+async def check_tunnel():
+    """ngrok only with NGROK_AUTHTOKEN; the static domain is used as given; a failure never stops the server."""
+    import sys
+    import types
+    calls, sent = [], []
+
+    class Listener:
+        def url(self):
+            return "https://bot-name.ngrok-free.app"
+
+    async def forward(port, **opts):
+        calls.append((port, opts))
+        if opts["authtoken"] == "bad":
+            raise ValueError("failed to connect session")
+        return Listener()
+
+    async def fake_telegram(text):
+        sent.append(text)
+        return True
+
+    real_telegram, main.telegram = main.telegram, fake_telegram
+    sys.modules["ngrok"] = types.SimpleNamespace(forward=forward)
+    try:
+        for k in ("NGROK_AUTHTOKEN", "NGROK_DOMAIN"):
+            os.environ.pop(k, None)
+        await main.tunnel(17505)
+        assert calls == [] and sent == []
+        os.environ["NGROK_AUTHTOKEN"], os.environ["NGROK_DOMAIN"] = "tok", "bot-name.ngrok-free.app"
+        await main.tunnel(17505)
+        assert calls == [(17505, {"authtoken": "tok", "domain": "bot-name.ngrok-free.app"})] and sent == []
+        assert main.TUNNEL and main.TUNNEL[-1].url() == "https://bot-name.ngrok-free.app"
+        del os.environ["NGROK_DOMAIN"]
+        await main.tunnel(17505)
+        assert calls[-1] == (17505, {"authtoken": "tok"}) and "https://bot-name.ngrok-free.app" in sent[-1]
+        os.environ["NGROK_AUTHTOKEN"] = "bad"
+        await main.tunnel(17505)
+        assert "tuneli https (ngrok) nuk u hap" in sent[-1]
+    finally:
+        main.telegram = real_telegram
+        del sys.modules["ngrok"]
+        os.environ.pop("NGROK_AUTHTOKEN", None)
+        main.TUNNEL.clear()
+
+
 async def check_v11_alarms():
     """The analysis' plans: one Telegram message when a whole plan has completed, or when its invalidation came
     first; then it is no longer watched; [] clears them; they end at their close time; they survive a restart."""
@@ -649,4 +693,5 @@ if __name__ == "__main__":
     asyncio.run(check_journal())
     asyncio.run(check_http())
     asyncio.run(check_v11_alarms())
+    asyncio.run(check_tunnel())
     print("all checks passed")

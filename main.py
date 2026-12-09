@@ -1384,6 +1384,30 @@ async def health(request):
     })
 
 
+TUNNEL = []  # the ngrok listener, kept referenced so the tunnel stays open
+
+
+async def tunnel(port):
+    """Hosts that give only http on IP:port (e.g. Wispbyte): an https address from ngrok when NGROK_AUTHTOKEN is set.
+    NGROK_DOMAIN = the free static domain of the ngrok account, so the connectors' address never changes; without
+    it ngrok picks a new address at every start, sent to Telegram (without the secret path)."""
+    token, domain = env("NGROK_AUTHTOKEN"), env("NGROK_DOMAIN")
+    if not token:
+        return
+    try:
+        import ngrok
+        listener = await ngrok.forward(port, authtoken=token, **({"domain": domain} if domain else {}))
+    except Exception as e:  # the server still runs on IP:port; only the https address is missing
+        log.warning("ngrok tunnel failed: %s", e)
+        await telegram(f"⚠️ IC Markets Live Data: tuneli https (ngrok) nuk u hap: {e}")
+        return
+    TUNNEL.append(listener)
+    log.info("ngrok tunnel: %s", listener.url())
+    if not domain:
+        await telegram(f"ℹ️ IC Markets Live Data: adresa https e re është {listener.url()} "
+                       "(shtoji /raw/ dhe MCP_SECRET te konektorët).")
+
+
 async def main():
     required = ("MCP_SECRET", "CTRADER_CLIENT_ID", "CTRADER_CLIENT_SECRET", "CTRADER_ACCESS_TOKEN", "CTRADER_REFRESH_TOKEN")
     if missing := [k for k in required if not env(k)]:
@@ -1396,8 +1420,10 @@ async def main():
              "format ok" if re.fullmatch(r"\d+_[A-Za-z0-9]+", cid) else "UNEXPECTED format (expected 12345_abc…)")
     app = build_app(secret)
     # access_log off: every request line would print the secret URL into the logs
-    server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT") or env("SERVER_PORT") or "8080"), access_log=False))
-    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(HYBRID))]
+    port = int(env("PORT") or env("SERVER_PORT") or "8080")   # SERVER_PORT: the port a panel such as Wispbyte assigns
+    server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, access_log=False))
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(HYBRID),
+                                              tunnel(port))]
     try:
         await server.serve()
     finally:

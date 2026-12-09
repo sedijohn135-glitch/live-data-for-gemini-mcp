@@ -225,12 +225,17 @@ kripto, forex, indekse si US30), pa LEVELS dhe pa tool-et e ILOS-it. Mos e ndaj:
 dot).
 
 ### 2b. Panel pa faqe variablash (p.sh. Wispbyte)
-- Runtime **Python** (3.11 ose më i ri), skedari i nisjes `main.py`, `requirements.txt` për paketat.
-- Variablat e tabelës më sipër shkruhen në një skedar **`.env`** pranë `main.py`, një për rresht: `EMRI=vlera`.
-  Variablat e vërteta të mjedisit kanë përparësi. `.env` nuk shkon kurrë në git.
-- Porti merret nga `PORT` ose, në panele të tilla, nga `SERVER_PORT`. `DATA_DIR` mund të mbetet bosh (`data/`).
-- Konektorët e Gemini-t dhe Claude-it duan adresë **`https://`**. Mos e mbaj njëkohësisht të ndezur edhe serverin
-  e Railway-t: kur njëri rinovon token-in e cTrader-it, tjetri e humb lidhjen.
+- Runtime **Python** (3.11 ose më i ri). Te Wispbyte, Startup e ka gati `main.py` dhe `requirements.txt`; kodi vjen
+  nga **General → GitHub** (dega `claude/wizardly-keller-kal05c`).
+- Variablat e tabelës më sipër shkruhen te **Configuration → Environment** (Wispbyte i ruan në `.env` pranë
+  `main.py`, një për rresht: `EMRI=vlera`). Variablat e vërteta të mjedisit kanë përparësi. `.env` nuk shkon në git.
+- Porti merret nga `PORT` ose `SERVER_PORT` (porti i panelit). `DATA_DIR` mund të mbetet bosh (`data/`).
+- **HTTPS:** Wispbyte jep vetëm `IP:port`, kurse konektorët e Gemini-t dhe Claude-it duan `https://`. Me
+  `NGROK_AUTHTOKEN` dhe `NGROK_DOMAIN` (llogari falas te ngrok.com dhe domain-i statik falas i saj) boti hap vetë një
+  tunel; linku i konektorit bëhet `https://<NGROK_DOMAIN>/raw/<MCP_SECRET>`. Pa `NGROK_DOMAIN`, adresa ndryshon në çdo
+  nisje dhe boti e dërgon në Telegram.
+- Mos e mbaj njëkohësisht të ndezur edhe serverin e Railway-t: kur njëri rinovon token-in e cTrader-it, tjetri e
+  humb lidhjen.
 
 ### 3. Gemini
 Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an MCP server** → ngjit linkun → **Next** →

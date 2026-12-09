@@ -2,3 +2,4 @@ mcp==2.3.0
 websockets==17.4
 tzdata
 pyyaml
+ngrok==1.8.0
