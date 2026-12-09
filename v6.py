@@ -37,9 +37,10 @@ def ensure_state(root):
     return root["v6"]
 
 
-def stamp(ms):
+def stamp(ms, day=False):
     t = datetime.fromtimestamp(ms / 1000, timezone.utc)
-    return f"{t.astimezone(TIRANA):%H:%M} Tiranë / {t.astimezone(NY):%H:%M} NY"
+    d = f"{t.astimezone(TIRANA):%d.%m} " if day else ""
+    return f"{d}{t.astimezone(TIRANA):%H:%M} Tiranë / {t.astimezone(NY):%H:%M} NY"
 
 
 def scenario(slot, side, zone_low, zone_high, entry, sl, tps, invalidation, name, bid, digits):
@@ -156,7 +157,7 @@ def register(root, symbol, digits, bid, raw, now):
 
 def summary(symbol, w):
     f = lambda x: f"{x:.{w['digits']}f}"  # noqa: E731
-    lines = [f"{symbol}: {len(w['scenarios'])} scenario(s) watched until {stamp(w['until'])}:"]
+    lines = [f"{symbol}: {len(w['scenarios'])} scenario(s) watched until {stamp(w['until'], day=True)}:"]
     for sc in w["scenarios"]:
         word = "above" if sc["side"] == "LONG" else "below"
         lines.append(f"- {sc['slot']} {sc['side']} zone {f(sc['zone'][0])}-{f(sc['zone'][1])}: {sc['status']}"
