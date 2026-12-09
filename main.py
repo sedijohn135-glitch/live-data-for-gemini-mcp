@@ -48,6 +48,22 @@ def env(key, default=None):
     return os.environ.get(key, "").strip().strip("\"'").strip() or default
 
 
+def load_env_file(path):
+    """Hosts without a variables page (panels such as Wispbyte): KEY=value lines in a .env file next to main.py.
+    Real environment variables win."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        key, sep, value = line.strip().partition("=")
+        if sep and key and not key.startswith("#"):
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+load_env_file(Path(__file__).with_name(".env"))
+
+
 NY, TIRANA = ZoneInfo("America/New_York"), ZoneInfo("Europe/Tirane")
 ZONES = {"new_york": ("New York", NY), "mt5_server": ("MT5 server time (New York + 7h)", None),
          "utc": ("UTC", timezone.utc), "tirana": ("Tirana", TIRANA)}
@@ -1380,7 +1396,7 @@ async def main():
              "format ok" if re.fullmatch(r"\d+_[A-Za-z0-9]+", cid) else "UNEXPECTED format (expected 12345_abc…)")
     app = build_app(secret)
     # access_log off: every request line would print the secret URL into the logs
-    server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT", "8080")), access_log=False))
+    server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT") or env("SERVER_PORT") or "8080"), access_log=False))
     tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(HYBRID))]
     try:
         await server.serve()

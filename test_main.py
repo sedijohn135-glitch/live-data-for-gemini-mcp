@@ -586,6 +586,19 @@ async def check_http():
         await task
 
 
+def check_env_file():
+    """A .env file fills only what the environment does not set (Railway's variables win)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / ".env"
+        f.write_text("# comment\nV6_TEST_A=from-file\nV6_TEST_B = 'quoted'\nV6_TEST_C=from-file\nbroken line\n")
+        os.environ["V6_TEST_C"] = "from-env"
+        main.load_env_file(f)
+        main.load_env_file(Path(d) / "missing.env")
+        assert main.env("V6_TEST_A") == "from-file" and main.env("V6_TEST_B") == "quoted"
+        assert os.environ["V6_TEST_C"] == "from-env"
+
+
 async def check_v11_alarms():
     """The analysis' plans: one Telegram message when a whole plan has completed, or when its invalidation came
     first; then it is no longer watched; [] clears them; they end at their close time; they survive a restart."""
@@ -628,6 +641,7 @@ async def check_v11_alarms():
 if __name__ == "__main__":
     check_pure()
     check_levels()
+    check_env_file()
     asyncio.run(check_live_candles())
     asyncio.run(check_tools())
     asyncio.run(check_plans())

@@ -224,6 +224,14 @@ Linku për ILOS në Gemini: `https://<domain>/mcp/<MCP_SECRET>`. Për V11 në Cl
 kripto, forex, indekse si US30), pa LEVELS dhe pa tool-et e ILOS-it. Mos e ndaj: kushdo me të lexon çmimet (tregtim nuk bëhet
 dot).
 
+### 2b. Panel pa faqe variablash (p.sh. Wispbyte)
+- Runtime **Python** (3.11 ose më i ri), skedari i nisjes `main.py`, `requirements.txt` për paketat.
+- Variablat e tabelës më sipër shkruhen në një skedar **`.env`** pranë `main.py`, një për rresht: `EMRI=vlera`.
+  Variablat e vërteta të mjedisit kanë përparësi. `.env` nuk shkon kurrë në git.
+- Porti merret nga `PORT` ose, në panele të tilla, nga `SERVER_PORT`. `DATA_DIR` mund të mbetet bosh (`data/`).
+- Konektorët e Gemini-t dhe Claude-it duan adresë **`https://`**. Mos e mbaj njëkohësisht të ndezur edhe serverin
+  e Railway-t: kur njëri rinovon token-in e cTrader-it, tjetri e humb lidhjen.
+
 ### 3. Gemini
 Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an MCP server** → ngjit linkun → **Next** →
 **Connect**. Pastaj punon edhe në telefon. Google kërkon që **History/Activity** të jetë ON.
