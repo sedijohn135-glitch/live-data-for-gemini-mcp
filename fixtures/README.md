@@ -12,3 +12,7 @@ Use these files as fixtures for the regression tests in §5 of CLAUDE_CODE_TASK_
 - day bias on 12-02
 - zero-float counts on M5 (12-01 13:10 → 12-02 17:25)
 - M15 FVG 3639.91–3645.42
+
+`XAUUSD_M1_2026-12-04.csv`: XAUUSD M1 (Bid) of 2026-12-04 14:00-21:59 UTC from the cTrader history route; `t` = candle
+open time in UTC ms. The day of the operator's v6 Scenario A (LONG 3708-3715) and B (SHORT 3779-3787); used by
+`test_v6.py`.

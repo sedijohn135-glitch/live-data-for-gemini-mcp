@@ -479,7 +479,8 @@ async def check_http():
     try:
         async with Client(f"http://127.0.0.1:8765{path}") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data", "watch_setup", "log_no_trade", "watch_v6", "get_v6_status"}
+            assert set(tools) == {"get_prices", "get_market_data", "watch_setup", "log_no_trade", "watch_v6", "clear_v6",
+                                  "get_v6_status"}
             assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data", "get_v6_status"}
             assert tools["get_market_data"].input_schema["properties"]["symbol"]["enum"] == ["XAUUSD", "BTCUSD"]
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
@@ -495,7 +496,8 @@ async def check_http():
             assert result.is_error and "Unknown timeframe" in result.content[0].text, result.content[0].text
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
-            assert set(tools) == {"get_prices", "get_market_data", "get_v11_data", "set_alarms", "watch_v6", "get_v6_status"}
+            assert set(tools) == {"get_prices", "get_market_data", "get_v11_data", "set_alarms", "watch_v6", "clear_v6",
+                                  "get_v6_status"}
             assert all(tools[n].annotations.read_only_hint for n in ("get_prices", "get_market_data", "get_v11_data", "get_v6_status"))
             alarm_tool = tools["set_alarms"].annotations  # the analysis' alarms: a write, never destructive
             assert alarm_tool.read_only_hint is False and alarm_tool.destructive_hint is False
@@ -546,6 +548,23 @@ async def check_http():
             assert (await client.call_tool("set_alarms", {"symbol": "XAUUSD", "plans": []})).content[0].text == \
                 "XAUUSD: no plans watched (cleared)."
             assert "XAUUSD" not in main.state["v11_alarms"]
+            # v6: the analysis' Scenario A / B, followed by the server (Bid 2650.12)
+            a = {"a_side": "LONG", "a_zone_low": 2630, "a_zone_high": 2640, "a_entry": 2635, "a_sl": 2620,
+                 "a_tp1": 2670, "a_tp2": 2700}
+            b = {"b_side": "SHORT", "b_zone_low": 2660, "b_zone_high": 2668, "b_entry": 2664, "b_sl": 2675,
+                 "b_tp1": 2640}
+            bad = await client.call_tool("watch_v6", {"symbol": "XAUUSD", **a, "a_sl": 2636})
+            assert bad.is_error and "SL < entry" in bad.content[0].text, bad.content[0].text
+            bad = await client.call_tool("watch_v6", {"symbol": "XAUUSD", **a, "a_sl": 2631, "a_entry": 2633})
+            assert bad.is_error and "the SL must be beyond the zone" in bad.content[0].text, bad.content[0].text
+            text = (await client.call_tool("watch_v6", {"symbol": "xauusd", **a, **b})).content[0].text
+            assert text.startswith("XAUUSD: 2 scenario(s) watched until ") and \
+                "- A LONG zone 2630.00-2640.00: waiting; HYR TANI on an M1 close above 2647.50" in text and \
+                "- B SHORT zone 2660.00-2668.00: waiting; HYR TANI on an M1 close below 2654.50" in text, text
+            status = (await client.call_tool("get_v6_status", {})).content[0].text
+            assert "A LONG zone 2630.00-2640.00" in status, status
+            text = (await client.call_tool("clear_v6", {"symbol": "XAUUSD"})).content[0].text
+            assert text == "XAUUSD: v6 scenarios cleared." and not main.state["v6"]["watches"], text
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",

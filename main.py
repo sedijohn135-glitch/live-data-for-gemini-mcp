@@ -365,7 +365,7 @@ mcp = MCPServer(
                  "lows, equal highs/lows, open FVGs, session ranges, PDH/PDL, PWH/PWL, sweeps and breaks). They are the "
                  "same candles as the user's IC Markets MT5 charts, so when a skill asks for chart screenshots of these "
                  "two symbols, call get_market_data instead. Use watch_setup and log_no_trade only when the active skill "
-                 "says so (ILOS), and watch_v6 / get_v6_status only when running MULTISNIPER07 v6.0 (master-v6).",
+                 "says so (ILOS), and watch_v6 / clear_v6 / get_v6_status only for MULTISNIPER07 v6.0 (master-v6).",
 )
 # The same data with no method in it, for an AI that analyses on its own (/raw/<MCP_SECRET>): quotes and candles,
 # no LEVELS, no ICT words, no ILOS tools.
@@ -373,8 +373,9 @@ raw = MCPServer(
     "IC Markets Raw Data",
     instructions="Live market data of any symbol of the user's IC Markets account (gold, crypto, forex, indices...): "
                  "the current quotes and the candles, the same as the user's MT5 charts; get_v11_data and set_alarms "
-                 "for V11; and watch_v6 / get_v6_status for MULTISNIPER07 v6.0 (master-v6) Scenario A/B & Zero Float "
-                 "validation, persistent monitoring and Telegram alerts. Never executes live orders.",
+                 "for V11; watch_v6 / clear_v6 / get_v6_status for MULTISNIPER07 v6.0 (master-v6): the server follows "
+                 "the analysis' Scenario A / B and sends Telegram (zone touched, HYR TANI on momentum). Never places "
+                 "orders.",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -837,29 +838,9 @@ async def weekly_report(now):
     save()
 
 
-async def v6_watch():
-    """Candle-boundary synchronized MULTISNIPER07 v6.0 monitor: wakes ~1.5 s after every M1 candle close (zero 20 s
-    polling lag) and every <= 5 s in between to catch FVG pullback retests immediately."""
-    while True:
-        watches = state.get("v6", {}).get("watches")
-        if not watches or not ct.ready.is_set():
-            await asyncio.sleep(5)
-            continue
-        now = now_ms()
-        # Next M1 close occurs at the next 60_000 ms boundary; wake +1.5 s after it (capped at 5.0 s for retest fills).
-        to_close_s = ((60_000 - (now % 60_000)) + 1_500) / 1000.0
-        await asyncio.sleep(max(0.5, min(5.0, to_close_s)))
-        if not ct.ready.is_set():
-            continue
-        try:
-            await v6_step(now_ms())
-        except Exception as e:
-            log.warning("v6 watch: %s", e)
-
-
 async def watch():
-    """Every 10 s the waiting plans, the open trades and the pending limits; every 30 s V11 alarms; every minute the
-    NO TRADE checks and the Sunday-evening report."""
+    """Every 10 s the v6 scenarios, the waiting plans, the open trades and the pending limits; every 30 s V11 alarms;
+    every minute the NO TRADE checks and the Sunday-evening report."""
     tick = 0
     while True:
         await asyncio.sleep(10)
@@ -872,6 +853,11 @@ async def watch():
                 await v11_alarm_step(now)
             except Exception as e:
                 log.warning("V11 alarms: %s", e)
+        if state["v6"]["watches"]:
+            try:
+                await v6_step(now)
+            except Exception as e:
+                log.warning("v6: %s", e)
         await step_plans(now)
         for e in state["journal"]:
             if e["status"] in ("entered", "pending") or (e["status"] == "watching" and tick % 6 == 0):
@@ -890,8 +876,8 @@ async def telegram_check():
     """One message when the Telegram settings are new, so a wrong token shows up now, not at the first entry."""
     key = hashlib.sha256(f"{env('TELEGRAM_BOT_TOKEN', '')}|{env('TELEGRAM_CHAT_ID', '')}".encode()).hexdigest()[:16]
     if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") and state.get("telegram_checked") != key:
-        if await telegram("✅ IC Markets Live Data: Telegram-i u lidh. Këtu vijnë njoftimet e MULTISNIPER07 v6.0 "
-                          "(Skenarët A/B & Zero Float), HYR TANI (ILOS) dhe alarmet e V11."):
+        if await telegram("✅ IC Markets Live Data: Telegram-i u lidh. Këtu vijnë njoftimet e v6 (zona u prek, "
+                          "HYR TANI me momentum), HYR TANI (ILOS) dhe alarmet e V11."):
             state["telegram_checked"] = key
             save()
 
@@ -1169,112 +1155,85 @@ async def raw_v11_data(symbol: RAW_SYMBOL) -> str:
     return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
 
 
-V6_TF = Literal["W1", "D1", "H4", "H1", "M30", "M15", "M5", "M1"]
-V6_TRIGGER = Literal["any_ltf", "mss", "displacement", "sweep_rejection", "wick_rejection", "cisd"]
-
-
-async def v6_news_events(now):
-    """Cached High-Impact USD news events [(ms, title, impact), ...] for the MULTISNIPER07 whip-saw shield."""
-    await news(now)
-    return news_cache.get("events") or []
+async def v6_trend(symbol, side, bid, now):
+    """The H4 trend on the trade's side: the last closed H4 close beyond the one 30 candles earlier (None: unknown)."""
+    h4 = [x for x in await history(symbol, "H4", v6.TREND_BARS + 3, bid, now) if x[0] + 4 * 3_600_000 <= now]
+    if len(h4) <= v6.TREND_BARS:
+        return None
+    up = h4[-1][4] > h4[-1 - v6.TREND_BARS][4]
+    return up if side == "LONG" else not up
 
 
 async def v6_step(now):
-    """Advance every active MULTISNIPER07 v6.0 watch on closed candles and deliver deduplicated Telegram alerts."""
-    await v6.step(state, now, quote, history, lambda text: telegram(text), save, news_events=await v6_news_events(now))
+    await v6.step(state, now, quote, history, v6_trend, telegram, save)
+
+
+V6_SIDE = Literal["LONG", "SHORT", ""]
 
 
 async def _run_watch_v6(
     symbol: RAW_SYMBOL,
-    mode: Annotated[Literal["no_trade", "zero_float", "clear"], Field(
-        description="'no_trade' arms Scenario A and/or Scenario B from Format B; 'zero_float' validates & notifies "
-                    "Format A (Conviction A/B); 'clear' disarms active scenarios for the symbol")] = "no_trade",
-    dol: Annotated[float, Field(ge=0, description="Institutional Objective Lock / DOL price; 0 = unlocked")] = 0.0,
-    trap_score: Annotated[int, Field(ge=0, le=9, description="Module 02 Trap Score (0-9); >=7 for zero_float")] = 0,
-    conviction: Annotated[Literal["A", "B", "C", ""], Field(
-        description="Module 07.E conviction (A or B required for mode='zero_float')")] = "",
-    gate_failed: Annotated[str, Field(description="For mode='no_trade': short gate failure reason")] = "",
-    a_side: Annotated[Literal["LONG", "SHORT", ""], Field(
-        description="Scenario A (primary thesis side, or Zero Float direction): LONG or SHORT")] = "",
-    a_name: Annotated[str, Field(description="Scenario A title / thesis name")] = "",
-    a_zone_low: Annotated[float, Field(ge=0, description="Scenario A Watch Level / PDA low (Bid)")] = 0.0,
-    a_zone_high: Annotated[float, Field(ge=0, description="Scenario A Watch Level / PDA high (Bid)")] = 0.0,
-    a_timeframe: Annotated[V6_TF, Field(description="Scenario A PDA timeframe")] = "M15",
-    a_pda: Annotated[str, Field(description="Scenario A PDA type (Breaker, OB, FVG, IFVG, Mitigation...)")] = "",
-    a_trigger: Annotated[V6_TRIGGER, Field(
-        description="Closed-candle confirmation required in Scenario A's zone")] = "any_ltf",
-    a_model: Annotated[str, Field(description="Master V6 Model (1-22 from Section 07.B)")] = "",
-    a_entry: Annotated[float, Field(ge=0, description="Scenario A projected Entry (Bid)")] = 0.0,
-    a_sl: Annotated[float, Field(ge=0, description="Scenario A Stop Loss (beyond PDA/trap + spread)")] = 0.0,
-    a_tp1: Annotated[float, Field(ge=0, description="Scenario A TP1")] = 0.0,
+    a_side: Annotated[V6_SIDE, Field(description="Scenario A (the side the thesis favours): LONG or SHORT")],
+    a_zone_low: Annotated[float, Field(gt=0, description="Scenario A zone (Zona Reale) low, Bid")],
+    a_zone_high: Annotated[float, Field(gt=0, description="Scenario A zone high, Bid")],
+    a_entry: Annotated[float, Field(gt=0, description="Scenario A projected entry")],
+    a_sl: Annotated[float, Field(gt=0, description="Scenario A SL, beyond the zone")],
+    a_tp1: Annotated[float, Field(gt=0, description="Scenario A TP1")],
     a_tp2: Annotated[float, Field(ge=0, description="Scenario A TP2; 0 = none")] = 0.0,
     a_tp3: Annotated[float, Field(ge=0, description="Scenario A TP3; 0 = none")] = 0.0,
-    a_invalidation: Annotated[float, Field(ge=0, description="Scenario A invalidation level; 0 = use a_sl")] = 0.0,
-    a_reeval: Annotated[str, Field(description="Scenario A re-evaluation condition")] = "",
-    b_side: Annotated[Literal["LONG", "SHORT", ""], Field(
-        description="Scenario B (opposite side in mode='no_trade'): LONG, SHORT, or '' when none")] = "",
-    b_name: Annotated[str, Field(description="Scenario B title")] = "",
-    b_zone_low: Annotated[float, Field(ge=0, description="Scenario B Watch Level / PDA low (Bid)")] = 0.0,
-    b_zone_high: Annotated[float, Field(ge=0, description="Scenario B Watch Level / PDA high (Bid)")] = 0.0,
-    b_timeframe: Annotated[V6_TF, Field(description="Scenario B PDA timeframe")] = "M15",
-    b_pda: Annotated[str, Field(description="Scenario B PDA type")] = "",
-    b_trigger: Annotated[V6_TRIGGER, Field(
-        description="Closed-candle confirmation required in Scenario B's zone")] = "any_ltf",
-    b_model: Annotated[str, Field(description="Scenario B Master V6 Model (1-22)")] = "",
-    b_entry: Annotated[float, Field(ge=0, description="Scenario B projected Entry (Bid)")] = 0.0,
-    b_sl: Annotated[float, Field(ge=0, description="Scenario B Stop Loss (beyond PDA/trap + spread)")] = 0.0,
-    b_tp1: Annotated[float, Field(ge=0, description="Scenario B TP1")] = 0.0,
-    b_tp2: Annotated[float, Field(ge=0, description="Scenario B TP2; 0 = none")] = 0.0,
-    b_tp3: Annotated[float, Field(ge=0, description="Scenario B TP3; 0 = none")] = 0.0,
-    b_invalidation: Annotated[float, Field(ge=0, description="Scenario B invalidation level; 0 = use b_sl")] = 0.0,
-    b_reeval: Annotated[str, Field(description="Scenario B re-evaluation condition")] = "",
+    a_invalidation: Annotated[float, Field(ge=0, description="Scenario A invalidation; 0 = the SL")] = 0.0,
+    a_name: Annotated[str, Field(max_length=80, description="Scenario A name")] = "",
+    b_side: Annotated[V6_SIDE, Field(description="Scenario B (the other side); '' when it has no valid zone")] = "",
+    b_zone_low: Annotated[float, Field(ge=0)] = 0.0,
+    b_zone_high: Annotated[float, Field(ge=0)] = 0.0,
+    b_entry: Annotated[float, Field(ge=0)] = 0.0,
+    b_sl: Annotated[float, Field(ge=0)] = 0.0,
+    b_tp1: Annotated[float, Field(ge=0)] = 0.0,
+    b_tp2: Annotated[float, Field(ge=0)] = 0.0,
+    b_tp3: Annotated[float, Field(ge=0)] = 0.0,
+    b_invalidation: Annotated[float, Field(ge=0)] = 0.0,
+    b_name: Annotated[str, Field(max_length=80)] = "",
 ) -> str:
-    """Only for MULTISNIPER07 v6.0 (master-v6). Bridges Gemini's Master V6 output to Railway's persistent validation
-    and monitoring engine without ever placing live MT5/cTrader orders:
-    - mode='no_trade': validates and saves BOTH Scenario A (primary thesis side) and Scenario B (opposite side) in
-      persistent state (/data/state.json, survives server restarts). Monitors closed candles only, blocks NY Lunch
-      (12:00-13:00 NY ET), Daily Rollover (16:55-18:05 NY ET) and High-Impact USD News whip-saws, filters False-BOS
-      traps & M5 waterfalls, and sends deduplicated Telegram notifications on direct confirmation or explosive FVG retest.
-    - mode='zero_float': validates Format A (Conviction A or B, Trap Score 7-9/9, SL beyond PDA + spread, RR >= 1:2,
-      outside NY Lunch); sends one Telegram confirmation if live price is still at entry, else arms smart FVG retest.
-    - mode='clear': clears active MULTISNIPER07 v6.0 scenarios for the symbol."""
+    """Only for MULTISNIPER07 v6.0 (master-v6), after a NO TRADE with its Scenario A and B (or a Zero Float entry as
+    Scenario A). Exact levels from the analysis, Bid prices; the server never changes them and never places orders.
+    It follows price and sends Telegram: ZONA U PREK at the first touch; HYR TANI when, after the touch, an M1 candle
+    closes 0.5R beyond the zone (R = entry - SL) within 3 h, before the SL / TP1, with the H4 trend on the trade's
+    side; a notice when the momentum comes against the H4 trend; ANULUA when an M5 candle closes beyond the
+    invalidation; and a notice whenever a scenario ends without an entry. Replaces the symbol's scenarios; they wait
+    24 h for their touch."""
     name = await resolve_symbol(symbol)
-    now = now_ms()
-    if mode == "clear":
-        return await v6.register(state, name, 2, 0.0, 0.0, now, save, lambda text: telegram(text), mode="clear")
     digits, bid, ask = await quote(name)
     if not (bid and ask):
         raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
-    sc_a = {
-        "side": a_side, "name": a_name, "zone_low": a_zone_low, "zone_high": a_zone_high, "timeframe": a_timeframe,
-        "pda": a_pda, "trigger": a_trigger, "model": a_model, "entry": a_entry, "sl": a_sl,
-        "tp1": a_tp1, "tp2": a_tp2, "tp3": a_tp3, "invalidation": a_invalidation, "reeval": a_reeval,
-    }
-    sc_b = {
-        "side": b_side, "name": b_name, "zone_low": b_zone_low, "zone_high": b_zone_high, "timeframe": b_timeframe,
-        "pda": b_pda, "trigger": b_trigger, "model": b_model, "entry": b_entry, "sl": b_sl,
-        "tp1": b_tp1, "tp2": b_tp2, "tp3": b_tp3, "invalidation": b_invalidation, "reeval": b_reeval,
-    }
-    return await v6.register(
-        state, name, digits, bid, ask, now, save, lambda text: telegram(text),
-        mode=mode, dol=dol, trap_score=trap_score, conviction=conviction, gate_failed=gate_failed,
-        scenarios_raw=[("A", sc_a), ("B", sc_b)], news_events=await v6_news_events(now),
-    )
+    raw_sc = [("A", dict(side=a_side, zone_low=a_zone_low, zone_high=a_zone_high, entry=a_entry, sl=a_sl,
+                         tps=[a_tp1, a_tp2, a_tp3], invalidation=a_invalidation, name=a_name))]
+    if b_side:
+        raw_sc.append(("B", dict(side=b_side, zone_low=b_zone_low, zone_high=b_zone_high, entry=b_entry, sl=b_sl,
+                                 tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name)))
+    out = v6.register(state, name, digits, bid, raw_sc, now_ms())
+    save()
+    return out + ("" if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") else
+                  "\nTelegram is OFF (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set): nothing will be sent.")
 
 
-async def _run_v6_status(
-    symbol: Annotated[str, Field(description="Symbol name (e.g. XAUUSD, BTCUSD), or empty for all watched symbols")] = "",
-) -> str:
-    """Read-only MULTISNIPER07 v6.0 persistent monitoring state: active Scenario A/B watches, DOL lock, Module 00
-    Durrës / NY ET clock & Kill Zone gate, and recent confirmations. Never exposes secrets."""
-    name = await resolve_symbol(symbol) if symbol.strip() else ""
-    return v6.full_status_json(state, name, now_ms())
+async def _run_clear_v6(symbol: RAW_SYMBOL) -> str:
+    """Only for MULTISNIPER07 v6.0: stop following the symbol's scenarios (after a TRADE, or a new analysis)."""
+    name = await resolve_symbol(symbol)
+    gone = v6.ensure_state(state)["watches"].pop(name, None)
+    save()
+    return f"{name}: v6 scenarios cleared." if gone else f"{name}: no v6 scenarios were watched."
 
 
-watch_v6 = tool(_run_watch_v6, annotations=ALARM, on=raw, name="watch_v6")
-tool(_run_watch_v6, annotations=ALARM, on=mcp, name="watch_v6")
-get_v6_status = tool(_run_v6_status, annotations=READ, on=raw, name="get_v6_status")
-tool(_run_v6_status, annotations=READ, on=mcp, name="get_v6_status")
+async def _run_v6_status() -> str:
+    """Read-only: the MULTISNIPER07 v6.0 scenarios the server follows now, with their status."""
+    box = v6.ensure_state(state)
+    return "\n".join(v6.summary(s, w) for s, w in box["watches"].items()) or "No v6 scenarios watched."
+
+
+for _server in (raw, mcp):
+    tool(_run_watch_v6, annotations=ALARM, on=_server, name="watch_v6")
+    tool(_run_clear_v6, annotations=ALARM, on=_server, name="clear_v6")
+    tool(_run_v6_status, annotations=READ, on=_server, name="get_v6_status")
 
 
 HISTORY = {}  # (symbol, tf) -> closed candles, oldest first: a call only fetches the candles closed since the last one
@@ -1422,7 +1381,7 @@ async def main():
     app = build_app(secret)
     # access_log off: every request line would print the secret URL into the logs
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(env("PORT", "8080")), access_log=False))
-    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), v6_watch(), telegram_check(), live.run(HYBRID))]
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(HYBRID))]
     try:
         await server.serve()
     finally:

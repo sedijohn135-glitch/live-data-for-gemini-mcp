@@ -121,30 +121,32 @@ Në krye ka vetëm një bllok të shkurtër që i zëvendëson screenshot-et me 
 - **Përgjigjja:** vetëm JSON-i i seksionit 14.
 
 ## Skill-i `master-v6` (MULTISNIPER07 v6.0)
-`skill/master-v6` është master v6 yt, me tekstin origjinal të pandryshuar. Në krye ka tre shtesa të shkurtra: të
-dhënat live në vend të screenshot-eve MT5, dy skenarë gati te çdo NO TRADE, dhe ura e monitorimit në Railway:
-- **Thirrja:** një thirrje `get_market_data(symbol, "W1,D1,H4,H1,M15,M5,M1", bars 120, new_york)` te lidhja raw: ora,
-  Bid/Ask/spread dhe qirinjtë W1 deri M1, pa asnjë llogaritje. Merr 3–5 sekonda dhe ~45 KB. Ora e saj zëvendëson
-  `user_time_v0`.
+`skill/master-v6` është master v6 yt (versioni i fundit nga Gemini, `master-v6_1`), me tekstin origjinal të
+pandryshuar. Në krye ka katër shtesa: të dhënat live, dy skenarë te çdo NO TRADE, 5 rregullat e Sniper Precision
+(Zona Reale), dhe boti i Telegram-it.
+- **Thirrja:** `get_market_data(symbol, "W1,D1,H4,H1,M15,M5,M1", bars 120, new_york)` te lidhja raw. Ora e saj
+  zëvendëson `user_time_v0`.
 - **Nxitja:** `v6 xau`, `v6 btc`, ose `v6` me një simbol tjetër.
-- **Përgjigjja:** Formati A (Zero Float), ose NO TRADE me dy skenarë gati, si te output-i i Opus-it: 🅰️ ana që
-  favorizon teza dhe 🅱️ ana tjetër, secili me zonë, trigger, model, entry, SL, TP1–TP3, RR dhe invalidim. Module 00
-  (ora, Kill Zone, NY Lunch) mbetet siç është në prompt.
-- **Monitorimi në Railway (`watch_v6` / `get_v6_status`):** Gemini regjistron automatikisht rezultatin në server
-  (`/data/state.json`, mbijeton çdo rinisje të serverit) me kontroll të sinkronizuar ~1.5 sekonda pas mbylljes së çdo
-  qiriri M1 (dhe çdo ≤ 5 sekonda për ritestime):
-  - ruan njëkohësisht si **Skenarin 🅰️** ashtu edhe **Skenarin 🅱️** (ose Zero Float Entry me Conviction A/B);
-  - **Zero Fake Confirms:** kontrollon vetëm qirinj të mbyllur (pa `*`), bllokon NY Lunch (`12:00–13:00 NY ET`),
-    Rollover-in ditor (`16:55–18:05 NY ET`), lajmet e forta USD (`[-15 min, +10 min]`) dhe zgjerimet jonormale të
-    spread-it; filtron False-BOS / shooting-star traps (kërkon mbyllje të fortë ≥ 55%), ndalon kapjen e thikave kur M5
-    bie me marubozu të njëpasnjëshme, dhe brenda zonave të gjera HTF pranon konfirmime vetëm në xhepat e freskët M5;
-  - **Zero Missed Trades (2 Regjime Ekzekutimi):** kap si absorbimin 2-qirinjsh, impulset shkallë 2–3 qirinjsh dhe
-    front-run institucional (`0.10 × ATR_M5` me MSS + displacement), ashtu edhe shpërthimet e shpejta V: kur çmimi
-    është afër hyrjes dërgon direkt **U KONFIRMUA (HYR TANI)** me SL të verifikuar mbi ekstremin real të sweep-it; kur
-    shpërthimi largohet shpejt, dërgon menjëherë **U KONFIRMUA ME SHPËRTHIM — VENDOS LIMIT TE FVG/BREAKER** (që të mos
-    humbasësh lëvizjen dhe të mos e ndjekësh me Market me RR të prishur) dhe pastaj dërgon **RITESTIMI U KAP (HYR TANI)**
-    sapo çmimi kthehet;
-  - dërgon njoftime pa asnjë dublikim në Telegram dhe **nuk hap kurrë urdhra live në MT5/cTrader**.
+- **Përgjigjja:** Formati A (Zero Float), ose NO TRADE me Skenarin 🅰️ dhe 🅱️ (një Zonë Reale secili).
+- **Boti (`watch_v6`, `clear_v6`, `get_v6_status`):** pas një NO TRADE, AI-ja i jep serverit të dy skenarët me numrat
+  e saktë. Serveri nuk i ndryshon dhe nuk hap urdhra; ndjek çmimin çdo 10 sekonda dhe dërgon në Telegram:
+  - 🟡 **ZONA U PREK** në prekjen e parë;
+  - 🟢 **HYR TANI (momentum)** kur, pas prekjes, një qiri M1 mbyllet 0.5R jashtë zonës (R = entry − SL), brenda 3
+    orëve, para SL-së ose TP1, dhe trendi H4 është në anën e trade-it (mbyllja e fundit H4 përtej asaj 30 qirinj më
+    parë). Hyrje e vonë: RR më i vogël, saktësi më e madhe;
+  - ⚪ njoftim pa HYR TANI kur momentumi vjen kundër trendit H4;
+  - ⛔ **U ANULUA** kur një qiri M5 mbyllet përtej invalidimit, ose çmimi prek SL-në, para hyrjes;
+  - ⚪ njoftim sa herë skenari mbyllet pa hyrje (TP1 pa sinjal, pa momentum brenda 3 orëve, pa prekje brenda 24 orëve).
+  Asnjë orar. Pas një TRADE, AI-ja thërret `clear_v6`.
+- **Pse ky rregull (e matur me qirinjtë realë XAUUSD M1 2020–2026, `backtest/v6_*.py`):**
+  - Mbi 29,567 prekje zonash (FVG H1/M15, swing H1, PDH/PDL), modelet e qirinjve nuk i dallojnë setup-et që
+    funksionojnë nga ato që dështojnë: engulfing M1 shfaqet te 65% e zonave fituese dhe te 64% e atyre që dështojnë,
+    fitili i madh M1 56% / 62%, SMT ar/argjend 18% / 18%. MSS M5, QM dhe "konfirmimi real" e rrisin përqindjen e
+    fitores (57–63%), por vetëm sepse hyrja vjen më vonë dhe më afër TP-së. Një rregull pa asnjë model ("çmimi 1R mbi
+    zonë") jep 66%. Fitimi mesatar për hyrje mbetet rreth −0.03R pas kostove te të gjitha.
+  - Mbi 3,257 Zona Reale (OTE 0.618–0.79 e leg-ut H1, TP = maja e leg-ut): hyrja "+0.5R" në drejtim të trendit H4
+    arriti TP-në 59.5% (2020–2023) dhe 59.8% (2024–2026), me RR rreth 0.8; kundër trendit 52% / 50%.
+  - Pra boti nuk "vërteton institucionet"; jep një hyrje të vonë që kap TP-në më shpesh, sipas zgjedhjes tënde.
 
 Tool-et e të dhënave për çdo skill janë `get_prices` dhe `get_market_data` (çdo simbol, M1 deri MN1, deri 2000
 qirinj për TF). `get_v11_data` mbetet vetëm për V11.
