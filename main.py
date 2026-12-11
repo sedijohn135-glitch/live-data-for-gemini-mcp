@@ -33,6 +33,7 @@ from starlette.routing import Route
 
 import core
 import live
+import old
 import v11
 import v6
 from core import aggregate, bucket, ny_ms, server_time
@@ -108,11 +109,12 @@ def load_state():
 
 
 STATE_KEYS = ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads",
-              "hybrid_report", "v11_alarms", "v6")
+              "hybrid_report", "v11_alarms", "v6", "old")
 state = {k: v for k, v in load_state().items() if k in STATE_KEYS}
 state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
 state.setdefault("journal", [])  # every ILOS plan, entry and NO TRADE, for the Sunday-evening report
 v6.ensure_state(state)
+old.ensure_state(state)
 
 
 def save():
@@ -381,7 +383,8 @@ mcp = MCPServer(
                  "lows, equal highs/lows, open FVGs, session ranges, PDH/PDL, PWH/PWL, sweeps and breaks). They are the "
                  "same candles as the user's IC Markets MT5 charts, so when a skill asks for chart screenshots of these "
                  "two symbols, call get_market_data instead. Use watch_setup and log_no_trade only when the active skill "
-                 "says so (ILOS), and watch_v6 / clear_v6 / get_v6_status only for MULTISNIPER07 v6.0 (master-v6).",
+                 "says so (ILOS), watch_v6 / clear_v6 / get_v6_status only for MULTISNIPER07 v6.0 (master-v6), and "
+                 "watch_old / clear_old / get_old_status only for the Old Sniper skill (old xau / old btc).",
 )
 # The same data with no method in it, for an AI that analyses on its own (/raw/<MCP_SECRET>): quotes and candles,
 # no LEVELS, no ICT words, no ILOS tools.
@@ -390,8 +393,10 @@ raw = MCPServer(
     instructions="Live market data of any symbol of the user's IC Markets account (gold, crypto, forex, indices...): "
                  "the current quotes and the candles, the same as the user's MT5 charts; get_v11_data and set_alarms "
                  "for V11; watch_v6 / clear_v6 / get_v6_status for MULTISNIPER07 v6.0 (master-v6): the server follows "
-                 "the analysis' Scenario A / B and sends Telegram (zone touched, HYR TANI on momentum). Never places "
-                 "orders.",
+                 "the analysis' Scenario A / B and sends Telegram (zone touched, HYR TANI on momentum); watch_old / "
+                 "clear_old / get_old_status for the Old Sniper skill (old xau / old btc): the server confirms its JSON "
+                 "setup on live candles and sends every status on Telegram (zone touched, HYR TANI with SL / TP, "
+                 "failed, TP1-TP3, SL). Never places orders.",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -874,6 +879,11 @@ async def watch():
                 await v6_step(now)
             except Exception as e:
                 log.warning("v6: %s", e)
+        if state["old"]["setups"] or state["old"]["outbox"]:
+            try:
+                await old.step(state, now, quote, history, v6_trend, telegram, save)
+            except Exception as e:
+                log.warning("old sniper: %s", e)
         await step_plans(now)
         for e in state["journal"]:
             if e["status"] in ("entered", "pending") or (e["status"] == "watching" and tick % 6 == 0):
@@ -1254,6 +1264,58 @@ for _server in (raw, mcp):
     tool(_run_v6_status, annotations=READ, on=_server, name="get_v6_status")
 
 
+async def _run_watch_old(
+    symbol: RAW_SYMBOL,
+    bias: Annotated[str, Field(description="The JSON's bias: buy or sell")],
+    entry_zone_low: Annotated[float, Field(gt=0, description="entry_zone.entry_zone_low, Bid")],
+    entry_zone_high: Annotated[float, Field(gt=0, description="entry_zone.entry_zone_high, Bid")],
+    entry_timeframe: Annotated[str, Field(description="The JSON's entry_timeframe: H4, H1, M30, M15, M5 or M1")],
+    stop_loss: Annotated[float, Field(gt=0, description="The JSON's stop_loss, beyond the zone")],
+    tp1: Annotated[float, Field(gt=0, description="take_profit.tp1")],
+    tp2: Annotated[float, Field(ge=0, description="take_profit.tp2; 0 = none")] = 0.0,
+    tp3: Annotated[float, Field(ge=0, description="take_profit.tp3; 0 = none")] = 0.0,
+    strategy_used: Annotated[str, Field(max_length=300, description="The JSON's strategy_used, joined with ' + '")] = "",
+    confidence_score: Annotated[float, Field(ge=0, le=10, description="The JSON's confidence_score")] = 0.0,
+) -> str:
+    """Only for the Old Sniper skill (old xau / old btc), after its JSON setup: register the setup's exact levels
+    (Bid prices). The server never places orders. It follows price and confirms the setup on closed candles one
+    timeframe below the entry timeframe: zone touched -> the zone holds (no close beyond it, SL untouched) -> CHOCH
+    (a close beyond the last swing high / low before the extreme) with displacement (an FVG in that leg), plus a
+    liquidity sweep when the H4 trend is against the trade. Telegram: the registration, ZONA U PREK, HYR TANI with
+    SL (just beyond the reaction extreme) and TP1-TP3, every failure with its reason, then TP1 / TP2 / TP3 / SL / BE.
+    Replaces the symbol's setups not entered yet; it waits 24 h for the zone."""
+    name = await resolve_symbol(symbol)
+    digits, bid, ask = await quote(name)
+    if not (bid and ask):
+        raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
+    out = old.register(state, name, digits, bid, now_ms(), bias, entry_zone_low, entry_zone_high, entry_timeframe,
+                       stop_loss, [tp1, tp2, tp3], strategy_used, confidence_score)
+    save()
+    return out + ("" if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") else
+                  "\nTelegram is OFF (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set): nothing will be sent.")
+
+
+async def _run_clear_old(symbol: RAW_SYMBOL) -> str:
+    """Only for the Old Sniper skill: stop following the symbol's setups, an open trade included."""
+    name = await resolve_symbol(symbol)
+    box = old.ensure_state(state)
+    gone = [x for x in box["setups"] if x["symbol"] == name]
+    box["setups"] = [x for x in box["setups"] if x["symbol"] != name]
+    save()
+    return f"{name}: {len(gone)} Old Sniper setup(s) cleared." if gone else f"{name}: no Old Sniper setups were watched."
+
+
+async def _run_old_status() -> str:
+    """Read-only: the Old Sniper setups the server follows now, with their status."""
+    return "\n".join(old.summary(x) for x in old.ensure_state(state)["setups"]) or "No Old Sniper setups watched."
+
+
+for _server in (raw, mcp):
+    tool(_run_watch_old, annotations=ALARM, on=_server, name="watch_old")
+    tool(_run_clear_old, annotations=ALARM, on=_server, name="clear_old")
+    tool(_run_old_status, annotations=READ, on=_server, name="get_old_status")
+
+
 HISTORY = {}  # (symbol, tf) -> closed candles, oldest first: a call only fetches the candles closed since the last one
 ZERO_FLOAT = {}  # (symbol, lookback_days) -> (last closed M5 start, zero_float block): it changes once per M5 candle
 NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"  # ForexFactory's public weekly calendar export
@@ -1383,6 +1445,7 @@ async def health(request):
         "ctrader": "connected" if ct.ready.is_set() else "disconnected",
         "trading": False,
         "v6_watches": len(v6.ensure_state(state)["watches"]),
+        "old_setups": len(old.ensure_state(state)["setups"]),
     })
 
 
