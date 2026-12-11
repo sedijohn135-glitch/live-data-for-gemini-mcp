@@ -480,8 +480,9 @@ async def check_http():
         async with Client(f"http://127.0.0.1:8765{path}") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == {"get_prices", "get_market_data", "watch_setup", "log_no_trade", "watch_v6", "clear_v6",
-                                  "get_v6_status"}
-            assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data", "get_v6_status"}
+                                  "get_v6_status", "watch_old", "clear_old", "get_old_status"}
+            assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data",
+                                                                                   "get_v6_status", "get_old_status"}
             assert tools["get_market_data"].input_schema["properties"]["symbol"]["enum"] == ["XAUUSD", "BTCUSD"]
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
             assert "## M15 — 3 candles" in result.content[0].text
@@ -497,8 +498,10 @@ async def check_http():
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == {"get_prices", "get_market_data", "get_v11_data", "set_alarms", "watch_v6", "clear_v6",
-                                  "get_v6_status"}
-            assert all(tools[n].annotations.read_only_hint for n in ("get_prices", "get_market_data", "get_v11_data", "get_v6_status"))
+                                  "get_v6_status", "watch_old", "clear_old", "get_old_status"}
+            assert all(tools[n].annotations.read_only_hint for n in ("get_prices", "get_market_data", "get_v11_data",
+                                                                     "get_v6_status", "get_old_status"))
+            assert tools["watch_old"].annotations.read_only_hint is False
             alarm_tool = tools["set_alarms"].annotations  # the analysis' alarms: a write, never destructive
             assert alarm_tool.read_only_hint is False and alarm_tool.destructive_hint is False
             v6_tool = tools["watch_v6"].annotations
@@ -565,6 +568,22 @@ async def check_http():
             assert "A LONG zone 2630.00-2640.00" in status, status
             text = (await client.call_tool("clear_v6", {"symbol": "XAUUSD"})).content[0].text
             assert text == "XAUUSD: v6 scenarios cleared." and not main.state["v6"]["watches"], text
+            # Old Sniper: the JSON setup as the AI prints it, registered for the confirmation (Bid 2650.12)
+            setup = {"symbol": "xauusd", "bias": "buy", "entry_zone_low": 2630, "entry_zone_high": 2640,
+                     "entry_timeframe": "M15", "stop_loss": 2620, "tp1": 2670, "tp2": 2700, "tp3": 2720,
+                     "strategy_used": "Impulse & Mitigation (SMC Core)", "confidence_score": 8}
+            bad = await client.call_tool("watch_old", dict(setup, stop_loss=2635))
+            assert bad.is_error and "stop_loss < entry_zone_low" in bad.content[0].text, bad.content[0].text
+            bad = await client.call_tool("watch_old", dict(setup, entry_zone_low=2655, entry_zone_high=2660))
+            assert bad.is_error and "already below the zone (2655.00)" in bad.content[0].text, bad.content[0].text
+            text = (await client.call_tool("watch_old", setup)).content[0].text
+            assert text.startswith("XAUUSD BUY zone 2630.00-2640.00 (M15, confirmation on M5), SL 2620.00, "
+                                   "TP1 2670.00, TP2 2700.00, TP3 2720.00: waiting"), text
+            assert main.state["old"]["outbox"][-1][1].startswith("📝 OLD SNIPER · XAUUSD BUY · setup-i u regjistrua")
+            assert "XAUUSD BUY zone 2630.00-2640.00" in (await client.call_tool("get_old_status", {})).content[0].text
+            text = (await client.call_tool("clear_old", {"symbol": "XAUUSD"})).content[0].text
+            assert text == "XAUUSD: 1 Old Sniper setup(s) cleared." and not main.state["old"]["setups"], text
+            main.state["old"]["outbox"].clear()
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
