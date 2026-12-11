@@ -586,6 +586,18 @@ async def check_http():
         await task
 
 
+async def check_h4_trend():
+    """The H4 trend of v6 and Old Sniper: H4 built from H1 (cTrader serves up to H1), the forming H4 left out."""
+    main.ct, main.HISTORY = FakeCT(), {}
+    now = main.now_ms()
+    last = now // H * H
+    main.ct.data["H1"] = [(last - (199 - i) * H, 100 + i, 101 + i, 99 + i, 100.5 + i, 10) for i in range(200)]
+    assert await main.v6_trend("XAUUSD", "LONG", 300.0, now) is True
+    assert await main.v6_trend("XAUUSD", "SHORT", 300.0, now) is False
+    main.ct.data["H1"], main.HISTORY = main.ct.data["H1"][-40:], {}
+    assert await main.v6_trend("XAUUSD", "LONG", 300.0, now) is None  # too little history: unknown, not a guess
+
+
 def check_env_file():
     """A .env file fills only what the environment does not set (Railway's variables win)."""
     import tempfile
@@ -694,4 +706,5 @@ if __name__ == "__main__":
     asyncio.run(check_http())
     asyncio.run(check_v11_alarms())
     asyncio.run(check_tunnel())
+    asyncio.run(check_h4_trend())
     print("all checks passed")

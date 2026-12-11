@@ -1172,8 +1172,10 @@ async def raw_v11_data(symbol: RAW_SYMBOL) -> str:
 
 
 async def v6_trend(symbol, side, bid, now):
-    """The H4 trend on the trade's side: the last closed H4 close beyond the one 30 candles earlier (None: unknown)."""
-    h4 = [x for x in await history(symbol, "H4", v6.TREND_BARS + 3, bid, now) if x[0] + 4 * 3_600_000 <= now]
+    """The H4 trend on the trade's side: the last closed H4 close beyond the one 30 candles earlier (None: unknown).
+    cTrader serves candles up to H1 here, so H4 is built from H1 as on the MT5 charts."""
+    h1 = await history(symbol, "H1", (v6.TREND_BARS + 3) * 4 + 8, bid, now)
+    h4 = [x for x in aggregate(h1, "H4") if x[0] != bucket(now, "H4")]
     if len(h4) <= v6.TREND_BARS:
         return None
     up = h4[-1][4] > h4[-1 - v6.TREND_BARS][4]
