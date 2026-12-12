@@ -35,6 +35,7 @@ import core
 import live
 import old
 import v11
+import v13
 import v6
 from core import aggregate, bucket, ny_ms, server_time
 from ctrader import PERIOD_MIN, CTrader, CTraderError
@@ -109,12 +110,13 @@ def load_state():
 
 
 STATE_KEYS = ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads",
-              "hybrid_report", "v11_alarms", "v6", "old")
+              "hybrid_report", "v11_alarms", "v6", "old", "v13")
 state = {k: v for k, v in load_state().items() if k in STATE_KEYS}
 state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
 state.setdefault("journal", [])  # every ILOS plan, entry and NO TRADE, for the Sunday-evening report
 v6.ensure_state(state)
 old.ensure_state(state)
+old.ensure_state(state, "v13")
 
 
 def save():
@@ -163,6 +165,12 @@ async def telegram(text):
             log.error("telegram attempt %d failed: %s", attempt + 1, safe_msg)
             await asyncio.sleep(5)
     return False
+
+
+def telegram_note():
+    """The last line of a watch tool's answer when the server cannot send Telegram messages."""
+    return "" if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") else \
+        "\nTelegram is OFF (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set): nothing will be sent."
 
 
 def now_ms():
@@ -396,7 +404,9 @@ raw = MCPServer(
                  "the analysis' Scenario A / B and sends Telegram (zone touched, HYR TANI on momentum); watch_old / "
                  "clear_old / get_old_status for the Old Sniper skill (old xau / old btc): the server confirms its JSON "
                  "setup on live candles and sends every status on Telegram (zone touched, HYR TANI with SL / TP, "
-                 "failed, TP1-TP3, SL). Never places orders.",
+                 "failed, TP1-TP3, SL); watch_v13 / clear_v13 / get_v13_status for the V13 Zero Float Sniper: the "
+                 "server fires HYR TANI at the first touch of the zone and follows the trade on Telegram (BSL / SSL "
+                 "pre-check, STAGE 2 SWEEP, INVALIDATION, TP / SL). Never places orders.",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -884,6 +894,11 @@ async def watch():
                 await old.step(state, now, quote, history, v6_trend, telegram, save)
             except Exception as e:
                 log.warning("old sniper: %s", e)
+        if state["v13"]["setups"] or state["v13"]["outbox"]:
+            try:
+                await v13.step(state, now, quote, history, telegram, save)
+            except Exception as e:
+                log.warning("v13: %s", e)
         await step_plans(now)
         for e in state["journal"]:
             if e["status"] in ("entered", "pending") or (e["status"] == "watching" and tick % 6 == 0):
@@ -1240,8 +1255,7 @@ async def _run_watch_v6(
                                  tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name)))
     out = v6.register(state, name, digits, bid, raw_sc, now_ms())
     save()
-    return out + ("" if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") else
-                  "\nTelegram is OFF (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set): nothing will be sent.")
+    return out + telegram_note()
 
 
 async def _run_clear_v6(symbol: RAW_SYMBOL) -> str:
@@ -1291,8 +1305,7 @@ async def _run_watch_old(
     out = old.register(state, name, digits, bid, now_ms(), bias, entry_zone_low, entry_zone_high, entry_timeframe,
                        stop_loss, [tp1, tp2, tp3], strategy_used, confidence_score)
     save()
-    return out + ("" if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") else
-                  "\nTelegram is OFF (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set): nothing will be sent.")
+    return out + telegram_note()
 
 
 async def _run_clear_old(symbol: RAW_SYMBOL) -> str:
@@ -1314,6 +1327,64 @@ for _server in (raw, mcp):
     tool(_run_watch_old, annotations=ALARM, on=_server, name="watch_old")
     tool(_run_clear_old, annotations=ALARM, on=_server, name="clear_old")
     tool(_run_old_status, annotations=READ, on=_server, name="get_old_status")
+
+
+LEVELS = list[Annotated[float, Field(gt=0)]]
+
+
+async def _run_watch_v13(
+    symbol: RAW_SYMBOL,
+    side: Annotated[Literal["LONG", "SHORT"], Field(description="DIRECTION: LONG or SHORT")],
+    kurthi_extreme: Annotated[float, Field(gt=0, description="The kurthi (trap) wick extreme, predicted or fired")],
+    entry_zone_low: Annotated[float, Field(gt=0, description="ENTRY ZONE low, Bid")],
+    entry_zone_high: Annotated[float, Field(gt=0, description="ENTRY ZONE high, Bid")],
+    sl: Annotated[float, Field(gt=0, description="STOP LOSS, beyond the zone and the kurthi extreme")],
+    tp1: Annotated[float, Field(gt=0, description="TARGET 1")],
+    tp2: Annotated[float, Field(ge=0, description="TARGET 2; 0 = none")],
+    tp3: Annotated[float, Field(ge=0, description="TARGET 3; 0 = none")],
+    invalidation: Annotated[float, Field(gt=0, description=(
+        "The level of '⛔ INVALIDATION: M5 close above / below [level]', at or beyond the zone's far edge"))],
+    bsl_levels: Annotated[LEVELS, Field(max_length=20, description=(
+        "Every unswept BSL of the BSL/SSL CHECK (24 h H1/M15 highs, PDH, session highs, EQH, kurthi wick); [] = none"))],
+    ssl_levels: Annotated[LEVELS, Field(max_length=20, description=(
+        "Every unswept SSL of the BSL/SSL CHECK (24 h H1/M15 lows, PDL, session lows, EQL, kurthi wick); [] = none"))],
+) -> str:
+    """Only for the V13 Zero Float Sniper skill, after a Zero Float setup (V13 is Zero Float only: a Turtle Soup
+    setup goes to watch_old, a momentum one to watch_v6). Exact levels from the analysis, Bid prices; the server
+    never changes them and never places orders. Telegram: the registration with the BSL/SSL pre-check (unswept BSL
+    above a SHORT's entry, SSL below a LONG's: where a Stage 2 sweep goes); ZONA U PREK -> HYR TANI at the FIRST touch
+    of the zone's near edge (a wick is enough, no close is awaited; the entry is that edge, where a LIMIT fills); then
+    STAGE 2 SWEEP when a wick goes beyond the zone short of the SL, INVALIDATION when an M5 candle closes beyond the
+    invalidation (close the trade), TP1-TP3 / SL / BE. ANULUA when the zone is not touched within 3 h. Replaces the
+    symbol's V13 setups not entered yet."""
+    name = await resolve_symbol(symbol)
+    digits, bid, ask = await quote(name)
+    if not (bid and ask):
+        raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
+    out = v13.register(state, name, digits, bid, now_ms(), side, kurthi_extreme, entry_zone_low, entry_zone_high, sl,
+                       [tp1, tp2, tp3], invalidation, bsl_levels, ssl_levels)
+    save()
+    return out + telegram_note()
+
+
+async def _run_clear_v13(symbol: RAW_SYMBOL) -> str:
+    """Only for V13: stop following the symbol's Zero Float setups, an open trade included."""
+    name = await resolve_symbol(symbol)
+    box = old.ensure_state(state, "v13")
+    gone = [x for x in box["setups"] if x["symbol"] == name]
+    box["setups"] = [x for x in box["setups"] if x["symbol"] != name]
+    save()
+    return f"{name}: {len(gone)} V13 setup(s) cleared." if gone else f"{name}: no V13 setups were watched."
+
+
+async def _run_v13_status() -> str:
+    """Read-only: the V13 Zero Float setups the server follows now, with their status."""
+    return "\n".join(v13.summary(x) for x in old.ensure_state(state, "v13")["setups"]) or "No V13 setups watched."
+
+
+tool(_run_watch_v13, annotations=ALARM, on=raw, name="watch_v13")
+tool(_run_clear_v13, annotations=ALARM, on=raw, name="clear_v13")
+tool(_run_v13_status, annotations=READ, on=raw, name="get_v13_status")
 
 
 HISTORY = {}  # (symbol, tf) -> closed candles, oldest first: a call only fetches the candles closed since the last one
@@ -1446,6 +1517,7 @@ async def health(request):
         "trading": False,
         "v6_watches": len(v6.ensure_state(state)["watches"]),
         "old_setups": len(old.ensure_state(state)["setups"]),
+        "v13_setups": len(old.ensure_state(state, "v13")["setups"]),
     })
 
 

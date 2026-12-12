@@ -498,10 +498,14 @@ async def check_http():
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == {"get_prices", "get_market_data", "get_v11_data", "set_alarms", "watch_v6", "clear_v6",
-                                  "get_v6_status", "watch_old", "clear_old", "get_old_status"}
+                                  "get_v6_status", "watch_old", "clear_old", "get_old_status", "watch_v13", "clear_v13",
+                                  "get_v13_status"}
             assert all(tools[n].annotations.read_only_hint for n in ("get_prices", "get_market_data", "get_v11_data",
-                                                                     "get_v6_status", "get_old_status"))
+                                                                     "get_v6_status", "get_old_status", "get_v13_status"))
             assert tools["watch_old"].annotations.read_only_hint is False
+            assert tools["watch_v13"].annotations.read_only_hint is False
+            v13_args = tools["watch_v13"].input_schema["properties"]  # Zero Float only: no model_type
+            assert v13_args["side"]["enum"] == ["LONG", "SHORT"] and "model_type" not in v13_args, v13_args
             alarm_tool = tools["set_alarms"].annotations  # the analysis' alarms: a write, never destructive
             assert alarm_tool.read_only_hint is False and alarm_tool.destructive_hint is False
             v6_tool = tools["watch_v6"].annotations
@@ -584,6 +588,23 @@ async def check_http():
             text = (await client.call_tool("clear_old", {"symbol": "XAUUSD"})).content[0].text
             assert text == "XAUUSD: 1 Old Sniper setup(s) cleared." and not main.state["old"]["setups"], text
             main.state["old"]["outbox"].clear()
+            # V13 Zero Float: the analysis' levels, fired at the first touch of the zone (Bid 2650.12)
+            zf = {"symbol": "xauusd", "side": "SHORT", "kurthi_extreme": 2667, "entry_zone_low": 2660,
+                  "entry_zone_high": 2665, "sl": 2672, "tp1": 2640, "tp2": 2630, "tp3": 0, "invalidation": 2667,
+                  "bsl_levels": [2675, 2669], "ssl_levels": [2645]}
+            bad = await client.call_tool("watch_v13", dict(zf, sl=2666))
+            assert bad.is_error and "the SL must be above the kurthi extreme 2667.00" in bad.content[0].text, \
+                bad.content[0].text
+            text = (await client.call_tool("watch_v13", zf)).content[0].text
+            assert text.startswith("XAUUSD SELL Zero Float zone 2660.00-2665.00, kurthi 2667.00, SL 2672.00, TP1 "
+                                   "2640.00, TP2 2630.00, invalidation an M5 close above 2667.00: waiting, HYR TANI "
+                                   "at the first touch of 2660.00 until ") and \
+                "PRE-CHECK WARNING: unswept BSL above the entry: 2669.00, 2675.00." in text, text
+            assert main.state["v13"]["outbox"][-1][1].startswith("📝 V13 · XAUUSD SELL · Zero Float u regjistrua")
+            assert "XAUUSD SELL Zero Float zone" in (await client.call_tool("get_v13_status", {})).content[0].text
+            text = (await client.call_tool("clear_v13", {"symbol": "XAUUSD"})).content[0].text
+            assert text == "XAUUSD: 1 V13 setup(s) cleared." and not main.state["v13"]["setups"], text
+            main.state["v13"]["outbox"].clear()
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",

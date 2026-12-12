@@ -41,13 +41,14 @@ OUTBOX = 50             # messages kept while Telegram does not take them
 ACTIVE = ("waiting", "touched", "open")
 
 
-def ensure_state(root):
-    """root['old'] = {'setups': [setup], 'outbox': [[queued ms, text]]}; anything else is dropped."""
-    box = root.get("old") if isinstance(root.get("old"), dict) else {}
+def ensure_state(root, key="old"):
+    """root[key] = {'setups': [setup], 'outbox': [[queued ms, text]]}; anything else is dropped. V13 keeps its own
+    box the same way under 'v13'."""
+    box = root.get(key) if isinstance(root.get(key), dict) else {}
     setups = [x for x in box.get("setups") or [] if isinstance(x, dict) and x.get("status") in ACTIVE]
     outbox = [m for m in box.get("outbox") or [] if isinstance(m, list) and len(m) == 2][-OUTBOX:]
-    root["old"] = {"setups": setups, "outbox": outbox}
-    return root["old"]
+    root[key] = {"setups": setups, "outbox": outbox}
+    return root[key]
 
 
 def flip(b, s):
@@ -202,26 +203,32 @@ async def advance(st, now, quote_fn, history_fn, trend_fn):
         st.update(status="open", stop=st["entry"]["sl"], hit=0, checked=st["entry"]["t"])
         return out + ["entered"]
     if st["status"] == "open":
-        e = st["entry"]
-        entry, stop = e["px"] * s, st["stop"] * s
-        for b in m1:  # closed M1 candles: within one candle the stop is checked before the TPs
-            if b[0] < e["t"]:
-                continue
-            if b[3] <= stop:
-                st.update(status=("sl", "be", "locked")[min(st["hit"], 2)], at=b[0])
-                out.append(st["status"])
-                break
-            while st["hit"] < len(tps) and b[2] >= tps[st["hit"]]:
-                st["hit"] += 1
-                stop = entry if st["hit"] == 1 else tps[st["hit"] - 2]
-                st.update(stop=stop * s, at=b[0])
-                out.append(f"tp{st['hit']}")
-            if st["hit"] == len(tps):
-                st["status"] = "won"
-                break
-        if st["status"] == "open" and now - e["t"] >= FOLLOW:
+        for b in m1:  # closed M1 candles
+            if b[0] >= st["entry"]["t"]:
+                out += trade_bar(st, b, s)
+                if st["status"] != "open":
+                    break
+        if st["status"] == "open" and now - st["entry"]["t"] >= FOLLOW:
             st.update(status="timeout", at=now)
             out.append("timeout")
+    return out
+
+
+def trade_bar(st, b, s):
+    """One closed M1 candle of an open trade, in BUY terms -> its events. Within one candle the stop is checked before
+    the TPs; TP1 moves the stop to the entry, TP2 to TP1; the last TP closes the trade ('won')."""
+    tps = [t * s for t in st["tps"]]
+    if b[3] <= st["stop"] * s:
+        st.update(status=("sl", "be", "locked")[min(st["hit"], 2)], at=b[0])
+        return [st["status"]]
+    out = []
+    while st["hit"] < len(tps) and b[2] >= tps[st["hit"]]:
+        st["hit"] += 1
+        stop = st["entry"]["px"] * s if st["hit"] == 1 else tps[st["hit"] - 2]
+        st.update(stop=stop * s, at=b[0])
+        out.append(f"tp{st['hit']}")
+    if st["hit"] == len(tps):
+        st["status"] = "won"
     return out
 
 
@@ -288,14 +295,12 @@ def text(st, ev, now):
                               f"(< 1:{MIN_RR:g}). Mos hyr · {when}"])
         limit = e["px"] + (risk if buy else -risk) * CHASE_R
         now_px = f"Tani: Bid {f(e['bid'])}" + (f" · Ask {f(e['ask'])}" if e["ask"] else "")
-        steps = ([f"TP1 → mbyll 1/{n}, SL në BE ({f(e['px'])})"] + [f"TP2 → mbyll 1/{n}, SL te TP1"] * (n > 2)
-                 + [f"TP{n} → mbyll pjesën e mbetur"]) if n > 1 else ["TP1 → mbyll gjithçka"]
         return "\n".join([
             f"🟢 {head} · HYR TANI", f"{st['side']} @ {f(e['px'])} (market) · {stamp(e['t'])}",
             f"SL {f(e['sl'])} ({f(risk)} pikë, {dn} ekstremin e reagimit {f(e['extreme'])})", rr,
             "KONFIRMIMI REAL ✅", *checks, now_px,
             f"Hyr vetëm nëse çmimi nuk ka kaluar {f(limit)}; më larg = mos hyr.",
-            "Menaxhimi: " + " · ".join(steps) + ".",
+            management(st),
             f"MT5: {'BUY hyn me Ask (Bid + spread)' if buy else 'SL / TP e SELL preken me Ask'}. "
             "Boti nuk hap urdhra."])
     if ev == "cancelled":
@@ -308,7 +313,22 @@ def text(st, ev, now):
         return f"⚪ {head} · SETUP-I MBYLLET pa hyrje\nÇmimi arriti TP1 {f(st['tps'][0])} para konfirmimit · {when}."
     if ev == "expired":
         return f"⚪ {head} · SETUP-I SKADOI\nZona {f(lo)}–{f(hi)} nuk u prek brenda 24 orëve · {when}."
-    e = st.get("entry", {})
+    return trade_text(st, ev, head, when)
+
+
+def management(st):
+    """The management line of an entry, as trade_bar follows it: 1/n at each TP, the stop to BE at TP1, to TP1 at TP2."""
+    f = lambda x: f"{x:.{st['digits']}f}"  # noqa: E731
+    n = len(st["tps"])
+    steps = ([f"TP1 → mbyll 1/{n}, SL në BE ({f(st['entry']['px'])})"] + [f"TP2 → mbyll 1/{n}, SL te TP1"] * (n > 2)
+             + [f"TP{n} → mbyll pjesën e mbetur"]) if n > 1 else ["TP1 → mbyll gjithçka"]
+    return "Menaxhimi: " + " · ".join(steps) + "."
+
+
+def trade_text(st, ev, head, when):
+    """The Telegram message of an open trade's event (trade_bar's): tp1..tpN, sl, be, locked, else the timeout."""
+    f = lambda x: f"{x:.{st['digits']}f}"  # noqa: E731
+    e, n = st["entry"], len(st["tps"])
     total = f"Rezultati i trade-it: {result(st):+.2f}R" + (f" (1/{n} te çdo TP)" if n > 1 else "")
     if ev.startswith("tp"):
         k = int(ev[2:])
@@ -362,6 +382,12 @@ async def step(root, now, quote_fn, history_fn, trend_fn, send_fn, save_fn):
         box["setups"][:] = [x for x in box["setups"] if x["status"] in ACTIVE]
         box["outbox"][:] = box["outbox"][-OUTBOX:]
         save_fn()
+    await flush(box, now, send_fn, save_fn)
+
+
+async def flush(box, now, send_fn, save_fn):
+    """The queued messages, oldest first, until Telegram refuses one (it is retried at the next look); a message
+    that waited 2+ minutes says so."""
     while box["outbox"]:
         queued, msg = box["outbox"][0]
         late = (now - queued) // MIN

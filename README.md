@@ -204,6 +204,43 @@ behind an FVG") i kthyer në rregulla që kontrollohen mbi qirinj të mbyllur. N
 më sipër gjetën që modelet e qirinjve dhe MSS-ja nuk i dallojnë setup-et fituese nga ato që humbin, dhe ky sistem
 nuk është matur ende me backtest.
 
+## Skill-i `v13-zero-float-sniper` (V13 Zero Float Sniper) dhe boti i tij
+`skill/v13-zero-float-sniper` është V13 yt, me tekstin origjinal. Ndryshojnë vetëm tri vende: matrica e STEP 5 (Zero
+Float → `watch_v13`), rreshti WATCH TOOL i output-it dhe STEP 8 (thirrja e `watch_v13` me numrat e bllokut, në vend
+të "LIMIT manual"). V13 është vetëm Zero Float: Turtle Soup Deferred shkon te `watch_old`, momentumi te `watch_v6`.
+- **Instalimi:** në Claude ngarko `skill/v13-zero-float-sniper.zip` te Skills dhe zëvendëso `v13-zero-float-sniper` e
+  vjetër.
+
+**Boti (`watch_v13`, `clear_v13`, `get_v13_status`, vetëm te lidhja raw)** e kontrollon çmimin çdo 10 sekonda. Nuk
+hap urdhra dhe nuk e ndryshon asnjë nivel. Parametrat: `symbol`, `side` (LONG / SHORT), `kurthi_extreme`,
+`entry_zone_low`, `entry_zone_high`, `sl`, `tp1`–`tp3`, `invalidation`, `bsl_levels[]`, `ssl_levels[]`. Mesazhet në
+Telegram:
+- 📝 **Zero Float u regjistrua**, me zonën, kurthin, SL-në, TP-të, invalidimin dhe **PRE-CHECK**-un: BSL e papastruar
+  mbi hyrjen e një SHORT-i (SSL nën hyrjen e një LONG-u) është aty ku shkon Stage 2 sweep, pra paralajmërim (V13
+  PATCH 01). Paralajmërimi përsëritet te HYR TANI dhe te përgjigjja e tool-it për AI-në.
+- 🟢 **ZONA U PREK → HYR TANI** në prekjen e parë të skajit të afërt të zonës (SHORT: `entry_zone_low`, LONG:
+  `entry_zone_high`), aty ku mbushet LIMIT-i: mjafton wick-u i qiriut M1 që po formohet ose Bid-i live, pa pritur
+  mbylljen. Mesazhi ka hyrjen, SL-në me pikët, TP-të me RR, PRE-CHECK-un, Bid/Ask-un, kufirin "mos hyr nëse çmimi ka
+  kaluar hyrjen me 0.25R" dhe menaxhimin. Qiriu i minutës së regjistrimit nuk llogaritet (ka çmime nga para
+  regjistrimit); në atë minutë vlen vetëm Bid-i live.
+- ⚪ **ANULUA** kur zona nuk preket brenda 3 orëve.
+- ⚠️ **STAGE 2 SWEEP** (një herë), kur pas hyrjes një wick kalon skajin e largët të zonës pa prekur SL-në: DD në R,
+  cilat BSL / SSL u morën dhe nëse kurthi mbajti.
+- ⛔ **INVALIDATION** kur një qiri M5 mbyllet përtej `invalidation`: mbyll trade-in, mos prit SL-në; me rezultatin në R.
+- **Pas hyrjes**, si te Old Sniper, mbi qirinjtë M1: ✅ **TP1** (mbyll 1/3, SL në BE), ✅ **TP2** (mbyll 1/3, SL te
+  TP1), 🏆 **TP3**, 🛑 **SL**, ⚖️ **BE**, 🔒 **SL te TP1**; me dy TP, 1/2. Brenda një qiriu, ana e SL-së llogaritet e
+  para. Trade-i ndiqet deri 7 ditë.
+- **Setup i ri:** për të njëjtin simbol, zëvendëson atë që s'ka hyrë ende; një trade i hapur vazhdon të ndiqet.
+  `clear_v13` i fshin të gjitha.
+
+**Kujdes:**
+- Një mbyllje M5 përtej invalidimit nuk vjen dot para prekjes: invalidimi është në skajin e largët të zonës ose
+  përtej tij, pra çmimi e kalon zonën më parë. Prandaj ajo vepron pas hyrjes, si INVALIDATION.
+- Serveri nuk i kontrollon vetë nivelet BSL / SSL: paralajmëron për ato që i jep AI-ja.
+- "TP1 i konsumuar" (STEP 6) mbetet kontroll i AI-së para output-it: boti nuk e anulon setup-in kur çmimi arrin TP1
+  para prekjes.
+- Ky sistem nuk është matur me backtest.
+
 Tool-et e të dhënave për çdo skill janë `get_prices` dhe `get_market_data` (çdo simbol, M1 deri MN1, deri 2000
 qirinj për TF). `get_v11_data` mbetet vetëm për V11.
 
@@ -300,6 +337,6 @@ Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an
 Kontroll i shpejtë i serverit: `https://<domain>/health`.
 
 ## Test
-`pip install -r requirements.txt && python test_main.py && python test_core.py && python test_bot.py && python test_v11.py && python test_v6.py && python test_old.py` (pa llogari cTrader).
+`pip install -r requirements.txt && python test_main.py && python test_core.py && python test_bot.py && python test_v11.py && python test_v6.py && python test_old.py && python test_v13.py` (pa llogari cTrader).
 `test_core.py` kontrollon përkufizimet me qirinj sintetikë dhe me qirinjtë realë XAUUSD të 01–02 dhjetorit te
 `fixtures/`.
