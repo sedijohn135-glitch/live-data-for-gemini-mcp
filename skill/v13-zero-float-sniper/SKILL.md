@@ -1,6 +1,6 @@
 ---
 name: "v13-zero-float-sniper"
-description: "ICT Zero Float Sniper V13 for XAUUSD / BTCUSD / any IC Markets symbol — Kurthi prediction, Shadow Entry on live IC Markets candles. Triggers on 'xau', 'btc', 'gold', 'bitcoin', 'me jep snajper' or symbol name alone; runs full V13 pipeline from live data (no screenshots)."
+description: "ICT Zero Float Sniper V13 for XAUUSD / BTCUSD / any IC Markets symbol — Kurthi prediction, Shadow Entry on live IC Markets candles. Triggers only on 'v13 xau', 'v13 btc' or 'v13' followed by another symbol name; runs full V13 pipeline from live data (no screenshots). Plain 'xau' / 'btc' is the V11 skill, 'v6 xau' master-v6, 'old xau' old-sniper, 'json xau' sniper-json."
 ---
 
 # V13 Zero Float Sniper
@@ -9,7 +9,7 @@ High-precision ICT entry detection engine. Captures Sniper Entries with 0 Float 
 
 ## TRIGGERS
 
-Run full pipeline on: `xau`, `btc`, `gold`, `bitcoin`, `me jep snajper ne <symbol>`, or any bare symbol name (`BTCUSD`, `XAUUSD`, `EURUSD`...).
+Run full pipeline on: `v13 xau` (gold → XAUUSD), `v13 btc` (bitcoin → BTCUSD), or `v13` followed by any other symbol name (`v13 EURUSD`, `v13 US30`...). Start at once, without asking. Plain `xau` / `btc` (or `gold`, `bitcoin`, a bare symbol name) is the V11 skill, `v6 xau` the master-v6 skill, `old xau` the old-sniper skill and `json xau` the sniper-json skill, not this one.
 
 ## THE $10B QUESTION (MANDATORY STEP 0)
 
