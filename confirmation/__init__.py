@@ -1,6 +1,6 @@
 """Multi-Agent Confirmation (quality first) for MULTISNIPER07 v6.0 setups.
 
-29 deterministic agents (confirmation/agents/) judge each Master V6 scenario on live IC Markets data every
+30 deterministic agents (confirmation/agents/) judge each Master V6 scenario on live IC Markets data every
 CONFIRMATION_AGENT_INTERVAL_MS, the Final Decision Agent alone decides (ENTER NOW, WAIT, AVOID, INVALIDATED,
 CANCELLED, EXPIRED or MISSED_MOVE) and the Final Inspector checks the product before it is sent. After the decision the
 agents keep following (confirmation/after.py): the trade to TP / SL / BE with the Trade Health Manager and the First 30
@@ -245,7 +245,7 @@ async def run(deps):
         return
     JOURNAL = state.Journal(deps.log_path)
     box = ensure_state(deps.state)
-    market = Market(deps, cfg.max_age_min)
+    market = Market(deps, cfg.max_age_min, cfg.smt_pairs)
     log.info("multi-agent confirmation on: %s mode, ENTER >= %d, WAIT >= %d, confidence >= %d, conflict <= %s, "
              "every %d ms, setups expire after %d min", cfg.mode, cfg.enter_score, cfg.wait_score,
              cfg.min_confidence, cfg.max_conflict, cfg.interval_ms, cfg.max_age_min)

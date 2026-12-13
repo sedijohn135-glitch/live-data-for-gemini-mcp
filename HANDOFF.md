@@ -125,11 +125,11 @@ Acceptance: every test passes unchanged, except the expected worker counts and n
 - A test for each proof. If an old expected result changes, write why in the commit.
 
 ### Phase 3: intermarket (SMT) worker and daily guard
-- Env `CONFIRMATION_SMT_PAIRS`, default `XAUUSD:XAGUSD,BTCUSD:ETHUSD` (both partners exist on IC Markets; silver is
-  gold's closest twin). `market.py` also fetches the partner's M1 (failure → None).
-- During the zone visit the setup symbol makes a new extreme (BUY terms: a lower low) and the partner does not →
-  IN_FAVOUR, PASS, SUPPORT_ENTRY. No divergence → CAUTION, NO_OPINION. No partner data → needs data.
-  It is a board member: add it to `final.BOARD`, the reporter's board and `agents/__init__.py`.
+- SMT worker: DONE (`agents/intermarket.py`, key `intermarket`, on the board before manipulation; env
+  `CONFIRMATION_SMT_PAIRS`, default `XAUUSD:XAGUSD,XAUUSD:EURUSD,BTCUSD:ETHUSD`, `off` disables; `Market.twin_m1`
+  fetches the twins' M1, the orchestrator mirrors them like the setup's into `data["partners"]`). New extreme that a
+  twin did not make → PASS, SUPPORT_ENTRY, `smt` IN_FAVOUR; no divergence → CAUTION, NO_OPINION; no twin data →
+  NOT_APPLICABLE with needsMoreData. Never against. Phase 2: publish its `divergences` as facts for manipulation.
 - Daily guard: DONE (`accountant.daily_guard`, added to the ENTER NOW text in `state.apply`: 2+ ENTER NOW lost
   today, Tirana date → "⚠️ ROJA DITORE", never a block).
 

@@ -148,7 +148,7 @@ pandryshuar. Në krye ka katër shtesa: të dhënat live, dy skenarë te çdo NO
     arriti TP-në 59.5% (2020–2023) dhe 59.8% (2024–2026), me RR rreth 0.8; kundër trendit 52% / 50%.
   - Pra boti nuk "vërteton institucionet"; jep një hyrje të vonë që kap TP-në më shpesh, sipas zgjedhjes tënde.
 
-## Multi-Agent Confirmation (29 agjentë) mbi skenarët v6
+## Multi-Agent Confirmation (30 agjentë) mbi skenarët v6
 `confirmation/` shton një konfirmim të dedikuar te cilësia mbi skenarët e `watch_v6`. **Nuk është bot trading-u:**
 nuk hap, nuk ndryshon dhe nuk mbyll urdhra ose pozicione, nuk përdor MT5 / cTrader për execution (paketa nuk ka fare
 kod brokeri; `test_confirmation.py` e kontrollon). Telegram është ura: ti lexon mesazhin dhe, vetëm nëse vendos vetë,
@@ -252,6 +252,14 @@ fitimin që mbetet. `/status` tregon raportin e muajit deri tani.
 
 Roja ditore: kur sot (ora e Tiranës) kanë humbur 2 ose më shumë ENTER NOW, çdo ENTER NOW i ri del me shënimin
 "⚠️ ROJA DITORE". Shënimi nuk e bllokon hyrjen; vendimi mbetet i pronarit.
+
+### Punëtori SMT (tregjet binjake)
+
+Gjatë vizitës në zonë, punëtori SMT krahason simbolin me binjakët e tij: arin me argjendin (XAGUSD) dhe me EURUSD-në,
+BTC-në me ETH-në. Kur simboli bën një ekstrem të ri (fund më të ulët për BUY, majë më të lartë për SELL) që një binjak
+nuk e bën, kjo është divergjencë SMT: një provë në favor të setup-it. Kur të gjithë binjakët e bëjnë të njëjtën gjë,
+ai nuk jep mendim; një setup nuk e bllokon kurrë. Çiftet ndryshohen me `CONFIRMATION_SMT_PAIRS` (p.sh.
+`XAUUSD:XAGUSD,XAUUSD:EURUSD,BTCUSD:ETHUSD`, që është edhe parazgjedhja; `off` e fik).
 
 ### Përgjegjësi: linja dhe "pse doli gabim"
 

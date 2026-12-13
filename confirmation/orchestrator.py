@@ -59,6 +59,8 @@ def evaluate(rec, snap, cfg, now):
             "h4": [flip(b, g.s) for b in aggregate(h1, "H4") if b[0] != bucket(now, "H4")],
             "d1": [flip(b, g.s) for b in aggregate(h1, "D1") if b[0] != bucket(now, "D1")],
             "m5h": [flip(b, g.s) for b in snap["m5"]],  # the whole M5 history, for the Historian
+            "partners": {p: [flip(b, g.s) for b in m1 if b[0] >= cut]  # the SMT twins, mirrored like the setup
+                         for p, m1 in (snap.get("partners") or {}).items()},
             "h4Up": snap["h4Up"], "news": snap["news"], "spreadBaseline": snap["spreadBaseline"],
             "dataAgeMs": snap["dataAgeMs"], "maxAgeMin": cfg.max_age_min}
     used, reports = {}, {}

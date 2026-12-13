@@ -87,7 +87,7 @@ def entered(box, timeline):
 
 
 def check_specs():
-    assert len(ALL) == 29 == len(SPECS) == len({m.SPEC.name for m in ALL})
+    assert len(ALL) == 30 == len(SPECS) == len({m.SPEC.name for m in ALL})
     for m in ALL:
         s = m.SPEC
         assert s.name and s.role and len(s.prompt) > 150 and s.inputs and s.scoring and s.output, s.name
@@ -563,7 +563,7 @@ def check_hooks():
         confirmation.settings = lambda: Config(enabled=True, mode="live")
         text = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
         box = root["confirm"]
-        assert "29 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
+        assert "30 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
         assert [r["state"] for r in box["records"].values()] == ["WAITING_FOR_ZONE_TOUCH"] * 2
         # Telegram hears at once that the agents follow the analysis, with the time it was sent
         assert len(box["outbox"]) == 1, box["outbox"]
@@ -621,6 +621,39 @@ def check_no_execution():
             assert names <= allowed, (path.name, names)
         for token in ("ProtoOA", "NewOrder", "order_send", "MetaTrader5", "ClosePosition", "AmendPosition"):
             assert token not in text, (path.name, token)
+
+
+def check_smt():
+    """The Intermarket Agent: a new extreme that a twin did not make is an SMT divergence in favour; never against."""
+    from confirmation import simulate
+    from confirmation.agents import intermarket as im
+    t0 = DAY2(15, 0)
+    bars = lambda lows: [(t0 + i * MIN, x + 1, x + 2, x, x + 1, 0) for i, x in enumerate(lows)]  # noqa: E731
+    sym, touch = bars([100] * 60 + [99, 98.5, 99.5]), {"touched": True, "visitStart": t0 + 60 * MIN}
+    held, broke = bars([50] * 60 + [50.5, 51, 50.2]), bars([20] * 60 + [19.8, 19.5, 20])
+
+    def run(m1, partners, t=touch):
+        out = im.run({"touch": t, "m1": m1, "partners": partners})
+        assert not validate(out, im.SPEC) and final.stance(out) != "AGAINST", out
+        return out
+    out = run(sym, {"XAGUSD": held, "EURUSD": broke})
+    assert (out["status"], out["recommendation"], out["divergences"]) == ("PASS", "SUPPORT_ENTRY", ["XAGUSD"]), out
+    assert run(sym, {"EURUSD": broke})["smt"] == "NONE" == run(bars([100] * 63), {"XAGUSD": held})["smt"]
+    gone = run(sym, {})
+    assert gone["status"] == "NOT_APPLICABLE" and gone["needsMoreData"] and gone["smt"] == "NO_DATA", gone
+    assert run(sym, {"XAGUSD": held}, {"touched": False})["status"] == "NOT_APPLICABLE"
+    assert config.Config().smt_pairs == (("XAUUSD", "XAGUSD"), ("XAUUSD", "EURUSD"), ("BTCUSD", "ETHUSD"))
+    # live: the twins' candles are mirrored like the setup's, so a SELL reads the same as a BUY
+    real = simulate.snapshot
+    for twin, stance in ((lambda m1: m1, "NEUTRAL"), (lambda m1: [(b[0], 50, 50, 50, 50, 0) for b in m1], "SUPPORT")):
+        for mirror in (False, True):
+            simulate.snapshot = lambda *a, twin=twin: {**real(*a), "partners": {"XAGUSD": twin(a[5])}}
+            try:
+                box, timeline, _ = textbook_run(mirror, step=10)
+            finally:
+                simulate.snapshot = real
+            rec = next(iter(box["records"].values()))
+            assert rec["state"] == "CONFIRMED_ENTRY" and rec["board"]["intermarket"] == stance, (mirror, rec["board"])
 
 
 def check_daily_guard():
@@ -712,6 +745,7 @@ def main():
     check_inspector()
     check_board_agents()
     check_follow_agents()
+    check_smt()
     check_daily_guard()
     check_month_report()
     check_supervisor()
