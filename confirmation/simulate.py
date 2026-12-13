@@ -18,7 +18,7 @@ import v6
 
 from . import register, state, step
 from .config import Config
-from .contract import MIN, hm
+from .contract import MIN, group, hm
 from .market import snapshot
 
 REPO = Path(__file__).resolve().parent.parent
@@ -34,18 +34,10 @@ def load(path):
              float(r["volume"])) for r in csv.DictReader(open(path))]
 
 
-def m5_of(m1):
-    out = {}
-    for t, o, h, lo, c, v in m1:
-        k = t // (5 * MIN) * (5 * MIN)
-        p = out.get(k)
-        out[k] = (k, o, h, lo, c, v) if p is None else (k, p[1], max(p[2], h), min(p[3], lo), c, p[5] + v)
-    return list(out.values())
-
-
 def replay(m1, scenarios, start, end, step_s=10, trend=True, spread=0.25, cfg=None, symbol="XAUUSD", digits=2):
     """Registers the scenarios through v6.register (the watch_v6 checks) at `start`, then runs the confirmation every
-    step_s seconds until `end` or until every setup is finished. -> (box, [(ms, setupId, state, decision, score)])."""
+    step_s seconds until `end` or until every setup is finished and nothing is followed any more.
+    -> (box, [(ms, setupId, state, decision, score)], v6's text)."""
     cfg = cfg or Config(enabled=True, mode="simulation")
     root, box = {}, {"records": {}, "outbox": []}
     closed = lambda t: [b for b in m1 if b[0] + MIN <= t]  # noqa: E731
@@ -58,11 +50,12 @@ def replay(m1, scenarios, start, end, step_s=10, trend=True, spread=0.25, cfg=No
         if rec is None:
             raise ValueError(f"{sc['slot']}: {rep['summary']}")
     timeline, t = [], start
-    while t < end and any(r["state"] not in state.TERMINAL for r in box["records"].values()):
+    while t < end and any(r["state"] not in state.TERMINAL or r.get("follow") for r in box["records"].values()):
         bars = closed(t)
-        m5 = [b for b in m5_of(bars) if b[0] + 5 * MIN <= t]
-        snap = snapshot(symbol, t, digits, bars[-1][4], bars[-1][4] + spread, bars[-2000:], m5[-300:], trend, None,
-                        [spread] * 30)
+        m5 = [b for b in group(bars, 5) if b[0] + 5 * MIN <= t]
+        h1 = [b for b in group(bars, 60) if b[0] + 60 * MIN <= t]
+        snap = snapshot(symbol, t, digits, bars[-1][4], bars[-1][4] + spread, bars[-2000:], m5[-2000:], trend, None,
+                        [spread] * 30, h1)
         before = {k: (r["state"], r["decision"]) for k, r in box["records"].items()}
         step(box, {symbol: snap}, cfg, t)
         timeline += [(t, k, r["state"], r["decision"], r["score"]) for k, r in box["records"].items()

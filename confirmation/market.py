@@ -12,11 +12,13 @@ from .contract import MIN
 log = logging.getLogger("confirmation")
 
 
-def snapshot(symbol, now, digits, bid, ask, m1, m5, h4_up, news, spreads=()):
-    """The one market dict every evaluation reads (the simulation builds it the same way). m1 / m5: closed candles,
-    oldest first; news: [{'ms', 'title'}] or None when the calendar is unavailable."""
+def snapshot(symbol, now, digits, bid, ask, m1, m5, h4_up, news, spreads=(), h1=()):
+    """The one market dict every evaluation reads (the simulation builds it the same way). m1 / m5 / h1: closed
+    candles, oldest first (H4 and D1 are built from H1 as on the MT5 charts); news: [{'ms', 'title'}] or None when the
+    calendar is unavailable."""
     return {"symbol": symbol, "now": now, "digits": digits, "bid": bid, "ask": ask,
-            "spread": ask - bid if bid and ask else None, "m1": m1, "m5": m5, "h4Up": h4_up, "news": news,
+            "spread": ask - bid if bid and ask else None, "m1": m1, "m5": m5, "h1": list(h1), "h4Up": h4_up,
+            "news": news,
             "spreadBaseline": median(spreads) if len(spreads) >= 30 else None,
             "dataAgeMs": now - (m1[-1][0] + MIN) if m1 else None}
 
@@ -29,14 +31,16 @@ class Market:
 
     async def snapshot(self, symbol, now):
         """-> the snapshot, or None while the symbol backs off after a failure."""
-        c = self.cache.setdefault(symbol, {"m1": [], "m5": [], "t1": 0, "t5": 0, "h4": None, "h4_at": 0, "news": None,
-                                           "news_at": 0, "spreads": deque(maxlen=720), "spread_at": 0, "fails": 0,
-                                           "retry": 0})
+        c = self.cache.setdefault(symbol, {"m1": [], "m5": [], "h1": [], "t1": 0, "t5": 0, "t60": 0, "h4": None,
+                                           "h4_at": 0, "news": None, "news_at": 0, "spreads": deque(maxlen=720),
+                                           "spread_at": 0, "fails": 0, "retry": 0})
         if now < c["retry"]:
             return None
         try:
             digits, bid, ask = await self.deps.quote(symbol)
-            for tf, key, at, period, count in (("M1", "m1", "t1", MIN, self.count), ("M5", "m5", "t5", 5 * MIN, 300)):
+            for tf, key, at, period, count in (("M1", "m1", "t1", MIN, self.count),
+                                               ("M5", "m5", "t5", 5 * MIN, 2000),  # ~1 week for the Historian
+                                               ("H1", "h1", "t60", 60 * MIN, 300)):  # H1: ~2.5 weeks of HTF context
                 due = now // period * period - period  # the last candle that should have closed
                 if (not c[key] or c[key][-1][0] < due) and now - c[at] >= 10_000:
                     c[at] = now
@@ -56,4 +60,4 @@ class Market:
             log.warning("confirmation market data %s (attempt %d, retry in %ds): %s", symbol, c["fails"],
                         (c["retry"] - now) // 1000, e)
             return None
-        return snapshot(symbol, now, digits, bid, ask, c["m1"], c["m5"], c["h4"], c["news"], c["spreads"])
+        return snapshot(symbol, now, digits, bid, ask, c["m1"], c["m5"], c["h4"], c["news"], c["spreads"], c["h1"])

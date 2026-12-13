@@ -1,6 +1,6 @@
 """Agent 13 · Telegram Reporter: the Final Decision Agent's output as a clear message for a human who decides alone
 whether to enter manually in MT5 Mobile."""
-from ..contract import NEVER, Spec, fmt, hm, report
+from ..contract import NEVER, Spec, fmt, follow_mode, hm, report
 
 SPEC = Spec(
     name="TelegramReporterAgent", key="reporter",
@@ -11,8 +11,10 @@ not exaggerate certainty. You must include score, reasons, risks, and manual-onl
     inputs=("setup", "final", "reports", "bid", "ask", "memory"),
     forbidden=NEVER[:3] + ("change, soften or upgrade the decision", "drop the score, the reasons, the risks or the "
                                                                        "manual-only reminder"),
-    scoring="No scoring: the templates ENTER NOW (green), WAIT (yellow), INVALIDATED (red), and AVOID / MISSED MOVE / "
-            "EXPIRED / CANCELLED, filled only from the Final Decision Agent's output.",
+    scoring="No scoring: the templates ENTER NOW (green: core agents, the specialist board, the measurements, the "
+            "HTF reason, reasons, risks), WAIT (yellow), INVALIDATED (red), and AVOID / MISSED MOVE / EXPIRED / "
+            "CANCELLED, filled only from the Final Decision Agent's output and the agents' reports, plus a line "
+            "saying what the agents keep following after a decision that ends the setup.",
     output={"text": "the Telegram message"},
     recommendations=("NO_OPINION",),
 )
@@ -26,6 +28,15 @@ STATUS = {"ENTER NOW": "ENTER NOW — MANUAL MT5 ENTRY ONLY", "WAIT": "WAIT — 
           "CANCELLED": "CANCELLED — DO NOT ENTER"}
 AGENTS = (("Price Action", "priceAction"), ("Market Structure", "marketStructure"), ("Liquidity", "liquidity"),
           ("Momentum", "momentum"), ("Risk/RR", "riskReward"), ("Invalidation", "invalidation"))
+BOARD = (("Manipulation", "manipulation"), ("Patterns", "patterns"), ("HTF", "htf"), ("Historian", "historian"),
+         ("LTF", "ltf"), ("False confirm", "falseConfirm"), ("Volatility", "volatility"))
+FOLLOW = {"trade": "👁 Pas hyrjes agjentët ndjekin trade-in live: TP / SL / BE, shëndetin e tij dhe çdo rrezik, me "
+                   "njoftim në Telegram.",
+          "hunt": "👁 Agjentët nuk ndalen: 60 min ndjekin nëse ishte stop hunt. Me prova nga tregu live vjen setup i "
+                  "ri; pa to vjen 'ky setup nuk ia vlen më të ndiqet'.",
+          "retest": "🔁 Agjentët vazhdojnë ta ndjekin zonën për një rikthim (setup {id}-RT): ENTER NOW vjen vetëm nëse "
+                    "e konfirmojnë.",
+          "outcome": "📊 Agjentët ndjekin 24 orë çfarë bën çmimi pas këtij vendimi (TP1 apo SL) dhe ta thonë."}
 
 
 def run(ctx):
@@ -33,6 +44,7 @@ def run(ctx):
     d, dec = st["digits"], fin["finalDecision"]
     f = lambda x: fmt(x, d)  # noqa: E731
     head = [TITLE[dec], "", f"Pair: {st['symbol']}", f"Direction: {st['direction']}", f"Setup ID: {st['setupId']}",
+            *([f"Setup: {st['name']}"] if st.get("name") else []),
             f"Current price: Bid {f(ctx['bid'])} · Ask {f(ctx['ask'])}",
             f"Zone: {f(st['zoneLow'])} – {f(st['zoneHigh'])}"]
     plan = [f"SL: {f(st['stopLoss'])}",
@@ -41,7 +53,12 @@ def run(ctx):
     reasons = fin["mainReasons"] or ["-"]
     if dec == "ENTER NOW":
         rows = [f"{name}: {r[k]['status']} {r[k]['score']} — {r[k]['summary']}" for name, k in AGENTS]
-        body = head + plan + ["", "Agent summary:", *rows, "", "Why confirmed:"] + [f"✅ {x}" for x in reasons] \
+        board = [f"{name}: {r[k]['status']} {r[k]['score']} — {r[k]['summary'][:140]}" for name, k in BOARD
+                 if k in r and r[k]["status"] != "NOT_APPLICABLE"]
+        facts = ([f"📐 {r['metrics']['summary']}"] if r.get("metrics", {}).get("status") == "PASS" else []) \
+            + ([f"🏛 {r['htf']['reason']}"] if r.get("htf", {}).get("confluences") else [])
+        body = head + plan + ["", "Agent summary:", *rows] + (["", "Specialist board:", *board] if board else []) \
+            + ([""] + facts if facts else []) + ["", "Why confirmed:"] + [f"✅ {x}" for x in reasons] \
             + ["", "Risks:"] + [f"⚠️ {x}" for x in fin["riskNotes"]]
     elif dec in ("WAIT", "AVOID"):
         zt = r.get("zoneTouch", {})
@@ -62,5 +79,8 @@ def run(ctx):
         body = head + ["", "Invalidation reason:", *reasons]
     else:
         body = head + ["", "Reason:", *reasons]
-    text = "\n".join(body + ["", f"Final status: {STATUS[dec]}"])
+    mode = follow_mode(dec, r.get("invalidation", {}).get("invalidationType"), st["setupId"],
+                       bool(r.get("zoneTouch", {}).get("touched")))
+    text = "\n".join(body + (["", FOLLOW[mode].format(id=st["setupId"])] if mode else [])
+                     + ["", f"Final status: {STATUS[dec]}"])
     return report(SPEC, "PASS", 100, 100, summary=f"{dec} message", recommendation="NO_OPINION", text=text)

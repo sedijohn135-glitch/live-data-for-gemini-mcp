@@ -148,22 +148,39 @@ pandryshuar. Në krye ka katër shtesa: të dhënat live, dy skenarë te çdo NO
     arriti TP-në 59.5% (2020–2023) dhe 59.8% (2024–2026), me RR rreth 0.8; kundër trendit 52% / 50%.
   - Pra boti nuk "vërteton institucionet"; jep një hyrje të vonë që kap TP-në më shpesh, sipas zgjedhjes tënde.
 
-## Multi-Agent Confirmation (13 agjentë) mbi skenarët v6
+## Multi-Agent Confirmation (23 agjentë) mbi skenarët v6
 `confirmation/` shton një konfirmim të dedikuar te cilësia mbi skenarët e `watch_v6`. **Nuk është bot trading-u:**
 nuk hap, nuk ndryshon dhe nuk mbyll urdhra ose pozicione, nuk përdor MT5 / cTrader për execution (paketa nuk ka fare
 kod brokeri; `test_confirmation.py` e kontrollon). Telegram është ura: ti lexon mesazhin dhe, vetëm nëse vendos vetë,
 hyn manualisht në MT5 Mobile.
-- **Si punon:** pas `watch_v6`, çdo skenar (A / B) kalon te Setup Intake Agent. Çdo `CONFIRMATION_AGENT_INTERVAL_MS`
-  serveri merr çmimin dhe qirinjtë M1 / M5 / H4, dhe agjentët e gjykojnë setup-in: Zone Touch, Price Action, Market
-  Structure, Liquidity, Momentum & Volatility, Risk & RR, Invalidation, Session/News/Spread; pastaj Agent Quality
-  Controller, Consensus (pesha: PA 22, Structure 20, Liquidity 20, Momentum 13, Risk 15, Session 5, Zone Touch 5),
-  Final Decision dhe Telegram Reporter. Agjentët janë rregulla deterministe (jo LLM). Te `SPEC` e secilit janë
+- **Si punon (zinxhir fabrike):** pas `watch_v6`, çdo skenar (A / B) kalon te Setup Intake Agent. Çdo
+  `CONFIRMATION_AGENT_INTERVAL_MS` serveri merr çmimin dhe qirinjtë M1 / M5 / H1 (H4 / D1 nga H1). Pastaj:
+  - Zone Touch dhe Matematikani (Candle Mathematician) masin çdo qiri, refuzim, engulf, RR, TP dhe mbyllje: vetëm numra.
+  - 7 agjentët bazë: Price Action, Market Structure, Liquidity, Momentum & Volatility, Risk & RR, Invalidation,
+    Session/News/Spread.
+  - Bordi i 7 specialistëve: Candlestick Patterns (rreth 40 modele, strong / medium / weak), HTF (pse aty duhet të
+    reagojë çmimi: FVG / block H1-H4, niveli i ditës së kaluar, swing H4), LTF (M15 / M5 / M1), Volatility,
+    Manipulation Detector (stop hunt, kurth likuiditeti, stop run, inducement), False Confirmation dhe Historiani
+    (sa larg dhe sa shpejt shkuan kthesat e ngjashme në historinë live M5 / H1 të simbolit).
+  - Agent Quality Controller (mbikëqyrësi) dhe Consensus (pesha: PA 22, Structure 20, Liquidity 20, Momentum 13,
+    Risk 15, Session 5, Zone Touch 5).
+  - Final Decision (përgjegjësi i punës, që i bashkon të gjitha) dhe Telegram Reporter.
+  - Final Inspector (kontrollori pas prodhimit) dhe Trade Health Manager (pas hyrjes).
+
+  Agjentët janë rregulla deterministe (jo LLM), çdo pretendim me prova nga qirinjtë live. Te `SPEC` e secilit janë
   prompt-i, roli, inputet e lejuara, veprimet e ndaluara, rregullat e score-it dhe skema JSON e daljes.
 - **Vendos vetëm Final Decision Agent.** ENTER NOW kërkon që këto të vlejnë për 2 sekonda:
   - score >= 85, ose >= 75 kur Price Action, Structure dhe Risk/RR mbështesin që të tre, invalidimi është i pastër dhe
     konflikti LOW;
   - 3+ nga 5 agjentët kryesorë pro, me Price Action dhe Risk/RR PASS;
-  - asnjë hard block, të dhëna të mira, konflikt jo HIGH, confidence >= 70 dhe asnjë rrezik i madh.
+  - asnjë hard block, të dhëna të mira, konflikt jo HIGH, confidence >= 70 dhe asnjë rrezik i madh (p.sh. model i
+    fortë i kundërt, kurth likuiditeti, konfirmim i rremë, M15 / M5 / M1 të gjitha kundër);
+  - bordi i specialistëve jo kundër (më pak se 3 kundër, ose jo më shumë kundër se pro).
+
+  Pastaj Final Inspector e kontrollon produktin edhe një herë nga të dhënat e para: mesazhi i plotë (score, arsyet ✅,
+  rreziqet ⚠️, SL, TP, "MANUAL MT5 ENTRY ONLY"), vendimi në përputhje me çdo raport, çmimi live ende para TP1 dhe
+  brenda 1R nga zona, të dhënat të freskëta. Një defekt e kthen ENTER NOW te Final Decision për riparim (WAIT me
+  arsyen); pa defekt, mesazhi futet në kuti dhe dërgohet.
 
   Përndryshe vendimi është:
   - invalidim i fortë → INVALIDATED;
@@ -178,6 +195,18 @@ hyn manualisht në MT5 Mobile.
   ndryshon diçka: prekja e zonës,
   gjendja, vendimi, invalidimi, skadimi, ENTER NOW i parë. WAIT / AVOID kanë 60 s debounce, 10 min pushim dhe deri 8
   për setup; prekja, ENTER NOW dhe mbyllja shkojnë gjithmonë.
+- **Pas vendimit agjentët nuk ndalen (mesazhet shqip):**
+  - **Pas ENTER NOW** ndjekin trade-in deri në 7 ditë: 📈 gjysma e rrugës drejt TP-së, ✅ TP1 (mbyll 1/2, SL në BE),
+    🏆 TP2, 🛑 SL, ⚖️ BE. Trade Health Manager paralajmëron me prova: 🔴 RREZIK (strukturë e thyer, displacement
+    kundër, fitimi po zhduket, M5 brenda / përtej zonës, para TP1) dhe ⚠️ KUJDES, 💚 kur trade-i shërohet. Në 30
+    minutat e para False Confirmation kontrollon nëse konfirmimi ishte i rremë (❌).
+  - **Pas SL-së ose zonës së thyer** Manipulation Detector ndjek 60 min. Me rikthim të provuar (mbyllje M5 përsëri
+    përtej nivelit + 2 prova të tjera) vjen ⚡ STOP HUNT I KAPUR dhe një setup i ri (`-SH`) që agjentët e gjykojnë nga
+    zero. Pa prova vjen ⛔ KY SETUP NUK IA VLEN MË TË NDIQET.
+  - **Pas MISSED MOVE** zona ndiqet për një rikthim (setup `-RT`).
+  - **Pas AVOID / EXPIRED pa hyrje** ndjekin 24 orë dhe të thonë 📊 çfarë erdhi e para, TP1 apo SL.
+  - **Rroga e agjentëve:** çdo përgjigje e tregut shënohet te llogaria e secilit agjenti (qëndrimi në vendim kundrejt
+    asaj që bëri tregu). `get_v6_status` e tregon.
 - **Ndezja (Railway → Variables):** `CONFIRMATION_SYSTEM_ENABLED=true`. Pa të nuk ndryshon asgjë: v6 dërgon mesazhet e
   veta si më parë. Me `CONFIRMATION_MODE=live`, mesazhet e v6-ës (ZONA U PREK / HYR TANI) heshtin, sepse HYR TANI me
   një rregull të vetëm do ta anashkalonte vendimin e agjentëve. Me `simulation`, sistemi analizon njësoj, por mesazhet
@@ -200,8 +229,10 @@ hyn manualisht në MT5 Mobile.
   Për t'i ndjekur setup-et 24 orë si v6: `CONFIRMATION_MAX_SETUP_AGE_MINUTES=1440`.
   `get_v6_status` tregon edhe gjendjen e çdo setup-i dhe verdiktin e çdo agjenti; `/health` ka fushën `confirmation`.
 - **Provë pa llogari:** `python test_confirmation.py`. `python -m confirmation.simulate` riluan 4 dhjetorin 2026 dhe
-  shfaq mesazhet pa i dërguar: Skenari A del WAIT në prekje, pastaj ENTER NOW në 10:32 NY (pastaj çmimi arriti TP1
-  pa prekur SL-në); B del AVOID, pastaj EXPIRED. Setup-et e tua i provon me `--csv`,
+  shfaq mesazhet pa i dërguar: Skenari A del WAIT në prekje, pastaj ENTER NOW në 10:32 NY, 📈 në 10:40, ✅ TP1 në
+  11:03 dhe 🏆 TP2 në 14:10; B del AVOID, pastaj EXPIRED dhe 📊 (SL 3792 u prek në 16:36, para TP1). Me
+  `CONFIRMATION_MAX_SETUP_AGE_MINUTES=600` B invalidohet në 15:10 dhe në 15:15 vjen ⚡ stop hunt-i i kapur. Setup-et e
+  tua i provon me `--csv`,
   `--setup '{"side": "LONG", ...}'`, `--start HH:MM` dhe `--trend up|down|none`.
 - **Kalibrimi:** çdo agjent kryesor jep pikë në shkallën e Final Decision Agent: 75+ = mbështet setup-in, 85+ =
   fort, 60 = neutral (p.sh. pa sweep). Kështu një setup që plotëson çdo kusht të ENTER NOW nuk bllokohet nga numri.

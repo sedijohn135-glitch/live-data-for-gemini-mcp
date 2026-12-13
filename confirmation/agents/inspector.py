@@ -1,0 +1,68 @@
+"""Agent 23 · Final Inspector: the controller at the end of the line. It checks the finished product (the decision
+and its Telegram message) against the raw live quote and the agents' own reports before it is boxed and sent; a
+defect sends it back to the Final Decision Agent for repair (WAIT with the reasons)."""
+from ..contract import CORE, MIN, NEVER, SEVERE, Spec, fmt, geo, report
+
+SPEC = Spec(
+    name="FinalInspectorAgent", key="inspector",
+    role="Inspects the finished decision and message before sending: complete, consistent with every report, still "
+         "true on the live quote. Sends a defective ENTER NOW back for repair; approves the rest.",
+    prompt="""You are the Final Inspector Agent, the controller after production. The Final Decision Agent decided and
+the Telegram Reporter wrote the message; before it leaves you check the product again, from the raw data and not from
+anyone's summary: the message has the score, the reasons, the risks, the plan and the manual-only reminder; the
+decision agrees with every agent's report (no hard block, no severe risk flag, enough core support, a real score);
+the live quote still allows the entry right now (the SL not touched, TP1 not reached, price not run away from the
+zone, the data fresh). A defect sends the product back for repair with the reason; when nothing needs repair you
+approve it and it is sent. You never decide the entry and you never write the message yourself.""",
+    inputs=("setup", "final", "message", "reports", "bid", "ask", "dataAgeMs"),
+    forbidden=NEVER + ("write or change the message", "approve a product with a defect"),
+    scoring="ENTER NOW is approved only when all hold: the message has 'Final score', 'Why confirmed', a ✅ reason, "
+            "'Risks', a ⚠️ note, 'SL: ', 'TP: ' and 'MANUAL MT5 ENTRY ONLY'; final score > 0 with reasons and risk "
+            "notes; no report with a hard block (but intake) or a severe flag; 3+ core agents support; the live price "
+            "beyond the SL, before TP1 and within 1R of the zone's near edge; closed M1 data under 3 min old. Any "
+            "other decision: its message must name the setup and end with 'Final status:'. A defect: FAIL (WAIT), the "
+            "Final Decision Agent repairs it; none: PASS (approved).",
+    output={"approved": "bool", "defects": "[str]", "checked": "int"},
+    recommendations=("NO_OPINION", "WAIT"),
+)
+LINES = ("Final score: ", "Why confirmed:", "✅ ", "Risks:", "⚠️ ", "SL: ", "TP: ", "MANUAL MT5 ENTRY ONLY")
+
+
+def run(ctx):
+    st, fin, msg, r = ctx["setup"], ctx["final"], ctx["message"], ctx["reports"]
+    dec, d, defects = fin["finalDecision"], st["digits"], []
+    checks = [("Setup ID: " + st["setupId"]) in msg, "Final status: " in msg]
+    defects += [x for ok, x in zip(checks, ("the message does not name the setup", "the message has no final status"))
+                if not ok]
+    if dec == "ENTER NOW":
+        g, bid, ask, age = geo(st), ctx["bid"], ctx["ask"], ctx["dataAgeMs"]
+        defects += [f"the message lacks '{x.strip()}'" for x in LINES if x not in msg]
+        if not (fin["finalScore"] > 0 and fin["mainReasons"] and fin["riskNotes"]):
+            defects.append("ENTER NOW without a score, reasons and risk notes")
+        blocks = [k for k, x in r.items() if x["hardBlock"] and k != "intake"]
+        severe = sorted({f for x in r.values() if x["status"] != "NOT_APPLICABLE" for f in x["riskFlags"]
+                         if f in SEVERE})
+        if blocks or severe:
+            defects.append("the decision disagrees with the reports: " + ", ".join(blocks + severe))
+        support = [k for k in CORE if r[k]["recommendation"] == "SUPPORT_ENTRY"]
+        if len(support) < 3:
+            defects.append(f"only {len(support)} core agents support")
+        if bid is None:
+            defects.append("no live quote to check the entry against")
+        else:
+            p = g.px(ask if g.s > 0 and ask else bid)
+            if g.px(bid if g.s > 0 or not ask else ask) <= g.sl:
+                defects.append(f"the live price is at the SL {fmt(st['stopLoss'], d)}")
+            if g.tps and p >= g.tps[0]:
+                defects.append(f"the live price already reached TP1 {fmt(st['takeProfits'][0], d)}")
+            elif (p - g.near) / g.risk > 1:
+                defects.append(f"the live price {fmt(g.px(p), d)} ran {(p - g.near) / g.risk:.1f}R away from the zone")
+        if age is None or age > 3 * MIN:
+            defects.append("the market data is stale (no closed M1 in 3 min)")
+    ok = not defects
+    return report(SPEC, "PASS" if ok else "FAIL", 100 if ok else 20, 95,
+                  evidence_for=["product approved"] if ok else [],
+                  evidence_against=defects, flags=[] if ok else ["PRODUCT_DEFECT"],
+                  summary=f"{dec}: approved" if ok else f"{dec}: sent back for repair: {defects[0]}",
+                  recommendation="NO_OPINION" if ok else "WAIT", approved=ok, defects=defects,
+                  checked=len(checks) + (len(LINES) + 6 if dec == "ENTER NOW" else 0))
