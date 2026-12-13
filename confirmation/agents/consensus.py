@@ -27,10 +27,53 @@ INVALIDATED; a high score with a weak RR is never an automatic ENTER NOW.""",
 )
 WEIGHTS = {"priceAction": 22, "marketStructure": 20, "liquidity": 20, "momentum": 13, "riskReward": 15, "session": 5,
            "zoneTouch": 5}
+PARTS = ("session", "news", "spread", "feed")  # one process each; together the old Session/News/Spread voice
+SPEC_VOICE = Spec(name="SessionNewsSpreadAgent", key="session", role="", prompt="", inputs=(), forbidden=(), scoring="")
+
+
+def voice(r):
+    """The old single Session/News/Spread report rebuilt exactly from its four parts (each a worker of its own):
+    score = 100 - the parts' penalties, at most 30 when one blocks; confidence = 80 + the news, spread and feed
+    confidence above 80; PASS >= 80, else CAUTION; NO_OPINION on PASS, else WAIT."""
+    s, n, sp, fd = (r[k] for k in PARTS)
+    parts = (s, n, sp, fd)
+    block = any(p["hardBlock"] for p in parts)
+    broken = any(p["status"] == "FAIL" for p in parts)  # a crashed part (AGENT_ERROR) cannot be judged
+    score = 100 - sum(p.get("penalty") or 0 for p in parts)
+    score = min(score, 30) if block else score
+    st = "BLOCK" if block else "FAIL" if broken else "PASS" if score >= 80 else "CAUTION"
+    ratio = sp.get("spreadRatio")
+    news = n.get("newsStatus") or "NO_DATA"
+    conf = 80 + sum(p["confidence"] - 80 for p in (n, sp, fd) if p["status"] != "NOT_APPLICABLE")
+    return report(SPEC_VOICE, st, score, conf,
+                  evidence_for=s["evidenceFor"] + n["evidenceFor"] + sp["evidenceFor"],
+                  evidence_against=fd["evidenceAgainst"] + s["evidenceAgainst"] + n["evidenceAgainst"]
+                  + sp["evidenceAgainst"], flags=[f for p in parts for f in p["riskFlags"]], hard_block=block,
+                  needs_more_data=any(p["needsMoreData"] for p in parts),
+                  summary=f"{s.get('session')}; news {news.lower().replace('_', ' ')}"
+                          + (f"; {sp['summary'].split(':')[0]}" if ratio else ""),
+                  recommendation="NO_OPINION" if st == "PASS" else "WAIT", session=s.get("session"),
+                  newsStatus=news, spreadRatio=ratio)
+
+
+def merged(r):
+    """The reports with the four parts folded back into the one 'session' voice, in its old place: what the
+    consensus weighs and the final desk's block rules read, so splitting the worker changed no decision."""
+    if not all(k in r for k in PARTS):
+        return r
+    out = {}
+    for k, x in r.items():
+        if k in PARTS:
+            if "session" not in out:
+                out["session"] = voice(r)
+        else:
+            out[k] = x
+    return out
 
 
 def run(ctx):
-    reports, qc = ctx["reports"], ctx["qc"]
+    raw, qc = ctx["reports"], ctx["qc"]
+    reports = merged(raw)
     live = {k: reports[k] for k in WEIGHTS if reports[k]["status"] != "NOT_APPLICABLE"}
     support = [k for k, r in live.items() if r["recommendation"] == "SUPPORT_ENTRY"]
     oppose = [k for k, r in live.items()
@@ -42,7 +85,9 @@ def run(ctx):
                       weightedScore=0, confidenceAdjustedScore=0, conflictLevel="LOW", supportingAgents=[],
                       opposingAgents=[], majorRisks=[], hardInvalidation=invalidated, rrWeak=False)
     weighted = sum(WEIGHTS[k] * r["score"] for k, r in live.items()) / sum(WEIGHTS[k] for k in live)
-    rel = qc["agentReliability"]
+    rel = dict(qc["agentReliability"])
+    if all(k in raw for k in PARTS):
+        rel["session"] = min(rel.get(k, 100) for k in PARTS)
     eff = {k: WEIGHTS[k] * max(r["confidence"], 1) * max(rel.get(k, 100), 1) for k, r in live.items()}
     adjusted = sum(eff[k] * live[k]["score"] for k in live) / sum(eff.values())
     core_s, core_o = [k for k in support if k in CORE], [k for k in oppose if k in CORE]

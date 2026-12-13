@@ -6,7 +6,7 @@ from ..contract import NEVER, Spec, body, fmt, hm, not_applicable, report, rng, 
 
 SPEC = Spec(
     name="MomentumVolatilityAgent", key="momentum",
-    role="Evaluates movement quality after the touch and the volatility regime.",
+    role="One process: evaluates movement after the touch (real impulse vs chop, drift or an extreme spike).",
     prompt="""You are the Momentum and Volatility Agent. Your responsibility is to evaluate movement quality after zone
 touch. You distinguish real impulse from noisy chop, weak drift, dangerous spike, and unstable volatility. You do not
 confirm final entry alone.

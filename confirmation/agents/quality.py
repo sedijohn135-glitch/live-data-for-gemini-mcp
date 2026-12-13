@@ -26,8 +26,9 @@ the Final Decision Agent answer WAIT.""",
 )
 OPINION = ("PASS", "FAIL", "BLOCK")
 ACK = {"news": ("NEWS_DATA_UNAVAILABLE",), "h4Up": ("H4_TREND_UNKNOWN",), "spreadBaseline": ("SPREAD_NOT_JUDGED",),
-       "spread": ("SPREAD_NOT_JUDGED",), "h1": ("HTF_DATA_LIMITED", "ADR_UNKNOWN", "HOURS_UNKNOWN"),
-       "h4": ("HTF_DATA_LIMITED",), "d1": ("HTF_DATA_LIMITED", "ADR_UNKNOWN"),
+       "spread": ("SPREAD_NOT_JUDGED",), "dataAgeMs": ("MARKET_STALE",),
+       "h1": ("HTF_DATA_LIMITED", "ADR_UNKNOWN", "HOURS_UNKNOWN"), "h4": ("HTF_DATA_LIMITED",),
+       "d1": ("HTF_DATA_LIMITED", "ADR_UNKNOWN"),
        "bid": ("ADR_UNKNOWN",)}  # an agent that flags the gap says so openly: not a hallucination
 
 
@@ -77,8 +78,9 @@ def run(ctx):
          "liquidity reclaimed, but the zone broke on M5"),
         (g["riskReward"].get("recommendation") == "SUPPORT_ENTRY"
          and g["zoneTouch"].get("touchQuality") == "MISSED_MOVE", "RR looks fine, but TP1 already traded")) if hit]
+    stale = "MARKET_STALE" in reports.get("feed", reports.get("session", {})).get("riskFlags", [])
     dq = 100 - 40 * (not avail.get("m1")) - 15 * (not avail.get("m5")) - 10 * (not avail.get("h4Up")) \
-        - 5 * (not avail.get("news")) - 30 * ("MARKET_STALE" in reports.get("session", {}).get("riskFlags", []))
+        - 5 * (not avail.get("news")) - 30 * stale
     dq -= 5 * sum(bool(reports.get(k, {}).get("needsMoreData")) for k in CORE
                   if reports.get(k, {}).get("status") != "NOT_APPLICABLE")
     critical = [i for i in issues if i[3]]
