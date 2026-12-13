@@ -21,6 +21,7 @@ class Config:
     money_per_r: float = 0.0      # CONFIRMATION_MONEY_PER_R: money per 1R, for the monthly report (0: R only)
     monthly_costs: float = 0.0    # CONFIRMATION_MONTHLY_COSTS: the month's costs (AI tools, Railway)
     smt_pairs: tuple = (("XAUUSD", "XAGUSD"), ("XAUUSD", "EURUSD"), ("BTCUSD", "ETHUSD"))  # CONFIRMATION_SMT_PAIRS
+    bench: tuple = ()             # CONFIRMATION_BENCH: workers the owner took out of the vote (e.g. htf,ltf)
 
 
 def _get(key):
@@ -82,4 +83,5 @@ def settings():
                   max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
                   max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),
                   money_per_r=_float("CONFIRMATION_MONEY_PER_R"), monthly_costs=_float("CONFIRMATION_MONTHLY_COSTS"),
-                  smt_pairs=_pairs("CONFIRMATION_SMT_PAIRS"))
+                  smt_pairs=_pairs("CONFIRMATION_SMT_PAIRS"),
+                  bench=tuple(x.strip() for x in _get("CONFIRMATION_BENCH").split(",") if x.strip()))

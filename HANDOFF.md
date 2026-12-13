@@ -134,11 +134,11 @@ Acceptance: every test passes unchanged, except the expected worker counts and n
   today, Tirana date → "⚠️ ROJA DITORE", never a block).
 
 ### Phase 4: Përgjegjësi (the supervisor)
-- Staff sheet `box["files"][worker]`: cases, right, wrong, warnings, status.
-  - Earned weight 1 ± up to 0.3 from the ledger accuracy, only after ≥30 cases.
-  - PROBATION: ×0.5 weight and half a vote. BENCHED: only via env `CONFIRMATION_BENCH` (comma list); out of the vote.
-  - Never benched (the walls): zoneTouch, priceAction, riskReward, invalidation, feed, news, spread.
-  - Wire the sheet into the consensus weights and the vote counts in final.
+- Staff sheet: DONE (`supervisor.sheet(box, cfg.bench)`, computed from `box["ledger"]` every step and passed to
+  `orchestrator.evaluate(..., staff)` as `data["staff"]`: earned weight 1 ± 0.3 after 30 cases, PROBATION under 45%
+  (weight ×0.5, half a vote), BENCHED via env `CONFIRMATION_BENCH`, the walls never; consensus multiplies its WEIGHTS,
+  final counts the core and board votes with it; /status lists the workers off weight 1 or not ACTIVE). Still to add:
+  the spot checks' warnings in the sheet.
 - Line stop: DONE (`agents/supervisor.py` `stuck` / `line`: a crashed worker or evaluation for ≥30 s → "⛔ LINJA U
   NDAL" once, then "✅ LINJA RINISI").
 - Spot checks, about every 5 min per active setup, one worker in rotation: re-run gives the same answer, status and
@@ -152,8 +152,9 @@ Acceptance: every test passes unchanged, except the expected worker counts and n
 - Gate costs: DONE (`final.GATE_KEYS`, output `failedKeys`; `supervisor.gate_costs` keeps `box["gates"][key] =
   [winners blocked, losers blocked]` for touched setups without an entry; shown in /status, /health and the monthly
   report).
-- Discipline: 3+ warnings in 7 days, or accuracy <45% after ≥30 cases → PROBATION automatically and a Telegram note;
-  still bad → a removal proposal in Telegram. The owner decides; benching = setting `CONFIRMATION_BENCH` on Railway.
+- Discipline: DONE for the accuracy (`supervisor.discipline`: PROBATION → "📋 PËRGJEGJËSI · … në PROVË" once; 30 cases
+  later still on probation → "🗳 … propozim: hiqe …" once; back above 45% → "✅ … doli nga prova"). Still to add with the
+  spot checks: 3+ warnings in 7 days → PROBATION.
 - Monthly report: DONE (`accountant.month_report`, sent once at the Tirana month change; production, results, R,
   money with the optional env `CONFIRMATION_MONEY_PER_R` and `CONFIRMATION_MONTHLY_COSTS`, the workers' record).
   After Phase 4, add each worker's earned weight, warnings and status to it, and the gate costs and proposals.

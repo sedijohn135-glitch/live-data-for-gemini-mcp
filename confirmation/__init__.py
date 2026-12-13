@@ -175,12 +175,17 @@ def step(box, snaps, cfg, now):
         box["outbox"].append([now, report])
         del box["outbox"][:-state.OUTBOX]
         changed = True
+    staff = supervisor.sheet(box, cfg.bench)
+    for note in supervisor.discipline(box, staff):  # probation, a removal proposal, back from probation
+        box["outbox"].append([now, note])
+        del box["outbox"][:-state.OUTBOX]
+        changed = True
     for rec in [r for r in box["records"].values() if r["state"] not in state.TERMINAL]:
         snap = snaps.get(rec["setup"]["pair"])
         if snap is None:
             continue
         try:
-            ev = orchestrator.evaluate(rec, snap, cfg, now)
+            ev = orchestrator.evaluate(rec, snap, cfg, now, staff)
             stuck.update(supervisor.stuck(ev))
             out = state.apply(box, rec, ev, now, cfg)
             if out and rec["state"] in state.TERMINAL:  # the decision ended the setup: what the agents follow now
@@ -309,6 +314,10 @@ def status_text(root):
     if box.get("gates"):
         lines.append("Gates that held touched setups back (winners/losers blocked): " + ", ".join(
             f"{k} {w}/{lo}" for k, (w, lo) in sorted(box["gates"].items(), key=lambda x: -x[1][0])))
+    odd = {k: f for k, f in supervisor.sheet(box, cfg.bench).items() if f["status"] != "ACTIVE" or f["weight"] != 1}
+    if odd:
+        lines.append("Staff sheet (earned weight, status, accuracy): " + ", ".join(
+            f"{k} ×{f['weight']:g} {f['status']} {f['accuracy']}%" for k, f in sorted(odd.items())))
     month = max({**box["monthly"], **box.get("made", {})}, default=None)
     if month:
         lines.append("Monthly report so far:\n" + accountant.month_report(box, month, cfg.money_per_r,

@@ -70,3 +70,47 @@ def post_mortem(rec, worked):
     circ = "RRETHANË: " + ", ".join(why["flags"]) if why["flags"] else None
     first, second = (circ, mach) if entered and circ else (mach, circ)
     return "\n".join(lines + ["Shkaku: " + first + (f"; edhe {second}" if second else "") + "."])
+
+
+WALLS = ("zoneTouch", "priceAction", "riskReward", "invalidation", "feed", "news", "spread")  # never on probation
+CASES = 30  # a worker's record counts only after this many cases
+
+
+def sheet(box, bench=()):
+    """The staff sheet from the ledger ({worker: [right, wrong]}) -> {worker: cases, right, wrong, accuracy, status,
+    weight, vote}. Earned weight: 1 until 30 cases, then 1 ± up to 0.3 (accuracy 75%+: 1.3; 25% or less: 0.7).
+    PROBATION (accuracy under 45% after 30 cases): weight ×0.5 and half a vote. BENCHED (only the owner, with
+    CONFIRMATION_BENCH): out of the vote and the weights. The walls are never on probation or benched."""
+    ledger, files = box.get("ledger") or {}, {}
+    for k in set(ledger) | set(bench):
+        right, wrong = ledger.get(k, [0, 0])
+        n = right + wrong
+        acc = right / n if n else 0.5
+        earned = 1.0 if n < CASES else 1 + 0.3 * max(-1.0, min(1.0, (acc - 0.5) / 0.25))
+        status = "ACTIVE" if k in WALLS else "BENCHED" if k in bench else \
+            "PROBATION" if n >= CASES and acc < 0.45 else "ACTIVE"
+        vote = {"ACTIVE": 1, "PROBATION": 0.5, "BENCHED": 0}[status]
+        files[k] = {"cases": n, "right": right, "wrong": wrong, "accuracy": round(100 * acc) if n else None,
+                    "status": status, "weight": round(earned * vote, 2), "vote": vote}
+    return files
+
+
+def discipline(box, files):
+    """A worker that falls on probation: one Telegram note; 30 cases later, still on probation: one removal proposal
+    (the owner decides: CONFIRMATION_BENCH on Railway); back above 45%: one note that it left probation."""
+    seen, out = box.setdefault("staffNotes", {}), []
+    for k, f in sorted(files.items()):
+        note = seen.get(k)
+        if f["status"] == "PROBATION" and note is None:
+            seen[k] = {"at": f["cases"], "proposed": False}
+            out.append(f"📋 PËRGJEGJËSI · {k} në PROVË\nSaktësia {f['accuracy']}% pas {f['cases']} rastesh (nën "
+                       "45%). Tani ka gjysmë vote dhe peshë ×0.5. Nëse nuk përmirësohet, do të propozoj ta heqësh.")
+        elif f["status"] == "PROBATION" and not note["proposed"] and f["cases"] - note["at"] >= CASES:
+            note["proposed"] = True
+            out.append(f"🗳 PËRGJEGJËSI · propozim: hiqe {k}\nEdhe pas {f['cases'] - note['at']} rastesh të tjera "
+                       f"saktësia është {f['accuracy']}%. Për ta hequr nga vota vendos CONFIRMATION_BENCH={k} në "
+                       "Railway. Vendimi është yti.")
+        elif f["status"] == "ACTIVE" and note is not None:
+            del seen[k]
+            out.append(f"✅ PËRGJEGJËSI · {k} doli nga prova: saktësia {f['accuracy']}% pas {f['cases']} rastesh.")
+    return out

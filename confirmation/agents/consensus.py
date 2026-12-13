@@ -13,7 +13,7 @@ a final analytical score and conflict profile.
 Weights: Price Action 22, Market Structure 20, Liquidity 20, Momentum 13, Risk/RR 15, Session/News/Spread 5, Zone Touch
 5. High conflict means no ENTER NOW; low data quality lowers the score; a hard invalidation makes the setup
 INVALIDATED; a high score with a weak RR is never an automatic ENTER NOW.""",
-    inputs=("reports", "qc"),
+    inputs=("reports", "qc", "staff"),
     forbidden=NEVER + ("format messages", "ignore or soften an invalidation"),
     scoring="weightedScore = weighted mean of the applicable agents' scores. confidenceAdjustedScore = the mean with "
             "each weight x confidence x reliability, minus conflict (MEDIUM 3, HIGH 10), minus half the data "
@@ -84,11 +84,13 @@ def run(ctx):
         return report(SPEC, "NOT_APPLICABLE", 0, 0, summary="nothing to weigh yet (zone not touched)",
                       weightedScore=0, confidenceAdjustedScore=0, conflictLevel="LOW", supportingAgents=[],
                       opposingAgents=[], majorRisks=[], hardInvalidation=invalidated, rrWeak=False)
-    weighted = sum(WEIGHTS[k] * r["score"] for k, r in live.items()) / sum(WEIGHTS[k] for k in live)
+    staff = ctx.get("staff") or {}
+    w = {k: WEIGHTS[k] * staff.get(k, {}).get("weight", 1) for k in live}  # the earned weights (1 until 30 cases)
+    weighted = sum(w[k] * r["score"] for k, r in live.items()) / sum(w.values())
     rel = dict(qc["agentReliability"])
     if all(k in raw for k in PARTS):
         rel["session"] = min(rel.get(k, 100) for k in PARTS)
-    eff = {k: WEIGHTS[k] * max(r["confidence"], 1) * max(rel.get(k, 100), 1) for k, r in live.items()}
+    eff = {k: w[k] * max(r["confidence"], 1) * max(rel.get(k, 100), 1) for k, r in live.items()}
     adjusted = sum(eff[k] * live[k]["score"] for k in live) / sum(eff.values())
     core_s, core_o = [k for k in support if k in CORE], [k for k in oppose if k in CORE]
     contra = qc["contradictions"]
