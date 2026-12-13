@@ -11,14 +11,17 @@ proof from the market (contract.follow_mode says what is followed):
 - outcome (a touched setup that ended without an entry): which came first in the next 24 h, TP1 or the SL.
 
 Every answer of the market pays the agents: box['ledger'][agent] = [right, wrong] from each agent's stance at the
-decision (rec['board']). begin() / advance() return actions for the caller: ('send', text) and ('derive', raw setup,
-text or None). Read-only like the rest: nothing here can touch an order or a position."""
-from old import FOLLOW, flip, trade_bar, trade_text
+decision (rec['board']), and goes to the scoreboard box['score'] (state.new_score): the win rate of the ENTER NOWs,
+the R of the closed trades, and the setups without an entry that would have won (missed) or lost (avoided).
+begin() / advance() return actions for the caller: ('send', text) and ('derive', raw setup, text or None).
+Read-only like the rest: nothing here can touch an order or a position."""
+from old import FOLLOW, flip, result, trade_bar, trade_text
 from v6 import stamp
 
 from .agents import false_confirm, manager, manipulation
 from .contract import DERIVED, MIN, fmt, follow_mode, geo
 from .orchestrator import View
+from .state import new_score
 
 HUNT_MS = 60 * MIN
 OUTCOME_MS = 24 * 60 * MIN
@@ -36,6 +39,7 @@ def pay(box, rec, worked):
     if rec.get("paid"):
         return
     rec["paid"] = True
+    box.setdefault("score", new_score())["entered" if rec.get("enterSent") else "skipped"][not worked] += 1
     for k, stance in (rec.get("board") or {}).items():
         if stance != "NEUTRAL":
             box.setdefault("ledger", {}).setdefault(k, [0, 0])[(stance == "SUPPORT") != worked] += 1
@@ -90,6 +94,9 @@ def trade(box, rec, snap, now):
                 pay(box, rec, e == "tp1")
         if tr["status"] != "open":
             break
+    if tr["status"] != "open":  # closed: SL, BE, the rest at TP1 (locked) or every TP (won)
+        sc = box.setdefault("score", new_score())
+        sc.update(r=round(sc["r"] + result(tr), 2), closed=sc["closed"] + 1)
     if tr["status"] == "sl" and not st["setupId"].endswith(DERIVED):
         acts[-1] = ("send", acts[-1][1] + "\n👁 Agjentët ndjekin 60 min nëse ishte stop hunt: me prova nga tregu live "
                                           "vjen setup i ri, pa to vjen 'nuk ia vlen më të ndiqet'.")
@@ -163,7 +170,9 @@ def hunt(box, rec, snap, now):
     if sl_taken and (rep["trapDetected"] or rep["dead"]):
         pay(box, rec, False)
     if rep["trapDetected"]:
-        rec["follow"], new = None, rep["newSetup"]
+        new = rep["newSetup"]  # the original setup still gets the market's answer (its TP1 or SL), without a message
+        rec["follow"] = None if sl_taken else {"mode": "outcome", "since": now, "until": now + OUTCOME_MS,
+                                               "seen": f["seen"], "quiet": True, "silent": True}
         raw = dict(st, setupId=st["setupId"] + "-SH", source="STOP_HUNT", zoneLow=new["zoneLow"],
                    zoneHigh=new["zoneHigh"], entry=new["entry"], stopLoss=new["stopLoss"], invalidation=new["stopLoss"],
                    momentumTrigger=None, timestamp=rep["sweepStart"], timeframe="M5", name="Stop hunt reclaim")
@@ -205,8 +214,8 @@ def outcome(box, rec, snap, now):
         return []
     rec["follow"] = None
     pay(box, rec, got[0] == "TP1")
-    if f["quiet"] and got[0] == "SL":
-        return []  # the agents called it dead and the market agreed: nothing more to say
+    if f.get("silent") or f["quiet"] and got[0] == "SL":
+        return []  # the agents called it dead and the market agreed, or the -SH setup speaks for it
     tp1, sl = fmt(st["takeProfits"][0], d), fmt(st["stopLoss"], d)
     what = f"TP1 {tp1} u arrit {stamp(got[1])}, para SL-së {sl}." if got[0] == "TP1" else \
         f"SL {sl} u prek {stamp(got[1])}, para TP1 {tp1}."

@@ -207,6 +207,10 @@ hyn manualisht në MT5 Mobile.
   - **Pas AVOID / EXPIRED pa hyrje** ndjekin 24 orë dhe të thonë 📊 çfarë erdhi e para, TP1 apo SL.
   - **Rroga e agjentëve:** çdo përgjigje e tregut shënohet te llogaria e secilit agjenti (qëndrimi në vendim kundrejt
     asaj që bëri tregu). `get_v6_status` e tregon.
+  - **Tabela e rezultateve (për testin e një muaji):** `get_v6_status` dhe `/health` tregojnë:
+    - sa ENTER NOW arritën TP1 para SL-së (win rate) dhe sa R dhanë trade-et e mbyllura;
+    - për setup-et e prekura pa hyrje, sa do kishin fituar (të humbura) dhe sa do kishin humbur (të shmangura).
+    Regjistri `confirmation.jsonl` rrotullohet pas 50 MB, që një muaj vendimesh të mbetet i plotë.
 - **Ndezja (Railway → Variables):** `CONFIRMATION_SYSTEM_ENABLED=true`. Pa të nuk ndryshon asgjë: v6 dërgon mesazhet e
   veta si më parë. Me `CONFIRMATION_MODE=live`, mesazhet e v6-ës (ZONA U PREK / HYR TANI) heshtin, sepse HYR TANI me
   një rregull të vetëm do ta anashkalonte vendimin e agjentëve. Me `simulation`, sistemi analizon njësoj, por mesazhet
