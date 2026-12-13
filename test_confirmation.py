@@ -760,6 +760,88 @@ def check_supervisor():
     assert len(set(final.GATE_KEYS)) == 17
 
 
+def check_facts_and_manipulation():
+    """Shared facts bus: only workers with 'facts' in SPEC.inputs read them; intermarket runs before manipulation;
+    each shared proof (+5 HTF, +5 structure shift, +10 SMT, news +-15 min confidence -10) keeps the contract."""
+    from confirmation.agents import SPECIALISTS, intermarket, manipulation
+    from confirmation.market import snapshot
+    assert SPECIALISTS.index(intermarket) < SPECIALISTS.index(manipulation)
+    assert "facts" in manipulation.SPEC.inputs and not hasattr(manipulation, "pools")
+    with contextlib.suppress(KeyError):
+        View({"facts": {"x": 1}}, price_action.SPEC.inputs)["facts"]
+        raise AssertionError("worker without 'facts' in SPEC.inputs read facts")
+    t0 = DAY2(15, 0)
+    st = intake.run({"raw": dict(RAW, timestamp=t0 - 30 * MIN), "now": t0, "maxAgeMin": 240})["setup"]
+    g, touch = geo(st), {"touched": True, "visitStart": t0}
+    # Slow reclaim after 12 M1 candles: base 55 + 10 = 65 (CAUTION) when liquidity facts report the 2003.5 pool
+    seq = ([(2004.2, 2004.5, 2002.0, 2002.6)] + [(2002.6, 2003.0, 2002.4, 2002.8)] * 11
+           + [(2002.8, 2004.8, 2002.7, 2004.5)])
+    m1 = bars(t0 - 20 * MIN, DRIFT) + bars(t0, seq)
+    pool_f = {"liquidity": {"pools": [{"price": 2003.5, "tf": "M1", "members": 1}]}}
+    no_f = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [], "facts": {}})
+    base = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [], "facts": pool_f})
+    assert (no_f["score"], no_f["sweptLevel"]) == (55, None) and (base["score"], base["sweptLevel"]) == (65, 2003.5)
+    assert not validate(base, manipulation.SPEC)
+    # Proof 1: HTF level swept +5 (65 -> 70)
+    with_htf = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [],
+                                 "facts": {**pool_f, "htf": {"levels": [{"price": 2003.0, "label": "PDL"}]}}})
+    assert with_htf["score"] == 70 and any("HTF liquidity swept" in x for x in with_htf["evidenceFor"]), with_htf
+    # Proof 2: Structure shift (CHoCH) after the sweep +5 (65 -> 70; before the sweep -> 65; with HTF -> 75 PASS)
+    with_st = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [],
+                                "facts": {**pool_f, "marketStructure": {"chochConfirmed": True, "chochLevel": 2004.2,
+                                                                        "chochTime": t0 + 12 * MIN}}})
+    before_st = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [],
+                                  "facts": {**pool_f, "marketStructure": {"chochConfirmed": True, "chochLevel": 2004.2,
+                                                                          "chochTime": t0 - 5 * MIN}}})
+    assert with_st["score"] == 70 and before_st["score"] == 65, (with_st, before_st)
+    both = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [],
+                             "facts": {**pool_f, "htf": {"sweptLevels": [2003.0]},
+                                       "marketStructure": {"chochConfirmed": True, "chochLevel": 2004.2,
+                                                           "chochTime": t0 + 12 * MIN}}})
+    assert (both["score"], both["status"], both["recommendation"]) == (75, "PASS", "SUPPORT_ENTRY"), both
+    # Proof 3: SMT divergence +10 (65 -> 75 PASS); and all 3 proofs without a local pool: 55 + 5 + 5 + 10 = 75 PASS
+    with_smt = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [],
+                                 "facts": {**pool_f, "intermarket": {"smt": "IN_FAVOUR", "divergences": ["XAGUSD"]}}})
+    assert (with_smt["score"], with_smt["status"]) == (75, "PASS") and "XAGUSD" in " ".join(with_smt["evidenceFor"])
+    triple = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [],
+                               "facts": {"htf": {"sweptLevels": [2003.0]},
+                                         "marketStructure": {"chochConfirmed": True, "chochLevel": 2004.2,
+                                                             "chochTime": t0 + 12 * MIN},
+                                         "intermarket": {"smt": "IN_FAVOUR", "divergences": ["XAGUSD"]}}})
+    assert (triple["score"], triple["status"], triple["manipulation"]) == (75, "PASS", "IN_FAVOUR"), triple
+    # Proof 4: News within +-15 min of the sweep -> NEWS_NEAR_SWEEP note and confidence -10 (75 -> 65)
+    near_n = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [],
+                               "facts": {**pool_f, "news": {"events": [{"ms": t0 + 10 * MIN, "title": "CPI"}]}}})
+    far_n = manipulation.run({"setup": st, "geo": g, "touch": touch, "m1": m1, "m5": [],
+                              "facts": {**pool_f, "news": {"events": [{"ms": t0 + 25 * MIN, "title": "CPI"}]}}})
+    assert near_n["confidence"] == 65 and "NEWS_NEAR_SWEEP" in near_n["riskFlags"] and far_n["confidence"] == 75
+    assert any("CPI" in x for x in near_n["evidenceAgainst"]), near_n
+    # End-to-end orchestrator facts bus (BUY and mirrored SELL, with SMT twin): real prices in facts
+    for mirror in (False, True):
+        tb = textbook(mirror)
+        now = DAY2(15, 22)
+        closed = [b for b in tb if b[0] + MIN <= now]
+        m5 = [b for b in group(closed, 5) if b[0] + 5 * MIN <= now]
+        h1 = [b for b in group(closed, 60) if b[0] + 60 * MIN <= now]
+        twin = [(b[0], 50.0, 50.2, 50.0, 50.1, 10.0) for b in closed]
+        box = {}
+        state.ensure_state({"confirm": box})
+        raw = dict(RAW, direction="SELL" if mirror else "BUY",
+                   zoneLow=1996 if mirror else 2000, zoneHigh=2000 if mirror else 2004,
+                   entry=1998 if mirror else 2002, stopLoss=2008 if mirror else 1992,
+                   takeProfits=[1975, 1955] if mirror else [2025, 2045],
+                   invalidation=2008 if mirror else 1992, timestamp=DAY2(14, 45))
+        rec, _ = confirmation.register(box, raw, DAY2(14, 45), CFG)
+        snap = snapshot("XAUUSD", now, 2, closed[-1][4], closed[-1][4] + 0.25, closed, m5, not mirror,
+                        [{"ms": now + 90 * MIN, "title": "FOMC"}], [0.25] * 30, h1, {"XAGUSD": twin})
+        ev = orchestrator.evaluate(rec, snap, CFG, now)
+        f = ev["facts"]
+        assert {"liquidity", "news", "momentum", "marketStructure", "intermarket", "manipulation"} <= set(f), f
+        assert all(p["price"] > 0 for p in f["liquidity"]["pools"]), f["liquidity"]
+        assert f["intermarket"] == {"smt": "IN_FAVOUR", "divergences": ["XAGUSD"]}, f["intermarket"]
+        assert any("XAGUSD" in x for x in ev["reports"]["manipulation"]["evidenceFor"]), ev["reports"]["manipulation"]
+
+
 def main():
     check_specs()
     check_intake_and_view()
@@ -780,6 +862,7 @@ def main():
     check_daily_guard()
     check_month_report()
     check_supervisor()
+    check_facts_and_manipulation()
     print("confirmation checks passed")
 
 

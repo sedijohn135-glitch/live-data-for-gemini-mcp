@@ -30,22 +30,26 @@ def run(ctx):
     if not usd(sym):
         return report(SPEC, "NOT_APPLICABLE", 100, 80,
                       evidence_for=["news: the calendar covers USD events only, not this symbol"],
-                      summary="news not applicable", newsStatus="NOT_APPLICABLE", penalty=0)
+                      summary="news not applicable", newsStatus="NOT_APPLICABLE", penalty=0,
+                      facts={"status": "NOT_APPLICABLE", "events": []})
     news = ctx["news"]
     if news is None:
         return report(SPEC, "PASS", 100, 80, evidence_against=["news: no calendar data, not checked"],
-                      flags=["NEWS_DATA_UNAVAILABLE"], summary="news no data", newsStatus="NO_DATA", penalty=0)
-    near = [e for e in news if abs(e["ms"] - now) <= 30 * MIN]
-    soon = [e for e in news if 30 * MIN < e["ms"] - now <= 90 * MIN]
+                      flags=["NEWS_DATA_UNAVAILABLE"], summary="news no data", newsStatus="NO_DATA", penalty=0,
+                      facts={"status": "NO_DATA", "events": []})
+    events = [{"ms": e["ms"], "title": e["title"]} for e in news]
+    near = [e for e in events if abs(e["ms"] - now) <= 30 * MIN]
+    soon = [e for e in events if 30 * MIN < e["ms"] - now <= 90 * MIN]
     if near:
         return report(SPEC, "BLOCK", 30, 90, evidence_against=[f"high-impact USD news within 30 min: "
                                                                f"{near[0]['title']}"],
                       flags=["HIGH_IMPACT_NEWS"], hard_block=True, summary="news blocked", recommendation="WAIT",
-                      newsStatus="BLOCKED", penalty=0)
+                      newsStatus="BLOCKED", penalty=0, facts={"status": "BLOCKED", "events": events})
     if soon:
         return report(SPEC, "CAUTION", 75, 90, evidence_against=[f"high-impact USD news in "
                                                                  f"{(soon[0]['ms'] - now) // MIN} min: "
                                                                  f"{soon[0]['title']}"],
-                      flags=["NEWS_SOON"], summary="news soon", recommendation="WAIT", newsStatus="SOON", penalty=25)
+                      flags=["NEWS_SOON"], summary="news soon", recommendation="WAIT", newsStatus="SOON", penalty=25,
+                      facts={"status": "SOON", "events": events})
     return report(SPEC, "PASS", 100, 90, evidence_for=["no high-impact USD news within 90 min"], summary="news clear",
-                  newsStatus="CLEAR", penalty=0)
+                  newsStatus="CLEAR", penalty=0, facts={"status": "CLEAR", "events": events})

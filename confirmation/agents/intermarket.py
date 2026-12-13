@@ -32,7 +32,8 @@ def low(bars, start, end):
 def run(ctx):
     t, m1, partners = ctx["touch"], ctx["m1"], ctx["partners"] or {}
     if not t["touched"]:
-        return not_applicable(SPEC, "zone not touched yet", smt="NONE", divergences=[])
+        return not_applicable(SPEC, "zone not touched yet", smt="NONE", divergences=[],
+                              facts={"smt": "NONE", "divergences": []})
     start = t.get("visitStart") or t["touchTime"]
     end = m1[-1][0] + MIN if m1 else start
     ref, new = low(m1, start - REF, start), low(m1, start, end)
@@ -40,14 +41,16 @@ def run(ctx):
     twins = {p: x for p, x in twins.items() if None not in x}
     if ref is None or new is None or not twins:
         return report(SPEC, "NOT_APPLICABLE", 0, 0, needs_more_data=True, smt="NO_DATA", divergences=[],
-                      summary="no twin-market candles for the SMT check")
+                      summary="no twin-market candles for the SMT check", facts={"smt": "NO_DATA", "divergences": []})
     if new >= ref:
         return report(SPEC, "CAUTION", 50, 60, smt="NONE", divergences=[],
-                      summary="the visit made no new extreme beyond the hour before: no SMT to read")
+                      summary="the visit made no new extreme beyond the hour before: no SMT to read",
+                      facts={"smt": "NONE", "divergences": []})
     div = sorted(p for p, (r, n) in twins.items() if n >= r)
     if not div:
         return report(SPEC, "CAUTION", 50, 65, smt="NONE", divergences=[],
-                      summary=f"{', '.join(sorted(twins))} made the new extreme too: no SMT divergence")
+                      summary=f"{', '.join(sorted(twins))} made the new extreme too: no SMT divergence",
+                      facts={"smt": "NONE", "divergences": []})
     why = f"SMT divergence: the visit's new extreme was not confirmed by {', '.join(div)}"
     return report(SPEC, "PASS", 80, 70, evidence_for=[why], summary=why, recommendation="SUPPORT_ENTRY",
-                  smt="IN_FAVOUR", divergences=div)
+                  smt="IN_FAVOUR", divergences=div, facts={"smt": "IN_FAVOUR", "divergences": list(div)})

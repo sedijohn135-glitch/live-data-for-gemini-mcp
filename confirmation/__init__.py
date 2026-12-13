@@ -28,8 +28,8 @@ log = logging.getLogger("confirmation")
 LAST = {}  # setupId -> the latest evaluation's verdicts, in memory, for the status view
 JOURNAL = state.Journal(None)  # run() points it at DATA_DIR/confirmation.jsonl
 AGENT_KEYS = ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum", "riskReward", "invalidation",
-              "session", "news", "spread", "feed", "manipulation", "patterns", "htf", "historian", "ltf",
-              "falseConfirm", "volatility")
+              "session", "news", "spread", "feed", "intermarket", "manipulation", "patterns", "htf", "historian",
+              "ltf", "falseConfirm", "volatility")
 
 
 def ensure_state(root):

@@ -46,7 +46,7 @@ def run(ctx):
     t, g, m1, m5 = ctx["touch"], ctx["geo"], ctx["m1"], ctx["m5"]
     if not t["touched"]:
         return not_applicable(SPEC, "zone not touched yet", structureBias="UNCLEAR", chochLevel=None,
-                              h4Trend="UNKNOWN")
+                              h4Trend="UNKNOWN", facts={})
     d = ctx["setup"]["digits"]
     s1 = choch(m1, since(m1, t["visitStart"]))
     s5 = choch(m5, since(m5, t["visitStart"] // (5 * MIN) * (5 * MIN)))
@@ -92,7 +92,8 @@ def run(ctx):
         score -= 35
         ev_against.append("M5 closed through the zone: structure broke against the setup")
         flags.append("ZONE_BROKEN")
-    shift = s1["at"] is not None or s5["at"] is not None or hl is not None
+    choch_ok = s1["at"] is not None or s5["at"] is not None
+    shift = choch_ok or hl is not None
     if broke or score < 45:
         bias = "AGAINST_SETUP"
     elif shift and score >= 75:
@@ -104,8 +105,15 @@ def run(ctx):
     status = {"SUPPORTS_SETUP": "PASS", "AGAINST_SETUP": "BLOCK" if broke else "FAIL"}.get(bias, "CAUTION")
     few = len(m1) - since(m1, t["visitStart"]) < 5
     conf = 70 + 10 * (len(m5) > since(m5, t["visitStart"])) + 5 * (trend != "UNKNOWN") - 20 * few
+    ch_px = (g.px(s1["level"]) if s1["at"] is not None else g.px(s5["level"]) if s5["at"] is not None
+             else None if s1["level"] is None else g.px(s1["level"]))
+    ch_t = m1[s1["at"]][0] if s1["at"] is not None else (m5[s5["at"]][0] if s5["at"] is not None else None)
+    hl_px, hl_t = (None, None) if hl is None else (g.px(m1[hl][3]), m1[hl][0])
     return report(SPEC, status, score, conf, evidence_for=ev_for, evidence_against=ev_against, flags=flags,
                   hard_block=status == "BLOCK", needs_more_data=few,
                   summary=f"{bias.lower().replace('_', ' ')}; H4 {trend.lower()}",
                   recommendation={"PASS": "SUPPORT_ENTRY", "CAUTION": "WAIT"}.get(status, "AVOID"),
-                  structureBias=bias, chochLevel=None if s1["level"] is None else g.px(s1["level"]), h4Trend=trend)
+                  structureBias=bias, chochLevel=None if s1["level"] is None else g.px(s1["level"]), h4Trend=trend,
+                  facts={"structureBias": bias, "shifted": shift, "shiftTime": ch_t if ch_t is not None else hl_t,
+                         "chochConfirmed": choch_ok, "chochLevel": ch_px, "chochTime": ch_t, "higherLow": hl_px,
+                         "h4Trend": trend})
