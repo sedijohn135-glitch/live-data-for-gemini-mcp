@@ -1,0 +1,201 @@
+"""Multi-Agent Confirmation (quality first) for MULTISNIPER07 v6.0 setups.
+
+13 deterministic agents (confirmation/agents/) judge each Master V6 scenario on live IC Markets data every
+CONFIRMATION_AGENT_INTERVAL_MS, and the Final Decision Agent alone decides: ENTER NOW, WAIT, AVOID, INVALIDATED,
+CANCELLED, EXPIRED or MISSED_MOVE. Telegram is the bridge: the human reads the message and, only if they decide to,
+enters manually in MT5 Mobile. The system never trades: no order, no execution, no position change, no MT5 / cTrader
+execution (there is no broker code in this package at all).
+
+main.py calls ensure_state at start, on_register after watch_v6, on_clear after clear_v6, muted() around v6's own
+Telegram, run(deps) as a background task, and status_text / health for the read-only views."""
+import asyncio
+import logging
+
+from old import flush
+
+from . import orchestrator, state
+from .agents import intake
+from .config import settings
+from .market import Market
+from .orchestrator import View
+
+log = logging.getLogger("confirmation")
+LAST = {}  # setupId -> the latest evaluation's verdicts, in memory, for the status view
+JOURNAL = state.Journal(None)  # run() points it at DATA_DIR/confirmation.jsonl
+AGENT_KEYS = ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum", "riskReward", "invalidation",
+              "session")
+
+
+def ensure_state(root):
+    return state.ensure_state(root)
+
+
+def from_v6(symbol, watch, sc):
+    """A v6 scenario (as v6.register stores it) -> the raw setup the Setup Intake Agent checks."""
+    return {"setupId": f"{watch['id']}:{sc['slot']}", "source": "MASTER_V6", "pair": symbol, "direction": sc["side"],
+            "zoneLow": sc["zone"][0], "zoneHigh": sc["zone"][1], "entry": sc["entry"], "stopLoss": sc["sl"],
+            "takeProfits": list(sc["tps"]), "invalidation": sc["inv"], "momentumTrigger": sc["trigger"],
+            "timestamp": watch["created"], "timeframe": "H1", "digits": watch["digits"], "name": sc.get("name", "")}
+
+
+def register(box, raw, now, cfg):
+    """The Setup Intake Agent's check; a valid setup becomes a record waiting for its zone.
+    -> (record or None, report)."""
+    rep = intake.run(View({"raw": raw, "now": now, "maxAgeMin": cfg.max_age_min}, intake.SPEC.inputs))
+    JOURNAL.write("intake", setupId=raw.get("setupId"), status=rep["status"], summary=rep["summary"])
+    if rep["rejected"]:
+        return None, rep
+    rec = state.new_record(rep, now)
+    box["records"][rec["id"]] = rec
+    return rec, rep
+
+
+def _cancel(box, rec, reason, now):
+    fin, text = orchestrator.cancel_message(rec, reason)
+    if state.cancel(box, rec, reason, now, fin, text):
+        JOURNAL.write("cancelled", setupId=rec["id"], reason=reason)
+        return True
+    return False
+
+
+def on_register(root, symbol, watch, now):
+    """After watch_v6: the symbol's scenarios replace its earlier ones in the confirmation. -> text for the AI."""
+    cfg = settings()
+    if not cfg.enabled:
+        return ""
+    box = ensure_state(root)
+    for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol]:
+        _cancel(box, rec, "replaced by a new Master V6 analysis", now)
+    lines = [f"\nMulti-agent confirmation ({cfg.mode}): 13 agents confirm each scenario on live data; Telegram says "
+             "ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places no order)."
+             + (" v6's own Telegram messages are off while it runs live." if cfg.mode == "live" else "")]
+    for sc in watch["scenarios"]:
+        rec, rep = register(box, from_v6(symbol, watch, sc), now, cfg)
+        lines.append(f"- {sc['slot']} {sc['side']}: " + (f"{rec['state']} (intake {rep['summary']})" if rec
+                                                         else f"REJECTED by the intake agent: {rep['summary']}"))
+    return "\n".join(lines)
+
+
+def on_clear(root, symbol, now):
+    """After clear_v6: the symbol's setups are cancelled. -> text for the AI."""
+    if not settings().enabled:
+        return ""
+    box = ensure_state(root)
+    n = sum(_cancel(box, r, "cleared with clear_v6", now) for r in list(box["records"].values())
+            if r["setup"]["pair"] == symbol)
+    return f" Multi-agent confirmation: {n} setup(s) cancelled." if n else ""
+
+
+def muted(send):
+    """v6's own Telegram while this system runs live: its single-rule HYR TANI would bypass the multi-agent decision
+    (no single agent may decide an entry). In simulation mode v6 keeps sending, as before."""
+    cfg = settings()
+    if not (cfg.enabled and cfg.mode == "live"):
+        return send
+
+    async def off(text):
+        log.info("v6 message kept off Telegram (multi-agent confirmation is live): %s", text.splitlines()[0])
+        return True
+    return off
+
+
+def step(box, snaps, cfg, now):
+    """One evaluation of every active setup whose symbol has a snapshot (the live loop and the simulation).
+    -> True when the stored state changed."""
+    changed = False
+    for rec in [r for r in box["records"].values() if r["state"] not in state.TERMINAL]:
+        snap = snaps.get(rec["setup"]["pair"])
+        if snap is None:
+            continue
+        try:
+            ev = orchestrator.evaluate(rec, snap, cfg, now)
+            out = state.apply(box, rec, ev, now, cfg)
+        except Exception:
+            log.exception("confirmation %s", rec["id"])
+            continue
+        fin = ev["final"]
+        LAST[rec["id"]] = {"t": now, "verdicts": state.verdicts(ev), "failed": fin["failedGates"]}
+        if out:
+            changed = True
+            JOURNAL.write("decision", setupId=rec["id"], **out, reasons=fin["mainReasons"], failed=fin["failedGates"],
+                          agents=state.verdicts(ev), message=ev["message"] if out["notified"] else None)
+    return state.prune(box, now) or changed
+
+
+async def send_loop(deps, cfg, box):
+    """The outbox, oldest first, every 2 s; Telegram failures are retried and a late message says how late
+    (old.flush). Simulation mode: messages only go to the log."""
+    async def logged(text):
+        log.info("[simulation mode] not sent to Telegram:\n%s", text)
+        JOURNAL.write("message", mode="simulation", text=text)
+        return True
+    send = deps.telegram if cfg.mode == "live" else logged
+    while True:
+        await asyncio.sleep(2)
+        if box["outbox"]:
+            try:
+                await flush(box, deps.now(), send, deps.save)
+            except Exception:
+                log.exception("confirmation telegram")
+
+
+async def run(deps):
+    """The background task: every CONFIRMATION_AGENT_INTERVAL_MS, a snapshot per symbol and an evaluation per active
+    setup. deps: state, save, quote, history, trend, news, telegram, ready, now, log_path."""
+    global JOURNAL
+    cfg = settings()
+    if not cfg.enabled:
+        log.info("multi-agent confirmation off (CONFIRMATION_SYSTEM_ENABLED is not true)")
+        return
+    JOURNAL = state.Journal(deps.log_path)
+    box = ensure_state(deps.state)
+    market = Market(deps, cfg.max_age_min)
+    log.info("multi-agent confirmation on: %s mode, ENTER >= %d, WAIT >= %d, confidence >= %d, conflict <= %s, "
+             "every %d ms, setups expire after %d min", cfg.mode, cfg.enter_score, cfg.wait_score,
+             cfg.min_confidence, cfg.max_conflict, cfg.interval_ms, cfg.max_age_min)
+    sender = asyncio.create_task(send_loop(deps, cfg, box))
+    try:
+        while True:
+            await asyncio.sleep(cfg.interval_ms / 1000)
+            if not deps.ready():
+                continue
+            try:
+                now = deps.now()
+                active = {r["setup"]["pair"] for r in box["records"].values() if r["state"] not in state.TERMINAL}
+                snaps = {s: await market.snapshot(s, now) for s in sorted(active)}
+                if step(box, snaps, cfg, now):
+                    deps.save()
+            except Exception:
+                log.exception("confirmation tick")
+    finally:
+        sender.cancel()
+
+
+def status_text(root):
+    """Read-only: every setup, its state and decision, and each agent's verdict now."""
+    cfg = settings()
+    if not cfg.enabled:
+        return ""
+    box = ensure_state(root)
+    lines = [f"Multi-agent confirmation ({cfg.mode}; ENTER >= {cfg.enter_score}, WAIT >= {cfg.wait_score}, "
+             f"confidence >= {cfg.min_confidence}):"]
+    for rec in box["records"].values():
+        st, d = rec["setup"], rec["setup"]["digits"]
+        line = f"- {rec['id']} {st['direction']} zone {st['zoneLow']:.{d}f}-{st['zoneHigh']:.{d}f}: {rec['state']}"
+        if rec["decision"]:
+            line += f" · {rec['decision']} · score {rec['score']} · confidence {rec['confidence']}"
+        last = LAST.get(rec["id"])
+        if last and rec["state"] not in state.TERMINAL:
+            line += " · " + ", ".join(f"{k} {v[0]} {v[1]}" for k, v in last["verdicts"].items() if k in AGENT_KEYS)
+            if last["failed"]:
+                line += " · missing: " + "; ".join(last["failed"][:3])
+        lines.append(line)
+    return "\n".join(lines if len(lines) > 1 else lines + ["- no setups"])
+
+
+def health(root):
+    cfg = settings()
+    box = ensure_state(root)
+    return {"enabled": cfg.enabled, "mode": cfg.mode, "outbox": len(box["outbox"]),
+            "active": sum(r["state"] not in state.TERMINAL for r in box["records"].values()),
+            "finished": sum(r["state"] in state.TERMINAL for r in box["records"].values())}
