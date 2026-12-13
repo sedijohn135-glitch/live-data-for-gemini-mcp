@@ -69,6 +69,14 @@ def pay(box, rec, worked, now=None):
             box.setdefault("ledger", {}).setdefault(k, [0, 0])[(stance == "SUPPORT") != worked] += 1
 
 
+def daily_guard(box, now):
+    """The daily guard: 2+ ENTER NOW lost today (Tirana date) -> a risk note for the next ENTER NOW. Never a block."""
+    lost = ((box.get("daily") or {}).get(day_key(now)) or new_score())["entered"][1]
+    if lost < 2:
+        return ""
+    return f"\n\n⚠️ ROJA DITORE: sot kanë humbur {lost} ENTER NOW. Kujdes me rrezikun; vendimi është yti."
+
+
 def close_trade(box, r_val, now):
     """A followed trade closed: add its realised R to the all-time, daily and monthly books."""
     for sc in _books(box, now):
