@@ -45,7 +45,8 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "board": "{agent: SUPPORT | AGAINST | NEUTRAL}: every agent's stance, for the ledger"},
     recommendations=("SUPPORT_ENTRY", "WAIT", "AVOID", "INVALIDATE"),
 )
-BOARD = ("manipulation", "patterns", "htf", "historian", "ltf", "falseConfirm", "volatility")  # by weight of proof
+BOARD = ("manipulation", "intermarket", "patterns", "htf", "historian", "ltf", "falseConfirm",  # by weight of proof
+         "volatility")
 CRITICAL = ("priceAction", "marketStructure", "riskReward")  # "all critical agents agree" in the 75-84 band
 MISSED_R = 2.0  # beyond 1R: no ENTER (too far), a pullback may still come; at 2R (or TP1 traded) the move is gone
 CHECK = {"NEWS_DATA_UNAVAILABLE": "News calendar unavailable: check high-impact USD news yourself before entering.",

@@ -12,20 +12,23 @@ from .contract import MIN
 log = logging.getLogger("confirmation")
 
 
-def snapshot(symbol, now, digits, bid, ask, m1, m5, h4_up, news, spreads=(), h1=()):
+def snapshot(symbol, now, digits, bid, ask, m1, m5, h4_up, news, spreads=(), h1=(), partners=None):
     """The one market dict every evaluation reads (the simulation builds it the same way). m1 / m5 / h1: closed
     candles, oldest first (H4 and D1 are built from H1 as on the MT5 charts); news: [{'ms', 'title'}] or None when the
-    calendar is unavailable."""
+    calendar is unavailable; partners: {twin symbol: its closed M1} for the SMT check."""
     return {"symbol": symbol, "now": now, "digits": digits, "bid": bid, "ask": ask,
             "spread": ask - bid if bid and ask else None, "m1": m1, "m5": m5, "h1": list(h1), "h4Up": h4_up,
             "news": news,
             "spreadBaseline": median(spreads) if len(spreads) >= 30 else None,
-            "dataAgeMs": now - (m1[-1][0] + MIN) if m1 else None}
+            "dataAgeMs": now - (m1[-1][0] + MIN) if m1 else None, "partners": partners or {}}
 
 
 class Market:
-    def __init__(self, deps, max_age_min):
+    def __init__(self, deps, max_age_min, smt_pairs=()):
         self.deps = deps
+        self.twins = {}
+        for sym, twin in smt_pairs:
+            self.twins.setdefault(sym, []).append(twin)
         self.count = min(2000, max_age_min + 150)  # M1 back to the registration, plus context
         self.cache = {}
 
@@ -60,4 +63,19 @@ class Market:
             log.warning("confirmation market data %s (attempt %d, retry in %ds): %s", symbol, c["fails"],
                         (c["retry"] - now) // 1000, e)
             return None
-        return snapshot(symbol, now, digits, bid, ask, c["m1"], c["m5"], c["h4"], c["news"], c["spreads"], c["h1"])
+        partners = {p: await self.twin_m1(p, now) for p in self.twins.get(symbol, ())}
+        return snapshot(symbol, now, digits, bid, ask, c["m1"], c["m5"], c["h4"], c["news"], c["spreads"], c["h1"],
+                        partners)
+
+    async def twin_m1(self, twin, now):
+        """An SMT twin's closed M1, refreshed once a minute; on a failure the last candles stay (the Intermarket
+        Agent then finds no fresh visit candles and needs data)."""
+        c = self.cache.setdefault("smt:" + twin, {"m1": [], "at": 0})
+        if (not c["m1"] or c["m1"][-1][0] < now // MIN * MIN - MIN) and now - c["at"] >= MIN:  # at most once a minute
+            c["at"] = now
+            try:
+                _, bid, _ = await self.deps.quote(twin)
+                c["m1"] = [b for b in await self.deps.history(twin, "M1", self.count, bid, now) if b[0] + MIN <= now]
+            except Exception as e:
+                log.warning("confirmation SMT twin %s: %s", twin, e)
+        return c["m1"]

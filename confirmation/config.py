@@ -20,6 +20,7 @@ class Config:
     max_age_min: int = 240
     money_per_r: float = 0.0      # CONFIRMATION_MONEY_PER_R: money per 1R, for the monthly report (0: R only)
     monthly_costs: float = 0.0    # CONFIRMATION_MONTHLY_COSTS: the month's costs (AI tools, Railway)
+    smt_pairs: tuple = (("XAUUSD", "XAGUSD"), ("XAUUSD", "EURUSD"), ("BTCUSD", "ETHUSD"))  # CONFIRMATION_SMT_PAIRS
 
 
 def _get(key):
@@ -48,6 +49,19 @@ def _float(key):
         return 0.0
 
 
+def _pairs(key):
+    """SYMBOL:TWIN,SYMBOL:TWIN (a symbol may have several twins); off: no SMT check; wrong or empty: the default."""
+    raw = _get(key)
+    if raw.lower() in ("off", "none", "0"):
+        return ()
+    pairs = tuple(tuple(s.strip().upper() for s in x.split(":")) for x in raw.split(",") if x.strip())
+    if pairs and all(len(p) == 2 and all(p) for p in pairs):
+        return pairs
+    if raw:
+        log.warning("%s=%r: write SYMBOL:TWIN,SYMBOL:TWIN; using the default", key, raw)
+    return Config.smt_pairs
+
+
 @functools.cache
 def settings():
     mode = _get("CONFIRMATION_MODE").lower() or "live"
@@ -67,4 +81,5 @@ def settings():
                   enter_score=enter, wait_score=wait, min_confidence=_int("CONFIRMATION_MIN_CONFIDENCE", 70, 0, 100),
                   max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
                   max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),
-                  money_per_r=_float("CONFIRMATION_MONEY_PER_R"), monthly_costs=_float("CONFIRMATION_MONTHLY_COSTS"))
+                  money_per_r=_float("CONFIRMATION_MONEY_PER_R"), monthly_costs=_float("CONFIRMATION_MONTHLY_COSTS"),
+                  smt_pairs=_pairs("CONFIRMATION_SMT_PAIRS"))

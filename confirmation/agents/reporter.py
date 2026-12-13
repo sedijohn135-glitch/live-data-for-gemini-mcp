@@ -28,8 +28,8 @@ STATUS = {"ENTER NOW": "ENTER NOW — MANUAL MT5 ENTRY ONLY", "WAIT": "WAIT — 
           "CANCELLED": "CANCELLED — DO NOT ENTER"}
 AGENTS = (("Price Action", "priceAction"), ("Market Structure", "marketStructure"), ("Liquidity", "liquidity"),
           ("Momentum", "momentum"), ("Risk/RR", "riskReward"), ("Invalidation", "invalidation"))
-BOARD = (("Manipulation", "manipulation"), ("Patterns", "patterns"), ("HTF", "htf"), ("Historian", "historian"),
-         ("LTF", "ltf"), ("False confirm", "falseConfirm"), ("Volatility", "volatility"))
+BOARD = (("Manipulation", "manipulation"), ("SMT", "intermarket"), ("Patterns", "patterns"), ("HTF", "htf"),
+         ("Historian", "historian"), ("LTF", "ltf"), ("False confirm", "falseConfirm"), ("Volatility", "volatility"))
 FOLLOW = {"trade": "👁 Pas hyrjes agjentët ndjekin trade-in live: TP / SL / BE, shëndetin e tij dhe çdo rrezik, me "
                    "njoftim në Telegram.",
           "hunt": "👁 Agjentët nuk ndalen: 60 min ndjekin nëse ishte stop hunt. Me prova nga tregu live vjen setup i "
