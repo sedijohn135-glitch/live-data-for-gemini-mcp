@@ -242,6 +242,31 @@ hyn manualisht në MT5 Mobile.
 - **Kalibrimi:** çdo agjent kryesor jep pikë në shkallën e Final Decision Agent: 75+ = mbështet setup-in, 85+ =
   fort, 60 = neutral (p.sh. pa sweep). Kështu një setup që plotëson çdo kusht të ENTER NOW nuk bllokohet nga numri.
 
+### Fabrika: punëtorët dhe Përgjegjësi
+
+Konfirmimi punon si një fabrikë: 30 punëtorë, secili me një proces të vetëm dhe vetëm me të dhënat që i lejohen. Radha
+është kjo:
+1. Hyrja e setup-it dhe prekja e zonës.
+2. Matematikani i qirinjve.
+3. Dhjetë punëtorët bazë: price action, struktura, likuiditeti, momentumi, rreziku/RR, invalidimi, sesioni, lajmet,
+   spread-i dhe të dhënat.
+4. Bordi i specialistëve: modelet, HTF, LTF, volatiliteti, SMT, manipulimi, konfirmimi i rremë dhe historiani.
+5. Kontrolli i cilësisë, konsensusi, vendimi final, inspektori final dhe raportuesi.
+
+Pas vendimit vazhdojnë menaxheri i trade-it, roja e 30 minutave të para, gjahtari i stop hunt-it dhe llogaritari.
+
+- **Faktet e përbashkëta**: punëtorët publikojnë atë që matin (pools e likuiditetit, nivelet HTF, ndërrimin e
+  strukturës, divergjencën SMT, lajmet). Detektori i manipulimit i lexon këto fakte dhe shton prova: niveli HTF i
+  fshirë +5, ndërrimi i strukturës pas fshirjes +5, SMT +10. Lajm brenda ±15 minutave nga fshirja: shënim dhe besim −10.
+- **Kontrollet me radhë**: rreth çdo 5 minuta për çdo setup aktiv, Përgjegjësi kontrollon një punëtor me radhë.
+  Shikon nëse jep të njëjtën përgjigje kur e rinis, nëse çmimet që përmend janë brenda qirinjve të vërtetë, dhe mat sërish
+  prekjen e zonës dhe fshirjen e likuiditetit. Një defekt shkon si paralajmërim në fletën e punëtorit, pa Telegram.
+- **Disiplina**: 3 ose më shumë paralajmërime në 7 ditë, ose saktësi nën 45% pas 30 rastesh, e çojnë punëtorin NË
+  PROVË. Kur një vendim del gabim, "pse doli gabim" e quan shkakun PAKUJDESI nëse punëtori kishte defekte, dhe fajin e
+  shkruan në fletën e tij.
+- **Rregullimet në Railway**: `CONFIRMATION_SMT_PAIRS` (binjakët), `CONFIRMATION_BENCH` (punëtorët që pronari i heq
+  nga vota), `CONFIRMATION_MONEY_PER_R` dhe `CONFIRMATION_MONTHLY_COSTS` (paratë te raporti i muajit).
+
 ### Raporti i muajit
 
 Llogaritari mban librat sipas orës së Tiranës. Kur ndërrohet muaji, Telegram-i merr një herë raportin e muajit që
