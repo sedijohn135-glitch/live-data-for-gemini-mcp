@@ -12,10 +12,12 @@ import asyncio
 import logging
 
 from old import flush
+from v6 import stamp
 
 from . import orchestrator, state
 from .agents import intake
 from .config import settings
+from .contract import MIN
 from .market import Market
 from .orchestrator import View
 
@@ -58,14 +60,42 @@ def _cancel(box, rec, reason, now):
     return False
 
 
+def announce(box, now, cfg, note=""):
+    """Telegram: the agents now follow these setups, one message per analysis with the time it was sent. Records
+    registered before this message existed get it at the next start. -> True when a message was queued."""
+    groups = {}
+    for rec in box["records"].values():
+        if rec["state"] not in state.TERMINAL and not rec.get("announced"):
+            groups.setdefault(rec["id"].rsplit(":", 1)[0], []).append(rec)
+    for recs in groups.values():
+        st = recs[0]["setup"]
+        lines = ["👁 MULTI-AGENT CONFIRMATION — AGJENTËT PO NDJEKIN TREGUN", "", f"Pair: {st['symbol']}",
+                 f"Setup-i i analizës ({st['source']}) u dërgua: {stamp(st['timestamp'], day=True)}"]
+        for rec in recs:
+            s, d = rec["setup"], rec["setup"]["digits"]
+            tps = " · ".join(f"TP{i} {t:.{d}f}" for i, t in enumerate(s["takeProfits"], 1))
+            lines.append(f"{rec['id'].rsplit(':', 1)[1]} {s['direction']} · zona {s['zoneLow']:.{d}f}–"
+                         f"{s['zoneHigh']:.{d}f} · SL {s['stopLoss']:.{d}f} · {tps}")
+            rec["announced"] = True
+        lines += [note] if note else []
+        lines += [f"Ndiqen deri: {stamp(st['timestamp'] + cfg.max_age_min * MIN, day=True)}", "",
+                  ("Mesazhi tjetër vjen kur çmimi prek një zonë. ENTER NOW vjen vetëm kur agjentët e konfirmojnë; "
+                   "hyrja është manuale në MT5 (bot-i nuk hap trade).")]
+        box["outbox"].append([now, "\n".join(lines)])
+        JOURNAL.write("announced", setupIds=[r["id"] for r in recs])
+    del box["outbox"][:-state.OUTBOX]
+    return bool(groups)
+
+
 def on_register(root, symbol, watch, now):
-    """After watch_v6: the symbol's scenarios replace its earlier ones in the confirmation. -> text for the AI."""
+    """After watch_v6: the symbol's scenarios replace its earlier ones in the confirmation, and Telegram hears that
+    the agents follow the new ones. -> text for the AI."""
     cfg = settings()
     if not cfg.enabled:
         return ""
     box = ensure_state(root)
-    for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol]:
-        _cancel(box, rec, "replaced by a new Master V6 analysis", now)
+    replaced = sum(_cancel(box, rec, "replaced by a new Master V6 analysis", now)
+                   for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol])
     lines = [f"\nMulti-agent confirmation ({cfg.mode}): 13 agents confirm each scenario on live data; Telegram says "
              "ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places no order)."
              + (" v6's own Telegram messages are off while it runs live." if cfg.mode == "live" else "")]
@@ -73,6 +103,8 @@ def on_register(root, symbol, watch, now):
         rec, rep = register(box, from_v6(symbol, watch, sc), now, cfg)
         lines.append(f"- {sc['slot']} {sc['side']}: " + (f"{rec['state']} (intake {rep['summary']})" if rec
                                                          else f"REJECTED by the intake agent: {rep['summary']}"))
+    if announce(box, now, cfg, f"Zëvendëson analizën e mëparshme të {symbol}." if replaced else ""):
+        lines.append("Telegram: the agents' follow notice is queued.")
     return "\n".join(lines)
 
 
@@ -95,6 +127,7 @@ def muted(send):
 
     async def off(text):
         log.info("v6 message kept off Telegram (multi-agent confirmation is live): %s", text.splitlines()[0])
+        JOURNAL.write("v6_muted", text=text)  # kept whole, to compare v6 alone with the agents later
         return True
     return off
 
@@ -153,6 +186,8 @@ async def run(deps):
     log.info("multi-agent confirmation on: %s mode, ENTER >= %d, WAIT >= %d, confidence >= %d, conflict <= %s, "
              "every %d ms, setups expire after %d min", cfg.mode, cfg.enter_score, cfg.wait_score,
              cfg.min_confidence, cfg.max_conflict, cfg.interval_ms, cfg.max_age_min)
+    if announce(box, deps.now(), cfg):
+        deps.save()
     sender = asyncio.create_task(send_loop(deps, cfg, box))
     try:
         while True:
