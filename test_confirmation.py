@@ -623,6 +623,28 @@ def check_no_execution():
             assert token not in text, (path.name, token)
 
 
+def check_month_report():
+    """The accountant's monthly report: production, the market's answer, R, money; once at the Tirana month change."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from confirmation.agents import accountant
+    t = int(datetime(2026, 12, 31, 23, 30, tzinfo=ZoneInfo("Europe/Tirane")).timestamp() * 1000)
+    box = {"ledger": {"priceAction": [8, 2], "liquidity": [3, 4], "momentum": [5, 5], "htf": [1, 1]}}
+    for what in ("registered", "registered", "enter"):
+        accountant.made(box, what, t)
+    accountant.pay(box, {"enterSent": True, "board": {}}, True, t)
+    accountant.close_trade(box, 1.5, t)
+    cfg = Config(money_per_r=50, monthly_costs=40)
+    assert accountant.month_end(box, t, cfg) is None  # the first look opens the book: no report
+    text = accountant.month_end(box, t + 3_600_000, cfg)  # 1 January, 00:30 in Tirana
+    for part in ("RAPORTI I MUAJIT 2026-12", "2 setupe", "1 ENTER NOW", "1 fituan", "100% fitore", "+1.50R",
+                 "+75.00", "fitimi +35.00", "priceAction 8/10"):
+        assert part in text, (part, text)
+    assert "htf" not in text and accountant.month_end(box, t + 3_660_000, cfg) is None  # once; 2 cases: too few
+    assert "Paratë" not in accountant.month_report(box, "2026-12")  # no money per R set: R only
+
+
 def main():
     check_specs()
     check_intake_and_view()
@@ -638,6 +660,7 @@ def main():
     check_inspector()
     check_board_agents()
     check_follow_agents()
+    check_month_report()
     print("confirmation checks passed")
 
 

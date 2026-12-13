@@ -18,6 +18,8 @@ class Config:
     max_conflict: str = "MEDIUM"  # LOW | MEDIUM: the most conflict an ENTER NOW tolerates (HIGH never)
     interval_ms: int = 1000
     max_age_min: int = 240
+    money_per_r: float = 0.0      # CONFIRMATION_MONEY_PER_R: money per 1R, for the monthly report (0: R only)
+    monthly_costs: float = 0.0    # CONFIRMATION_MONTHLY_COSTS: the month's costs (AI tools, Railway)
 
 
 def _get(key):
@@ -35,6 +37,15 @@ def _int(key, default, lo, hi):
         log.warning("%s=%s outside %s-%s: clamped", key, value, lo, hi)
         value = min(hi, max(lo, value))
     return value
+
+
+def _float(key):
+    raw = _get(key)
+    try:
+        return max(0.0, float(raw)) if raw else 0.0
+    except ValueError:
+        log.warning("%s=%r is not a number: ignored", key, raw)
+        return 0.0
 
 
 @functools.cache
@@ -55,4 +66,5 @@ def settings():
     return Config(enabled=_get("CONFIRMATION_SYSTEM_ENABLED").lower() in ("1", "true", "yes", "on"), mode=mode,
                   enter_score=enter, wait_score=wait, min_confidence=_int("CONFIRMATION_MIN_CONFIDENCE", 70, 0, 100),
                   max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
-                  max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440))
+                  max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),
+                  money_per_r=_float("CONFIRMATION_MONEY_PER_R"), monthly_costs=_float("CONFIRMATION_MONTHLY_COSTS"))

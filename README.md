@@ -242,6 +242,14 @@ hyn manualisht në MT5 Mobile.
 - **Kalibrimi:** çdo agjent kryesor jep pikë në shkallën e Final Decision Agent: 75+ = mbështet setup-in, 85+ =
   fort, 60 = neutral (p.sh. pa sweep). Kështu një setup që plotëson çdo kusht të ENTER NOW nuk bllokohet nga numri.
 
+### Raporti i muajit
+
+Llogaritari mban librat sipas orës së Tiranës. Kur ndërrohet muaji, Telegram-i merr një herë raportin e muajit që
+mbaroi: sa setupe u regjistruan dhe sa ENTER NOW u dërguan, sa fituan e sa humbën, fituesit e humbur dhe humbësit e
+shmangur, R-të e tregtimeve të mbyllura dhe punëtorët më të saktë e më të dobët. Me `CONFIRMATION_MONEY_PER_R`
+(paratë për 1R) raporti tregon edhe paratë, dhe me `CONFIRMATION_MONTHLY_COSTS` (kostot e muajit: AI, Railway) edhe
+fitimin që mbetet. `/status` tregon raportin e muajit deri tani.
+
 ## Skill-i `old-sniper` (Old Sniper) dhe boti i konfirmimit
 `skill/old-sniper` është prompt-i yt Old Sniper (SMC Core, Liquidity Traps & Sweeps, Classical Patterns; një setup
 në JSON), me tekstin origjinal të pandryshuar. Në krye ka dy shtesa: të dhënat live dhe boti i Telegram-it. Është
