@@ -60,6 +60,8 @@ def ensure_state(root):
         box["daily"] = {}
     if not isinstance(box.get("monthly"), dict):
         box["monthly"] = {}
+    if not isinstance(box.get("files"), dict):
+        box["files"] = {}
     box["outbox"][:] = [m for m in box["outbox"] if isinstance(m, list) and len(m) == 2][-OUTBOX:]
     return box
 
@@ -163,7 +165,7 @@ def apply(box, rec, ev, now, cfg):
     rec.update(decision=fin["finalDecision"], score=fin["finalScore"], confidence=fin["finalConfidence"])
     if rec["touch"] is not None and fin["finalDecision"] in ("ENTER NOW", "WAIT", "AVOID"):
         rec["board"] = fin["board"]  # the stances the agents are paid on once the market answers
-        rec["why"] = supervisor.snapshot(ev)  # the Përgjegjësi's notes, for a post-mortem
+        rec["why"] = supervisor.snapshot(ev, rec)  # the Përgjegjësi's notes, for a post-mortem
     fin["shouldNotifyTelegram"] = notify(rec, fin, to, first_touch, now, cfg)
     if to == "CONFIRMED_ENTRY":
         rec["enterSent"] = True

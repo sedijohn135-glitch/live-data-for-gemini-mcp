@@ -10,6 +10,7 @@ from .contract import MIN, geo, report
 
 log = logging.getLogger("confirmation")
 CONTEXT = 120 * MIN  # candles kept before the registration: swings, ATR baselines, pools
+LINE = (zone_touch, metrics, *SPECIALISTS)  # the 20 production workers rotated by Përgjegjësi's spot checks
 
 
 class View(dict):
@@ -34,7 +35,7 @@ def call(module, data, used=None):
     try:
         out = module.run(view)
     except Exception as e:
-        if module not in SPECIALISTS + (zone_touch, metrics):
+        if module not in LINE:
             raise
         log.exception("%s failed", module.SPEC.name)
         out = report(module.SPEC, "FAIL", 0, 0, flags=["AGENT_ERROR"], needs_more_data=True,
@@ -47,12 +48,11 @@ def call(module, data, used=None):
     return out
 
 
-def evaluate(rec, snap, cfg, now, staff=None):
-    """rec: the stored record (setup + memory); snap: market.snapshot(). -> {reports, qc, consensus, final, message}."""
+def build_data(rec, snap, cfg, now, staff=None):
     st = rec["setup"]
     g = geo(st)
     cut, h1 = st["timestamp"] - CONTEXT, snap.get("h1") or []
-    data = {"setup": st, "geo": g, "now": now, "bid": snap["bid"], "ask": snap["ask"], "spread": snap["spread"],
+    return {"setup": st, "geo": g, "now": now, "bid": snap["bid"], "ask": snap["ask"], "spread": snap["spread"],
             "m1": [flip(b, g.s) for b in snap["m1"] if b[0] >= cut],
             "m5": [flip(b, g.s) for b in snap["m5"] if b[0] >= cut],
             "h1": [flip(b, g.s) for b in h1],  # HTF context: the whole H1 history, H4 / D1 closed candles from it
@@ -64,6 +64,27 @@ def evaluate(rec, snap, cfg, now, staff=None):
             "h4Up": snap["h4Up"], "news": snap["news"], "spreadBaseline": snap["spreadBaseline"],
             "dataAgeMs": snap["dataAgeMs"], "maxAgeMin": cfg.max_age_min,
             "staff": staff or {}, "facts": {}}  # the Përgjegjësi's sheet + shared worker facts
+
+
+def rerun(mod, rec, snap, cfg, now, ev, staff=None):
+    """Re-runs one production worker on the exact inputs of `ev`, for Përgjegjësi's spot check."""
+    data = build_data(rec, snap, cfg, snap.get("now", now), staff)
+    zt = ev["reports"]["zoneTouch"]
+    data["touch"] = {k: zt.get(k) for k in ("touched", "touchTime", "touchPrice", "visitStart", "touchCount",
+                                            "touchQuality")}
+    prior = []
+    for m in LINE:
+        if m is mod:
+            break
+        prior.append(m.SPEC.key)
+    ev_facts = ev.get("facts") or {}
+    data["facts"] = {k: ev_facts[k] for k in prior if k in ev_facts}
+    return call(mod, data)
+
+
+def evaluate(rec, snap, cfg, now, staff=None):
+    """rec: the stored record (setup + memory); snap: market.snapshot(). -> {reports, qc, consensus, final, message}."""
+    data = build_data(rec, snap, cfg, now, staff)
     used, reports, facts = {}, {}, data["facts"]
 
     def run_worker(mod):
