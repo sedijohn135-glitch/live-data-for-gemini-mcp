@@ -304,66 +304,10 @@ kush e kishte të drejtë, me fjalët e veta, dhe shkakun: MAKINË (rregullat) o
 ora). Ai mban edhe kostot e portave: për çdo rregull të ENTER NOW, sa setupe fituese e sa humbëse mbajti jashtë;
 `/status` dhe raporti i muajit tregojnë se cila portë bllokon më shumë fitues (a është sistemi shumë i rreptë).
 
-## Skill-i `old-sniper` (Old Sniper) dhe boti i konfirmimit
-`skill/old-sniper` është prompt-i yt Old Sniper (SMC Core, Liquidity Traps & Sweeps, Classical Patterns; një setup
-në JSON), me tekstin origjinal të pandryshuar. Në krye ka dy shtesa: të dhënat live dhe boti i Telegram-it. Është
-sistem më vete, jo si V11 apo v6, por punon në të njëjtin server.
-- **Nxitja:** `old xau`, `old btc`, ose `old` me një simbol tjetër.
-- **Thirrja:** `get_market_data(symbol, "H4,H1,M30,M15,M5,M1", bars 120, new_york)` te lidhja raw.
-- **Përgjigjja:** JSON-i i prompt-it. Para tij AI-ja e regjistron setup-in te boti me `watch_old` (numrat e saktë të
-  JSON-it). Në "no-setup" nuk regjistron asgjë.
-- **Instalimi:** në Claude ngarko `skill/old-sniper.zip` te Skills dhe zëvendëso `old-sniper` e vjetër. Në Gemini
-  ngjit tekstin e `skill/old-sniper/SKILL.md` te udhëzimet e Gem-it, me lidhjen raw si konektor.
-
-**Boti (`watch_old`, `clear_old`, `get_old_status`)** e kontrollon çmimin çdo 10 sekonda. Setup-in e konfirmon vetë,
-mbi qirinj të mbyllur një timeframe më poshtë se `entry_timeframe` (H4/H1 → M15, M30/M15 → M5, M5/M1 → M1). Nuk hap
-urdhra dhe nuk e ndryshon as zonën, as TP-të. Mesazhet në Telegram:
-- 📝 **Setup-i u regjistrua**, me zonën, SL-në, TP-të dhe rregullat që pritet të plotësohen.
-- 🟡 **ZONA U PREK** në prekjen e parë të zonës, deri 24 orë pas regjistrimit. Mesazhi tregon nivelin e CHOCH-it që
-  pritet të thyhet.
-- 🟢 **HYR TANI** kur vjen konfirmimi real. Të gjitha kushtet maten mbi qirinj të mbyllur:
-  1. **Zona mban:** asnjë qiri nuk mbyllet përtej skajit të largët të zonës dhe SL-ja nuk preket. Një wick përtej
-     zonës është sweep dhe lejohet.
-  2. **CHOCH:** një qiri mbyllet mbi swing high-in e fundit (për SELL: nën swing low-in e fundit) para ekstremit që
-     bëri çmimi pas prekjes. Qiriu që bën ekstrem të ri e zhvendos nivelin dhe nuk konfirmon dot vetë.
-  3. **Displacement:** këmba nga ekstremi te kjo mbyllje la një FVG, dhe qiriu i mesit të FVG-së është të paktën sa
-     një qiri mesatar (range ≥ ATR10).
-  4. **Kundër trendit H4** (mbyllja e fundit H4 kundrejt asaj 30 qirinj më parë), prompt-i kërkon dy konfirmime:
-     ekstremi duhet të ketë marrë edhe swing low-in (për SELL: swing high-in) e fundit para tij, pra një sweep
-     likuiditeti.
-  5. Gjithçka brenda 48 qirinjve pas prekjes.
-
-  Hyrja është mbyllja e qiriut të konfirmimit. SL-ja vendoset pak përtej ekstremit të reagimit (0.2 × ATR14), kurrë
-  përtej SL-së së AI-së. TP-të janë ato të JSON-it, dhe TP-ja e fundit duhet të paguajë të paktën 1:2. Mesazhi ka
-  RR-në e çdo TP-je, çdo kontroll me ✓, Bid/Ask-un e këtij momenti, kufirin "mos hyr nëse çmimi ka kaluar hyrjen
-  me 0.25R" dhe menaxhimin.
-- ⛔ **SETUP-I DËSHTOI**, me arsyen:
-  - SL-ja u prek;
-  - zona u thye (një mbyllje përtej saj);
-  - konfirmimi nuk erdhi brenda 48 qirinjve;
-  - hyrje e vonë: nga mbyllja e konfirmimit, TP-ja e fundit paguan nën 1:2.
-- ⚪ **Pa hyrje:** çmimi arriti TP1 para konfirmimit, ose zona nuk u prek brenda 24 orëve.
-- **Pas hyrjes**, mbi qirinjtë M1, me rezultatin në R:
-  - ✅ **TP1**: mbyll 1/3 dhe çoje SL-në në BE;
-  - ✅ **TP2**: mbyll 1/3 dhe çoje SL-në te TP1;
-  - 🏆 **TP3**: trade-i mbyllet;
-  - 🛑 **SL**, ⚖️ **BE**, 🔒 **SL te TP1**.
-
-  Trade-i ndiqet deri 7 ditë.
-- **Kur Telegram-i nuk e merr mesazhin:** boti e provon sërish çdo 10 sekonda. Një mesazh i vonuar 2+ minuta vjen me
-  "⚠️ I VONUAR".
-- **Setup i ri:** për të njëjtin simbol, zëvendëson atë që s'ka hyrë ende; një trade i hapur vazhdon të ndiqet.
-  `clear_old` i fshin të gjitha.
-
-**Kujdes:** këto rregulla janë konfirmimi i vetë prompt-it ("reversal on the LTF (BOS / CHOCH)", impulsi që "leaves
-behind an FVG") i kthyer në rregulla që kontrollohen mbi qirinj të mbyllur. Nuk janë avantazh i matur. Matjet e v6
-më sipër gjetën që modelet e qirinjve dhe MSS-ja nuk i dallojnë setup-et fituese nga ato që humbin, dhe ky sistem
-nuk është matur ende me backtest.
-
 ## Skill-i `v13-zero-float-sniper` (V13 Zero Float Sniper) dhe boti i tij
 `skill/v13-zero-float-sniper` është V13 yt, me tekstin origjinal. Ndryshojnë vetëm tri vende: matrica e STEP 5 (Zero
 Float → `watch_v13`), rreshti WATCH TOOL i output-it dhe STEP 8 (thirrja e `watch_v13` me numrat e bllokut, në vend
-të "LIMIT manual"). V13 është vetëm Zero Float: Turtle Soup Deferred shkon te `watch_old`, momentumi te `watch_v6`.
+të "LIMIT manual"). V13 është vetëm Zero Float: Turtle Soup Deferred dhe momentumi shkojnë te `watch_v6`.
 - **Instalimi:** në Claude ngarko `skill/v13-zero-float-sniper.zip` te Skills dhe zëvendëso `v13-zero-float-sniper` e
   vjetër.
 
@@ -383,7 +327,7 @@ Telegram:
 - ⚠️ **STAGE 2 SWEEP** (një herë), kur pas hyrjes një wick kalon skajin e largët të zonës pa prekur SL-në: DD në R,
   cilat BSL / SSL u morën dhe nëse kurthi mbajti.
 - ⛔ **INVALIDATION** kur një qiri M5 mbyllet përtej `invalidation`: mbyll trade-in, mos prit SL-në; me rezultatin në R.
-- **Pas hyrjes**, si te Old Sniper, mbi qirinjtë M1: ✅ **TP1** (mbyll 1/3, SL në BE), ✅ **TP2** (mbyll 1/3, SL te
+- **Pas hyrjes**, mbi qirinjtë M1: ✅ **TP1** (mbyll 1/3, SL në BE), ✅ **TP2** (mbyll 1/3, SL te
   TP1), 🏆 **TP3**, 🛑 **SL**, ⚖️ **BE**, 🔒 **SL te TP1**; me dy TP, 1/2. Brenda një qiriu, ana e SL-së llogaritet e
   para. Trade-i ndiqet deri 7 ditë.
 - **Setup i ri:** për të njëjtin simbol, zëvendëson atë që s'ka hyrë ende; një trade i hapur vazhdon të ndiqet.
@@ -494,6 +438,6 @@ Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an
 Kontroll i shpejtë i serverit: `https://<domain>/health`.
 
 ## Test
-`pip install -r requirements.txt && python test_main.py && python test_core.py && python test_bot.py && python test_v11.py && python test_v6.py && python test_old.py && python test_v13.py && python test_confirmation.py` (pa llogari cTrader).
+`pip install -r requirements.txt && python test_main.py && python test_core.py && python test_bot.py && python test_v11.py && python test_v6.py && python test_v13.py && python test_confirmation.py` (pa llogari cTrader).
 `test_core.py` kontrollon përkufizimet me qirinj sintetikë dhe me qirinjtë realë XAUUSD të 01–02 dhjetorit te
 `fixtures/`.
