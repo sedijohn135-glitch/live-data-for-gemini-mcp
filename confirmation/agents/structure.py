@@ -17,11 +17,12 @@ return FAIL or BLOCK; the Final Decision Agent makes the final call.""",
     forbidden=NEVER + ("calculate RR", "format messages", "invalidate a setup"),
     scoring="BUY terms, closed candles since the visit. CHoCH = a close beyond the last swing high (2 candles each "
             "side, 30 back) before the extreme of the reaction; a new extreme moves the level and fails an earlier "
-            "CHoCH. Base 40; + M1 CHoCH 20, M5 CHoCH 30 (+5 both); + higher low after the extreme (confirmed swing "
+            "CHoCH. Base 50; + M1 CHoCH 20, M5 CHoCH 30 (+5 both); + higher low after the extreme (confirmed swing "
             "low) 15; + broken level retested and held 10; + H4 trend with the setup 10, against -15; - failed CHoCH "
             "M1 15 / M5 20; - still making new extremes (last 5 M1) 10; - M5 close through the zone 35. SUPPORTS "
-            "(PASS) >= 65 with a CHoCH or higher low; AGAINST (FAIL; BLOCK if the zone broke on M5) below 35; "
-            "MIXED with a CHoCH against the H4 trend or after a failure; else UNCLEAR (CAUTION).",
+            "(PASS) >= 75 with a CHoCH or higher low; AGAINST (FAIL; BLOCK if the zone broke on M5) below 45; "
+            "MIXED with a CHoCH against the H4 trend or after a failure; else UNCLEAR (CAUTION). The scale is the "
+            "Final Decision Agent's: 75+ supports, 85+ strongly.",
     output={"structureBias": "SUPPORTS_SETUP | AGAINST_SETUP | MIXED | UNCLEAR", "chochLevel": "price or null",
             "h4Trend": "WITH | AGAINST | UNKNOWN"},
 )
@@ -51,7 +52,7 @@ def run(ctx):
     s5 = choch(m5, since(m5, t["visitStart"] // (5 * MIN) * (5 * MIN)))
     h4 = ctx["h4Up"]
     trend = "UNKNOWN" if h4 is None else "WITH" if h4 == (g.s > 0) else "AGAINST"
-    score, ev_for, ev_against, flags = 40, [], [], []
+    score, ev_for, ev_against, flags = 50, [], [], []
     word = "high" if g.s > 0 else "low"
     for tf, c, pts, fail in (("M1", s1, 20, 15), ("M5", s5, 30, 20)):
         if c["at"] is not None:
@@ -92,9 +93,9 @@ def run(ctx):
         ev_against.append("M5 closed through the zone: structure broke against the setup")
         flags.append("ZONE_BROKEN")
     shift = s1["at"] is not None or s5["at"] is not None or hl is not None
-    if broke or score < 35:
+    if broke or score < 45:
         bias = "AGAINST_SETUP"
-    elif shift and score >= 65:
+    elif shift and score >= 75:
         bias = "SUPPORTS_SETUP"
     elif shift and (trend == "AGAINST" or s1["failed"] or s5["failed"]):
         bias = "MIXED"

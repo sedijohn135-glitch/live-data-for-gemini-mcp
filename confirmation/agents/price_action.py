@@ -14,14 +14,15 @@ continue lower, a strong bullish body. For SELL the mirror. Negative: no reactio
 through the zone, a strong opposite candle. Closed candles only; the forming candle proves nothing.""",
     inputs=("setup", "geo", "touch", "m1", "m5"),
     forbidden=NEVER + ("judge structure, liquidity or RR", "invalidate a setup"),
-    scoring="Base 35, on closed candles since the current visit (BUY terms). + rejection wick at the zone (lower "
+    scoring="Base 40, on closed candles since the current visit (BUY terms). + rejection wick at the zone (lower "
             "wick >= 50% of range, close in the top 40%): M5 20 / M1 12; + close back beyond the near edge: M1 12, "
             "M5 +8; + engulfing: M5 15 / M1 10; + displacement (body >= 60% of range, range >= 1.8 ATR10): M5 20 / "
             "M1 15; + failure to continue (3+ candles without a new extreme, close beyond the extreme candle) 10; + "
             "strong M5 body 8. - no reaction after 15 M1 candles 15; - chop (last 6 bodies < 30% of range) 10; - M1 "
             "close through the far edge 20; - M5 close through it 35; - opposite displacement in the last 5 M1 "
-            "after the touch candle 25. PASS >= 70 (SUPPORT_ENTRY), CAUTION >= 50 (WAIT), FAIL below (AVOID under "
-            "30) only with negative evidence: no reaction yet is CAUTION, not FAIL.",
+            "after the touch candle 25. PASS >= 75 (SUPPORT_ENTRY), CAUTION >= 55 (WAIT), FAIL below (AVOID under "
+            "35) only with negative evidence: no reaction yet is CAUTION, not FAIL. The scale is the Final Decision "
+            "Agent's: 75+ supports, 85+ strongly.",
     output={"signals": "[str]"},
 )
 
@@ -48,7 +49,7 @@ def run(ctx):
     k0, j0 = since(m1, t["visitStart"]), since(m5, t["visitStart"] // (5 * MIN) * (5 * MIN))
     post, post5 = range(k0, len(m1)), range(j0, len(m5))
     if not post:
-        return report(SPEC, "CAUTION", 40, 40, needs_more_data=True, recommendation="WAIT",
+        return report(SPEC, "CAUTION", 45, 40, needs_more_data=True, recommendation="WAIT",
                       evidence_against=["no closed M1 candle since the touch yet"],
                       summary="waiting for the first closed candle after the touch", signals=[])
     pos, neg, signals = {}, [], []
@@ -80,7 +81,7 @@ def run(ctx):
                             f"{len(m1) - k - 1} candles; close beyond that candle")
     if post5 and up(m5[-1]) and body(m5[-1]) >= max(0.6 * rng(m5[-1]), 0.8 * atr(m5)):
         best("body", 8, f"strong M5 {'bullish' if g.s > 0 else 'bearish'} body {hm(m5[-1][0])}")
-    score = 35 + sum(p for p, _ in pos.values())
+    score = 40 + sum(p for p, _ in pos.values())
     signals = sorted(pos)
     if len(post) >= 15 and not pos:
         score -= 15
@@ -101,7 +102,7 @@ def run(ctx):
     if j is not None:
         score -= 25
         neg.append(("OPPOSITE_DISPLACEMENT", f"strong opposite candle {hm(m1[j][0])}"))
-    status = "PASS" if score >= 70 else "CAUTION" if score >= 50 or not neg else "FAIL"
+    status = "PASS" if score >= 75 else "CAUTION" if score >= 55 or not neg else "FAIL"
     conf = 40 if len(post) < 3 else 80 if post5 else 65
     if pos and neg:
         conf -= 15
@@ -111,5 +112,5 @@ def run(ctx):
                   flags=[f for f, _ in neg], needs_more_data=len(post) < 3,
                   summary=(", ".join(signals) or "no reaction yet") + f" ({len(post)} M1 since the touch)"
                   + (f"; against: {', '.join(f for f, _ in neg)}" if neg else ""),
-                  recommendation="SUPPORT_ENTRY" if status == "PASS" else "WAIT" if score >= 30 else "AVOID",
+                  recommendation="SUPPORT_ENTRY" if status == "PASS" else "WAIT" if score >= 35 else "AVOID",
                   signals=signals)

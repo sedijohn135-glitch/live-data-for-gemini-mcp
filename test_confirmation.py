@@ -148,7 +148,9 @@ def check_dedup():
 
 def check_real_day():
     """4 Dec 2026: A (LONG) worked and never reached its SL; B (SHORT) was run through its SL. Every report of every
-    evaluation must keep the contract and stay honest; B must never get ENTER NOW, A must never be invalidated."""
+    evaluation must keep the contract and stay honest; B must never get ENTER NOW, A must never be invalidated, and
+    A, a real setup that met every ENTER NOW condition with the H4 trend up (as it was that day), must not be blocked:
+    one ENTER NOW, before its move to TP1. Against the H4 trend or with the trend unknown it waits (no ENTER)."""
     m1, seen, original = load(DEMO_CSV), [], orchestrator.evaluate
 
     def checked(rec, snap, cfg, now):
@@ -164,21 +166,28 @@ def check_real_day():
 
     orchestrator.evaluate = checked
     try:
-        for trend in (True, False, None):
+        for trend, a_end in ((True, "CONFIRMED_ENTRY"), (False, "MISSED_MOVE"), (None, "MISSED_MOVE")):
             box, _, _ = replay(m1, DEMO, DAY4(15, 11), m1[-1][0] + MIN, 10, trend, 0.25,
                                cfg=Config(enabled=True, mode="simulation", max_age_min=600))
             ends = {k[-1]: r["state"] for k, r in box["records"].items()}
-            assert ends == {"A": "MISSED_MOVE", "B": "INVALIDATED"}, (trend, ends)
+            assert ends == {"A": a_end, "B": "INVALIDATED"}, (trend, ends)
         box, timeline, _ = replay(m1, DEMO, DAY4(15, 11), m1[-1][0] + MIN, 10, True, 0.25, cfg=CFG)
     finally:
         orchestrator.evaluate = original
-    assert {k[-1]: r["state"] for k, r in box["records"].items()} == {"A": "MISSED_MOVE", "B": "EXPIRED"}
+    assert {k[-1]: r["state"] for k, r in box["records"].items()} == {"A": "CONFIRMED_ENTRY", "B": "EXPIRED"}
     assert not [x for x in seen if x[0] == "B" and x[1] == "ENTER NOW"]
     assert not [x for x in seen if x[0] == "A" and (x[1] == "INVALIDATED" or x[2])]
+    enter = [x for x in timeline if x[3] == "ENTER NOW"]
+    assert len(enter) == 1 and enter[0][1].endswith(":A"), timeline
+    after = [b for b in m1 if b[0] >= enter[0][0]]  # from the ENTER NOW on: TP1 3745 before the SL 3695
+    tp1 = next(i for i, b in enumerate(after) if b[2] >= 3745)
+    assert all(b[3] > 3695 for b in after[:tp1 + 1]), "ENTER NOW before a stop-out"
     texts = [text for _, text in box["outbox"]]
     assert texts[0].startswith("🟡 MULTI-AGENT CONFIRMATION — WAIT") and "Zone touched at 3714.33" in texts[0] \
         and "Conflicts / Missing confirmation:" in texts[0] \
         and texts[0].endswith("WAIT — NO MANUAL ENTRY YET"), texts[0]
+    sent = [t for t in texts if t.startswith("🟢")]
+    assert len(sent) == 1 and all(line in sent[0] for line in ENTER_LINES) and "Direction: BUY" in sent[0], texts
     assert len(texts) <= 8, texts  # the dedup keeps a whole day to a handful of messages
 
 

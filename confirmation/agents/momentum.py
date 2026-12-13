@@ -15,14 +15,15 @@ setup.""",
     inputs=("setup", "geo", "touch", "m1"),
     forbidden=NEVER + ("judge structure, liquidity or RR", "invalidate a setup"),
     scoring="BUY terms, closed M1. Baseline = ATR30 before the visit. Last 5 candles: net move and efficiency "
-            "(|net| / sum of ranges) of the reaction, after the touch candle. Base 50; WITH (net >= 0.5 ATR, "
+            "(|net| / sum of ranges) of the reaction, after the touch candle. Base 60; WITH (net >= 0.5 ATR, "
             "efficiency >= 0.3) +20, AGAINST -25, CHOP (efficiency < 0.2) -15; bodies of the last 3 >= 1.5x the 10 "
             "before: +10 with / -10 against; efficiency >= 0.5 with +5; the v6 +0.5R momentum trigger closed after "
             "the touch +10; arrival by an impulsive full-body candle into the zone (momentum piercing) -15 while "
             "price is still in the zone. Volatility = ATR5 / baseline: LOW < 0.5 -10, HIGH >= 2 -10, EXTREME >= 3 "
-            "or a candle >= 6x baseline: BLOCK against the setup, else CAUTION -20 (do not chase). PASS >= 65 "
-            "(SUPPORT_ENTRY), CAUTION >= 45, FAIL below (AVOID); under 3 candles since the touch: measuring; under "
-            "5: never FAIL (the arrival is not the reaction).",
+            "or a candle >= 6x baseline: BLOCK against the setup, else CAUTION -20 (do not chase). PASS >= 75 "
+            "(SUPPORT_ENTRY), CAUTION >= 55, FAIL below (AVOID); under 3 candles since the touch: measuring; under "
+            "5: never FAIL (the arrival is not the reaction). The scale is the Final Decision Agent's: 75+ "
+            "supports, 85+ strongly.",
     output={"momentumBias": "WITH_SETUP | AGAINST_SETUP | CHOP | NEUTRAL",
             "volatilityRisk": "LOW | NORMAL | HIGH | EXTREME", "volRatio": "float", "efficiency": "float"},
 )
@@ -39,7 +40,7 @@ def run(ctx):
     base = atr(m1, 30, k0) if k0 >= 10 else atr(m1)
     react = post[1:]  # after the touch candle: the arrival is not the reaction
     if len(react) < 2 or not base:
-        return report(SPEC, "CAUTION", 50, 40, needs_more_data=True, recommendation="WAIT",
+        return report(SPEC, "CAUTION", 60, 40, needs_more_data=True, recommendation="WAIT",
                       evidence_against=["too few closed candles since the touch to measure momentum"],
                       summary="measuring", momentumBias="NEUTRAL", volatilityRisk="NORMAL", volRatio=None,
                       efficiency=None)
@@ -48,7 +49,7 @@ def run(ctx):
     eff = abs(net) / (sum(rng(b) for b in last) or 1)
     bias = ("WITH_SETUP" if net >= 0.5 * base and eff >= 0.3 else "AGAINST_SETUP" if net <= -0.5 * base and eff >= 0.3
             else "CHOP" if eff < 0.2 else "NEUTRAL")
-    score, ev_for, ev_against, flags = 50, [], [], []
+    score, ev_for, ev_against, flags = 60, [], [], []
     move = f"{net / base:+.1f} ATR over the last {len(last)} M1, efficiency {eff:.2f}"
     if bias == "WITH_SETUP":
         score += 20 + 5 * (eff >= 0.5)
@@ -97,7 +98,7 @@ def run(ctx):
         ev_against.append(f"volatility {vol.lower()} (ATR x{ratio:.2f} of the baseline)")
         flags.append(f"VOLATILITY_{vol}")
     few = len(post) < 5  # the first candles are the arrival itself: no FAIL on them, only after 5
-    status = "BLOCK" if block else "PASS" if score >= 65 else "CAUTION" if score >= 45 or few else "FAIL"
+    status = "BLOCK" if block else "PASS" if score >= 75 else "CAUTION" if score >= 55 or few else "FAIL"
     return report(SPEC, status, score, 40 if few else 70, evidence_for=ev_for, evidence_against=ev_against,
                   flags=flags, hard_block=block, needs_more_data=few,
                   summary=f"{bias.lower().replace('_', ' ')}, volatility {vol.lower()}",

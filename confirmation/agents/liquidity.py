@@ -16,12 +16,13 @@ lows (SELL: highs) resting between the stop loss and just beyond the zone; no po
     forbidden=NEVER + ("judge candle patterns, momentum or RR", "invalidate a setup"),
     scoring="BUY terms. Pools: M5 swing lows (48 back) and M1 swing lows (60 back) before the visit, untaken until 15 "
             "min before it, between the SL and max(zone width, ATR M5) beyond the near edge; lows within "
-            "max(0.1 ATR M5, 0.05 zone) merge into equal lows. Base 50; sweep quality HIGH +25 (reclaim within 10 "
+            "max(0.1 ATR M5, 0.05 zone) merge into equal lows. Base 60; sweep quality HIGH +25 (reclaim within 10 "
             "M1, close back beyond the zone, M5 or equal-lows pool), MEDIUM +15 (closed back beyond the pool), LOW "
             "0 (swept, reclaim pending or being retested); + equal lows swept 5; - fake reclaim (reclaimed, lost, "
             "then a new low beyond the sweep) 25; - no reclaim after 5 M1 20; - an untaken pool still between the "
-            "low and the SL 10. PASS >= 65 (SUPPORT_ENTRY); FAIL (AVOID) below 45 only on a trap or a missing "
-            "reclaim; otherwise CAUTION: absence of a sweep is not evidence against.",
+            "low and the SL 10. PASS >= 75 (SUPPORT_ENTRY); FAIL (AVOID) below 55 only on a trap or a missing "
+            "reclaim; otherwise CAUTION: absence of a sweep is not evidence against (neutral 60). The scale is the "
+            "Final Decision Agent's: 75+ supports, 85+ strongly.",
     output={"liquidityEventDetected": "bool", "sweepQuality": "HIGH | MEDIUM | LOW | NONE",
             "reclaimConfirmed": "bool", "sweptLevel": "price or null", "pools": "int"},
 )
@@ -59,14 +60,14 @@ def run(ctx):
     found = pools(m1, m5, g, cut)
     i0 = since(m1, cut)
     if not found:
-        return report(SPEC, "CAUTION", 50, 50, summary="no clear liquidity pool near the zone",
+        return report(SPEC, "CAUTION", 60, 50, summary="no clear liquidity pool near the zone",
                       evidence_against=["no swing pool between the SL and the zone to judge"],
                       recommendation="NO_OPINION", liquidityEventDetected=False, sweepQuality="NONE",
                       reclaimConfirmed=False, sweptLevel=None, pools=0)
     low = min((b[3] for b in m1[i0:]), default=None)
     swept = [p for p in found if low is not None and low < p[0]]
     rest = [p for p in found if low is None or low >= p[0]]
-    score, ev_for, ev_against, flags, quality, reclaimed, level = 50, [], [], [], "NONE", False, None
+    score, ev_for, ev_against, flags, quality, reclaimed, level = 60, [], [], [], "NONE", False, None
     side = "low" if g.s > 0 else "high"
     if swept:
         level, tf, n = max(swept, key=lambda p: (p[1] == "M5" or p[2] > 1, -p[0]))
@@ -105,7 +106,7 @@ def run(ctx):
         score -= 10
         ev_against.append(f"untaken {side}s at {fmt(g.px(below[-1][0]), d)} still rest between price and the SL")
         flags.append("UNSWEPT_LIQUIDITY_BEFORE_SL")
-    status = "PASS" if score >= 65 else "FAIL" if score < 45 and {"LIQUIDITY_TRAP", "SWEEP_NO_RECLAIM"} & set(flags) \
+    status = "PASS" if score >= 75 else "FAIL" if score < 55 and {"LIQUIDITY_TRAP", "SWEEP_NO_RECLAIM"} & set(flags) \
         else "CAUTION"
     few = len(m1) - since(m1, t["visitStart"]) < 3
     return report(SPEC, status, score, 40 if few else 75, evidence_for=ev_for, evidence_against=ev_against,

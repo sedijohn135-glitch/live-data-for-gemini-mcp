@@ -196,8 +196,11 @@ hyn manualisht në MT5 Mobile.
   përdoret): gjendja ruhet te `state.json`, çdo vendim te `DATA_DIR/confirmation.jsonl` (për kalibrim).
   `get_v6_status` tregon edhe gjendjen e çdo setup-i dhe verdiktin e çdo agjenti; `/health` ka fushën `confirmation`.
 - **Provë pa llogari:** `python test_confirmation.py`. `python -m confirmation.simulate` riluan 4 dhjetorin 2026 dhe
-  shfaq mesazhet pa i dërguar: Skenari A del WAIT, pastaj MISSED_MOVE; B del AVOID, pastaj EXPIRED. Setup-et e tua i
-  provon me `--csv`, `--setup '{"side": "LONG", ...}'`, `--start HH:MM` dhe `--trend up|down|none`.
+  shfaq mesazhet pa i dërguar: Skenari A del WAIT në prekje, pastaj ENTER NOW në 10:32 NY (pastaj çmimi arriti TP1
+  pa prekur SL-në); B del AVOID, pastaj EXPIRED. Setup-et e tua i provon me `--csv`,
+  `--setup '{"side": "LONG", ...}'`, `--start HH:MM` dhe `--trend up|down|none`.
+- **Kalibrimi:** çdo agjent kryesor jep pikë në shkallën e Final Decision Agent: 75+ = mbështet setup-in, 85+ =
+  fort, 60 = neutral (p.sh. pa sweep). Kështu një setup që plotëson çdo kusht të ENTER NOW nuk bllokohet nga numri.
 
 ## Skill-i `old-sniper` (Old Sniper) dhe boti i konfirmimit
 `skill/old-sniper` është prompt-i yt Old Sniper (SMC Core, Liquidity Traps & Sweeps, Classical Patterns; një setup
