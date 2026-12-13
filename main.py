@@ -31,6 +31,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
+import confirmation
 import core
 import live
 import old
@@ -110,13 +111,14 @@ def load_state():
 
 
 STATE_KEYS = ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads",
-              "hybrid_report", "v11_alarms", "v6", "old", "v13")
+              "hybrid_report", "v11_alarms", "v6", "old", "v13", "confirm")
 state = {k: v for k, v in load_state().items() if k in STATE_KEYS}
 state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
 state.setdefault("journal", [])  # every ILOS plan, entry and NO TRADE, for the Sunday-evening report
 v6.ensure_state(state)
 old.ensure_state(state)
 old.ensure_state(state, "v13")
+confirmation.ensure_state(state)  # the multi-agent confirmation of v6 setups (off unless enabled)
 
 
 def save():
@@ -1208,7 +1210,7 @@ async def v6_trend(symbol, side, bid, now):
 
 
 async def v6_step(now):
-    await v6.step(state, now, quote, history, v6_trend, telegram, save)
+    await v6.step(state, now, quote, history, v6_trend, confirmation.muted(telegram), save)
 
 
 V6_SIDE = Literal["LONG", "SHORT", ""]
@@ -1253,7 +1255,9 @@ async def _run_watch_v6(
     if b_side:
         raw_sc.append(("B", dict(side=b_side, zone_low=b_zone_low, zone_high=b_zone_high, entry=b_entry, sl=b_sl,
                                  tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name)))
-    out = v6.register(state, name, digits, bid, raw_sc, now_ms())
+    now = now_ms()
+    out = v6.register(state, name, digits, bid, raw_sc, now)
+    out += confirmation.on_register(state, name, v6.ensure_state(state)["watches"][name], now)
     save()
     return out + telegram_note()
 
@@ -1262,14 +1266,18 @@ async def _run_clear_v6(symbol: RAW_SYMBOL) -> str:
     """Only for MULTISNIPER07 v6.0: stop following the symbol's scenarios (after a TRADE, or a new analysis)."""
     name = await resolve_symbol(symbol)
     gone = v6.ensure_state(state)["watches"].pop(name, None)
+    note = confirmation.on_clear(state, name, now_ms())
     save()
-    return f"{name}: v6 scenarios cleared." if gone else f"{name}: no v6 scenarios were watched."
+    return (f"{name}: v6 scenarios cleared." if gone else f"{name}: no v6 scenarios were watched.") + note
 
 
 async def _run_v6_status() -> str:
-    """Read-only: the MULTISNIPER07 v6.0 scenarios the server follows now, with their status."""
+    """Read-only: the MULTISNIPER07 v6.0 scenarios the server follows now, with their status (and, when the
+    multi-agent confirmation runs, each setup's state, decision and agent verdicts)."""
     box = v6.ensure_state(state)
-    return "\n".join(v6.summary(s, w) for s, w in box["watches"].items()) or "No v6 scenarios watched."
+    out = "\n".join(v6.summary(s, w) for s, w in box["watches"].items()) or "No v6 scenarios watched."
+    extra = confirmation.status_text(state)
+    return out + ("\n\n" + extra if extra else "")
 
 
 for _server in (raw, mcp):
@@ -1471,6 +1479,10 @@ HYBRID = SimpleNamespace(  # the hybrid mode shares this process's cTrader conne
     log_path=HYBRID_LOG, telegram=lambda text: telegram(text),
     candles=lambda symbol, tf, count: history(symbol, tf, count, None, now_ms()),
     snapshot=lambda symbol: sniper_json(symbol))
+CONFIRM = SimpleNamespace(  # the multi-agent confirmation reads the same read-only helpers; it has no order code
+    state=state, save=save, quote=quote, history=history, trend=v6_trend, news=hybrid_news,
+    telegram=lambda text: telegram(text), ready=lambda: ct.ready.is_set(), now=now_ms,
+    log_path=DATA / "confirmation.jsonl")
 
 
 async def history_csv(request):
@@ -1518,6 +1530,7 @@ async def health(request):
         "v6_watches": len(v6.ensure_state(state)["watches"]),
         "old_setups": len(old.ensure_state(state)["setups"]),
         "v13_setups": len(old.ensure_state(state, "v13")["setups"]),
+        "confirmation": confirmation.health(state),
     })
 
 
@@ -1560,7 +1573,7 @@ async def main():
     port = int(env("PORT") or env("SERVER_PORT") or "8080")   # SERVER_PORT: the port a panel such as Wispbyte assigns
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, access_log=False))
     tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(HYBRID),
-                                              tunnel(port))]
+                                              confirmation.run(CONFIRM), tunnel(port))]
     try:
         await server.serve()
     finally:

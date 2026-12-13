@@ -148,6 +148,57 @@ pandryshuar. Në krye ka katër shtesa: të dhënat live, dy skenarë te çdo NO
     arriti TP-në 59.5% (2020–2023) dhe 59.8% (2024–2026), me RR rreth 0.8; kundër trendit 52% / 50%.
   - Pra boti nuk "vërteton institucionet"; jep një hyrje të vonë që kap TP-në më shpesh, sipas zgjedhjes tënde.
 
+## Multi-Agent Confirmation (13 agjentë) mbi skenarët v6
+`confirmation/` shton një konfirmim të dedikuar te cilësia mbi skenarët e `watch_v6`. **Nuk është bot trading-u:**
+nuk hap, nuk ndryshon dhe nuk mbyll urdhra ose pozicione, nuk përdor MT5 / cTrader për execution (paketa nuk ka fare
+kod brokeri; `test_confirmation.py` e kontrollon). Telegram është ura: ti lexon mesazhin dhe, vetëm nëse vendos vetë,
+hyn manualisht në MT5 Mobile.
+- **Si punon:** pas `watch_v6`, çdo skenar (A / B) kalon te Setup Intake Agent. Çdo `CONFIRMATION_AGENT_INTERVAL_MS`
+  serveri merr çmimin dhe qirinjtë M1 / M5 / H4, dhe agjentët e gjykojnë setup-in: Zone Touch, Price Action, Market
+  Structure, Liquidity, Momentum & Volatility, Risk & RR, Invalidation, Session/News/Spread; pastaj Agent Quality
+  Controller, Consensus (pesha: PA 22, Structure 20, Liquidity 20, Momentum 13, Risk 15, Session 5, Zone Touch 5),
+  Final Decision dhe Telegram Reporter. Agjentët janë rregulla deterministe (jo LLM). Te `SPEC` e secilit janë
+  prompt-i, roli, inputet e lejuara, veprimet e ndaluara, rregullat e score-it dhe skema JSON e daljes.
+- **Vendos vetëm Final Decision Agent.** ENTER NOW kërkon që këto të vlejnë për 2 sekonda:
+  - score >= 85, ose >= 75 kur Price Action, Structure dhe Risk/RR mbështesin që të tre, invalidimi është i pastër dhe
+    konflikti LOW;
+  - 3+ nga 5 agjentët kryesorë pro, me Price Action dhe Risk/RR PASS;
+  - asnjë hard block, të dhëna të mira, konflikt jo HIGH, confidence >= 70 dhe asnjë rrezik i madh.
+
+  Përndryshe vendimi është:
+  - invalidim i fortë → INVALIDATED;
+  - pasiguri ose të dhëna të pakta → WAIT;
+  - çmimi > 1R larg zonës → jo ENTER NOW;
+  - 2R larg ose TP1 i arritur → MISSED_MOVE.
+
+  ENTER NOW dërgohet vetëm një herë për setup.
+- **Mesazhet (anglisht):** 🟢 ENTER NOW (plani, agjentët, arsyet ✅, rreziqet ⚠️, "MANUAL MT5 ENTRY ONLY"), 🟡 WAIT,
+  🟠 AVOID, 🔴 INVALIDATED, ⚪ MISSED MOVE / EXPIRED / CANCELLED. Dërgohen vetëm kur ndryshon diçka: prekja e zonës,
+  gjendja, vendimi, invalidimi, skadimi, ENTER NOW i parë. WAIT / AVOID kanë 60 s debounce, 10 min pushim dhe deri 8
+  për setup; prekja, ENTER NOW dhe mbyllja shkojnë gjithmonë.
+- **Ndezja (Railway → Variables):** `CONFIRMATION_SYSTEM_ENABLED=true`. Pa të nuk ndryshon asgjë: v6 dërgon mesazhet e
+  veta si më parë. Me `CONFIRMATION_MODE=live`, mesazhet e v6-ës (ZONA U PREK / HYR TANI) heshtin, sepse HYR TANI me
+  një rregull të vetëm do ta anashkalonte vendimin e agjentëve. Me `simulation`, sistemi analizon njësoj, por mesazhet
+  e tij shkojnë vetëm në log dhe v6 vazhdon si më parë.
+
+  | Variabla | Parazgjedhja | Kuptimi |
+  |---|---|---|
+  | `CONFIRMATION_SYSTEM_ENABLED` | `false` | `true` e ndez |
+  | `CONFIRMATION_MODE` | `live` | `live` = Telegram, `simulation` = vetëm log |
+  | `CONFIRMATION_ENTER_SCORE` | `85` | score minimal për ENTER NOW (50–100) |
+  | `CONFIRMATION_WAIT_SCORE` | `60` | nën të, me 2+ agjentë kryesorë kundër: AVOID |
+  | `CONFIRMATION_MIN_CONFIDENCE` | `70` | confidence minimale për ENTER NOW |
+  | `CONFIRMATION_MAX_CONFLICT_LEVEL` | `MEDIUM` | `LOW` ose `MEDIUM`; HIGH nuk lejon kurrë ENTER NOW |
+  | `CONFIRMATION_AGENT_INTERVAL_MS` | `1000` | sa shpesh gjykojnë agjentët (250–60000) |
+  | `CONFIRMATION_MAX_SETUP_AGE_MINUTES` | `240` | pas kaq minutash pa hyrje: EXPIRED (5–1440) |
+
+  Përdor të njëjtat `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` dhe `CTRADER_*`. Nuk ka databazë (`DATABASE_URL` nuk
+  përdoret): gjendja ruhet te `state.json`, çdo vendim te `DATA_DIR/confirmation.jsonl` (për kalibrim).
+  `get_v6_status` tregon edhe gjendjen e çdo setup-i dhe verdiktin e çdo agjenti; `/health` ka fushën `confirmation`.
+- **Provë pa llogari:** `python test_confirmation.py`. `python -m confirmation.simulate` riluan 4 dhjetorin 2026 dhe
+  shfaq mesazhet pa i dërguar: Skenari A del WAIT, pastaj MISSED_MOVE; B del AVOID, pastaj EXPIRED. Setup-et e tua i
+  provon me `--csv`, `--setup '{"side": "LONG", ...}'`, `--start HH:MM` dhe `--trend up|down|none`.
+
 ## Skill-i `old-sniper` (Old Sniper) dhe boti i konfirmimit
 `skill/old-sniper` është prompt-i yt Old Sniper (SMC Core, Liquidity Traps & Sweeps, Classical Patterns; një setup
 në JSON), me tekstin origjinal të pandryshuar. Në krye ka dy shtesa: të dhënat live dhe boti i Telegram-it. Është
@@ -306,6 +357,7 @@ nëse porta kalon.
    | `CTRADER_ACCOUNT_ID` | opsionale: numri i llogarisë; bosh = llogaria e parë **live** |
    | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | për HYR TANI: token-i nga @BotFather, ID-ja nga @userinfobot |
    | `NEWS_URL` | opsionale: kalendari i lajmeve te `get_v11_data` (ForexFactory si parazgjedhje); `off` = pa lajme |
+   | `CONFIRMATION_*` | opsionale: Multi-Agent Confirmation (shih seksionin e tij); pa to është e fikur |
    | `CLAUDE_TASK_URL`, `CLAUDE_TASK_TOKEN` | nuk përdoren më: ishin për botin, që tani është i ndalur |
 
 3. **Attach Volume** me mount path `/data`. Aty ruhet token-i i rinovuar: cTrader e ndryshon çdo ~30 ditë dhe
@@ -337,6 +389,6 @@ Në **gemini.google.com** (në web): **Settings → Connectors → Connect to an
 Kontroll i shpejtë i serverit: `https://<domain>/health`.
 
 ## Test
-`pip install -r requirements.txt && python test_main.py && python test_core.py && python test_bot.py && python test_v11.py && python test_v6.py && python test_old.py && python test_v13.py` (pa llogari cTrader).
+`pip install -r requirements.txt && python test_main.py && python test_core.py && python test_bot.py && python test_v11.py && python test_v6.py && python test_old.py && python test_v13.py && python test_confirmation.py` (pa llogari cTrader).
 `test_core.py` kontrollon përkufizimet me qirinj sintetikë dhe me qirinjtë realë XAUUSD të 01–02 dhjetorit te
 `fixtures/`.

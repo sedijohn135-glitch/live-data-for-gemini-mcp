@@ -1,0 +1,58 @@
+"""CONFIRMATION_* settings from the environment (Railway variables, or the .env file main.py loads first).
+A wrong value is logged and replaced by its default or clamped into range, never fatal."""
+import functools
+import logging
+import os
+from dataclasses import dataclass
+
+log = logging.getLogger("confirmation")
+
+
+@dataclass(frozen=True)
+class Config:
+    enabled: bool = False
+    mode: str = "live"            # live: Telegram · simulation: the same analysis, messages only logged
+    enter_score: int = 85
+    wait_score: int = 60
+    min_confidence: int = 70
+    max_conflict: str = "MEDIUM"  # LOW | MEDIUM: the most conflict an ENTER NOW tolerates (HIGH never)
+    interval_ms: int = 1000
+    max_age_min: int = 240
+
+
+def _get(key):
+    return os.environ.get(key, "").strip().strip("\"'").strip()
+
+
+def _int(key, default, lo, hi):
+    raw = _get(key)
+    try:
+        value = int(float(raw)) if raw else default
+    except ValueError:
+        log.warning("%s=%r is not a number: using %s", key, raw, default)
+        value = default
+    if not lo <= value <= hi:
+        log.warning("%s=%s outside %s-%s: clamped", key, value, lo, hi)
+        value = min(hi, max(lo, value))
+    return value
+
+
+@functools.cache
+def settings():
+    mode = _get("CONFIRMATION_MODE").lower() or "live"
+    if mode not in ("live", "simulation"):
+        log.warning("CONFIRMATION_MODE=%r unknown: using simulation (no Telegram)", mode)
+        mode = "simulation"
+    enter = _int("CONFIRMATION_ENTER_SCORE", 85, 50, 100)
+    wait = _int("CONFIRMATION_WAIT_SCORE", 60, 0, 100)
+    if wait >= enter:
+        log.warning("CONFIRMATION_WAIT_SCORE %s >= ENTER %s: using %s", wait, enter, enter - 10)
+        wait = enter - 10
+    conflict = _get("CONFIRMATION_MAX_CONFLICT_LEVEL").upper() or "MEDIUM"
+    if conflict not in ("LOW", "MEDIUM"):
+        log.warning("CONFIRMATION_MAX_CONFLICT_LEVEL=%r: HIGH conflict never allows ENTER NOW, using MEDIUM", conflict)
+        conflict = "MEDIUM"
+    return Config(enabled=_get("CONFIRMATION_SYSTEM_ENABLED").lower() in ("1", "true", "yes", "on"), mode=mode,
+                  enter_score=enter, wait_score=wait, min_confidence=_int("CONFIRMATION_MIN_CONFIDENCE", 70, 0, 100),
+                  max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
+                  max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440))
