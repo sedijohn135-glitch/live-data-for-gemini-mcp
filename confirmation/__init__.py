@@ -331,7 +331,7 @@ def status_text(root):
     month = max({**box["monthly"], **box.get("made", {})}, default=None)
     if month:
         lines.append("Monthly report so far:\n" + accountant.month_report(box, month, cfg.money_per_r,
-                                                                         cfg.monthly_costs))
+                                                                          cfg.monthly_costs, cfg.bench))
     return "\n".join(lines if len(lines) > 1 else lines + ["- no setups"])
 
 
@@ -346,4 +346,6 @@ def health(root):
             "daily": box["daily"], "monthly": box["monthly"], "made": box.get("made", {}),
             "gates": box.get("gates", {}),
             "warnings": {k: len(v.get("warnings") or []) for k, v in sorted(box["files"].items())
-                         if v.get("warnings")}}
+                         if v.get("warnings")},
+            "proposals": sorted(k for k, n in (box.get("staffNotes") or {}).items()
+                                if isinstance(n, dict) and n.get("proposed") and k not in cfg.bench)}

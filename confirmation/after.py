@@ -36,7 +36,7 @@ def pay(box, rec, worked, now=None):
     if not first:
         return
     supervisor.gate_costs(box, rec, worked)
-    text = supervisor.post_mortem(rec, worked)
+    text = supervisor.post_mortem(rec, worked, box, now)
     if text:
         box["outbox"].append([now or rec.get("updated") or rec["setup"]["timestamp"], text])
 

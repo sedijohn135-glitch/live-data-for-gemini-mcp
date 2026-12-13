@@ -212,9 +212,10 @@ def gate_costs(box, rec, worked):
         box.setdefault("gates", {}).setdefault(k, [0, 0])[not worked] += 1
 
 
-def post_mortem(rec, worked):
+def post_mortem(rec, worked, box=None, now=None):
     """The market answered against the decision (ENTER NOW and the SL first, or no entry and TP1 first): who was
-    wrong and who was right, in their own words, and the cause. -> text or None."""
+    wrong and who was right, in their own words, and the cause (PAKUJDESI, RRETHANË, MAKINË); writes the blame into
+    the workers' files when `box` is given. -> text or None."""
     why, entered, st = rec.get("why"), bool(rec.get("enterSent")), rec["setup"]
     if not why or entered == bool(worked):
         return None
@@ -229,10 +230,27 @@ def post_mortem(rec, worked):
         lines += [f"E gabuan ({said[0]}):", *[f"• {k}: {w}" for k, w in wrong[:6]]]
     if right:
         lines += [f"E kishin të drejtë ({said[1]}):", *[f"• {k}: {w}" for k, w in right[:4]]]
+    defects = dict(why.get("defects") or {})
+    defects.update(rec.get("defects") or {})
+    careless = [(k, defects[k]) for k, _ in wrong if k in defects] or list(defects.items())
+    care = ("PAKUJDESI: " + "; ".join(f"{k} ({d})" for k, d in careless[:2])) if careless else None
     mach = ("MAKINË: rregullat e lanë ENTER NOW të kalojë" if entered
             else "MAKINË: e mbajtën jashtë " + ("; ".join(why["gates"]) or "rregullat"))
     circ = "RRETHANË: " + ", ".join(why["flags"]) if why["flags"] else None
-    first, second = (circ, mach) if entered and circ else (mach, circ)
+    causes = [x for x in [care, *([circ, mach] if entered and circ else [mach, circ])] if x]
+    first, second = causes[0], (causes[1] if len(causes) > 1 else None)
+    if box is not None:
+        t = rec.get("updated") or st.get("timestamp", 0) if now is None else now
+        blamed = {k: ("PAKUJDESI" if k in defects else ("RRETHANË" if circ and entered else "MAKINË"))
+                  for k, _ in wrong}
+        for k in defects:
+            blamed.setdefault(k, "PAKUJDESI")
+        for k, cause in blamed.items():
+            entry = box.setdefault("files", {}).setdefault(k, {})
+            entry["blames"] = entry.get("blames", 0) + 1
+            bl = entry.setdefault("blame", [])
+            bl.append([t, st["setupId"], cause])
+            del bl[:-MAX_WARNINGS]
     return "\n".join(lines + ["Shkaku: " + first + (f"; edhe {second}" if second else "") + "."])
 
 
@@ -242,43 +260,54 @@ CASES = 30  # a worker's record counts only after this many cases
 
 def sheet(box, bench=(), now=None):
     """The staff sheet from the ledger ({worker: [right, wrong]}) and spot-check files -> {worker: cases, right, wrong,
-    accuracy, warnings, recentWarnings, status, weight, vote}. Earned weight: 1 until 30 cases, then 1 ± up to 0.3
-    (accuracy 75%+: 1.3; 25% or less: 0.7). PROBATION (accuracy under 45% after 30 cases): weight ×0.5 and half a vote.
-    BENCHED (only the owner, with CONFIRMATION_BENCH): out of the vote and the weights. The walls are never on
-    probation or benched."""
+    accuracy, warnings, recentWarnings, blames, status, weight, vote}. Earned weight: 1 until 30 cases, then 1 ± up to
+    0.3 (accuracy 75%+: 1.3; 25% or less: 0.7). PROBATION (accuracy under 45% after 30 cases, or 3+ warnings in 7
+    days): weight ×0.5 and half a vote. BENCHED (only the owner, with CONFIRMATION_BENCH): out of the vote and the
+    weights. The walls are never on probation or benched."""
     ledger, stored, files = box.get("ledger") or {}, box.get("files") or {}, {}
     for k in set(ledger) | set(bench) | set(stored):
         right, wrong = ledger.get(k, [0, 0])
         n = right + wrong
         acc = right / n if n else 0.5
-        ws = (stored.get(k) or {}).get("warnings") or []
+        f_doc = stored.get(k) or {}
+        ws = f_doc.get("warnings") or []
         recent = sum(1 for w in ws if isinstance(w, (list, tuple)) and (now is None or now - w[0] <= WEEK_MS))
         earned = 1.0 if n < CASES else 1 + 0.3 * max(-1.0, min(1.0, (acc - 0.5) / 0.25))
-        status = "ACTIVE" if k in WALLS else "BENCHED" if k in bench else \
-            "PROBATION" if n >= CASES and acc < 0.45 else "ACTIVE"
+        prob = (n >= CASES and acc < 0.45) or recent >= 3
+        status = "ACTIVE" if k in WALLS else "BENCHED" if k in bench else "PROBATION" if prob else "ACTIVE"
         vote = {"ACTIVE": 1, "PROBATION": 0.5, "BENCHED": 0}[status]
         files[k] = {"cases": n, "right": right, "wrong": wrong, "accuracy": round(100 * acc) if n else None,
-                    "warnings": len(ws), "recentWarnings": recent, "status": status,
-                    "weight": round(earned * vote, 2), "vote": vote}
+                    "warnings": len(ws), "recentWarnings": recent, "blames": f_doc.get("blames", 0),
+                    "status": status, "weight": round(earned * vote, 2), "vote": vote}
     return files
 
 
 def discipline(box, files):
-    """A worker that falls on probation: one Telegram note; 30 cases later, still on probation: one removal proposal
-    (the owner decides: CONFIRMATION_BENCH on Railway); back above 45%: one note that it left probation."""
+    """A worker that falls on probation (accuracy <45% after 30 cases, or 3+ warnings in 7 days): one Telegram note;
+    still bad (30 more cases or 3 more warnings on probation): one removal proposal (the owner decides:
+    CONFIRMATION_BENCH on Railway); back to ACTIVE: one recovery note."""
     seen, out = box.setdefault("staffNotes", {}), []
     for k, f in sorted(files.items()):
         note = seen.get(k)
+        low_acc = f["cases"] >= CASES and (f["accuracy"] or 0) < 45
         if f["status"] == "PROBATION" and note is None:
-            seen[k] = {"at": f["cases"], "proposed": False}
-            out.append(f"📋 PËRGJEGJËSI · {k} në PROVË\nSaktësia {f['accuracy']}% pas {f['cases']} rastesh (nën "
-                       "45%). Tani ka gjysmë vote dhe peshë ×0.5. Nëse nuk përmirësohet, do të propozoj ta heqësh.")
-        elif f["status"] == "PROBATION" and not note["proposed"] and f["cases"] - note["at"] >= CASES:
+            seen[k] = {"at": f["cases"], "warns": f.get("warnings", 0), "proposed": False}
+            why = (f"Saktësia {f['accuracy']}% pas {f['cases']} rastesh (nën 45%)." if low_acc
+                   else f"{f['recentWarnings']} paralajmërime në 7 ditët e fundit (pakujdesi në kontrolle).")
+            out.append(f"📋 PËRGJEGJËSI · {k} në PROVË\n{why} Tani ka gjysmë vote dhe peshë ×0.5. Nëse nuk "
+                       "përmirësohet, do të propozoj ta heqësh.")
+        elif f["status"] == "PROBATION" and not note["proposed"] and (
+                f["cases"] - note["at"] >= CASES or f.get("warnings", 0) - note.get("warns", 0) >= 3):
             note["proposed"] = True
-            out.append(f"🗳 PËRGJEGJËSI · propozim: hiqe {k}\nEdhe pas {f['cases'] - note['at']} rastesh të tjera "
-                       f"saktësia është {f['accuracy']}%. Për ta hequr nga vota vendos CONFIRMATION_BENCH={k} në "
-                       "Railway. Vendimi është yti.")
+            more_cases = f["cases"] - note["at"] >= CASES
+            why = (f"Edhe pas {f['cases'] - note['at']} rastesh të tjera saktësia është {f['accuracy']}%."
+                   if more_cases else f"Edhe {f['warnings'] - note.get('warns', 0)} paralajmërime të tjera në provë "
+                                      f"({f['recentWarnings']} në 7 ditë).")
+            out.append(f"🗳 PËRGJEGJËSI · propozim: hiqe {k}\n{why} Për ta hequr nga vota vendos "
+                       f"CONFIRMATION_BENCH={k} në Railway. Vendimi është yti.")
         elif f["status"] == "ACTIVE" and note is not None:
             del seen[k]
-            out.append(f"✅ PËRGJEGJËSI · {k} doli nga prova: saktësia {f['accuracy']}% pas {f['cases']} rastesh.")
+            tail = (f"saktësia {f['accuracy']}% pas {f['cases']} rastesh." if f["accuracy"] is not None
+                    else "pa paralajmërime të reja në 7 ditët e fundit.")
+            out.append(f"✅ PËRGJEGJËSI · {k} doli nga prova: {tail}")
     return out
