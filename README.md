@@ -261,6 +261,15 @@ nuk e bën, kjo është divergjencë SMT: një provë në favor të setup-it. Ku
 ai nuk jep mendim; një setup nuk e bllokon kurrë. Çiftet ndryshohen me `CONFIRMATION_SMT_PAIRS` (p.sh.
 `XAUUSD:XAGUSD,XAUUSD:EURUSD,BTCUSD:ETHUSD`, që është edhe parazgjedhja; `off` e fik).
 
+### Fleta e punëtorëve (Përgjegjësi)
+
+Përgjegjësi mban për çdo punëtor një fletë: rastet, sa herë e kishte të drejtë dhe saktësinë. Pas 30 rasteve punëtori
+fiton peshë nga 0.7 deri në 1.3 sipas saktësisë (75% e lart: 1.3). Nëse saktësia bie nën 45%, ai kalon NË PROVË:
+gjysmë vote dhe gjysmë peshe, dhe në Telegram vjen një shënim. Nëse 30 raste më vonë është ende në provë, vjen një
+propozim për ta hequr. Heqjen e vendos pronari: `CONFIRMATION_BENCH` në Railway (p.sh. `htf,ltf`) e nxjerr punëtorin nga
+vota. Muret (zona, price action, RR, invalidimi, të dhënat, lajmet, spread-i) nuk hiqen kurrë. `/status` tregon
+punëtorët që kanë peshë ose status tjetër.
+
 ### Përgjegjësi: linja dhe "pse doli gabim"
 
 Nëse një punëtor ngec (rrëzohet) për 30 sekonda ose më shumë, Përgjegjësi dërgon një herë "⛔ LINJA U NDAL" me emrin

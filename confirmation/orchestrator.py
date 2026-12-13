@@ -47,7 +47,7 @@ def call(module, data, used=None):
     return out
 
 
-def evaluate(rec, snap, cfg, now):
+def evaluate(rec, snap, cfg, now, staff=None):
     """rec: the stored record (setup + memory); snap: market.snapshot(). -> {reports, qc, consensus, final, message}."""
     st = rec["setup"]
     g = geo(st)
@@ -62,7 +62,8 @@ def evaluate(rec, snap, cfg, now):
             "partners": {p: [flip(b, g.s) for b in m1 if b[0] >= cut]  # the SMT twins, mirrored like the setup
                          for p, m1 in (snap.get("partners") or {}).items()},
             "h4Up": snap["h4Up"], "news": snap["news"], "spreadBaseline": snap["spreadBaseline"],
-            "dataAgeMs": snap["dataAgeMs"], "maxAgeMin": cfg.max_age_min}
+            "dataAgeMs": snap["dataAgeMs"], "maxAgeMin": cfg.max_age_min,
+            "staff": staff or {}}  # the Përgjegjësi's sheet: earned weights and votes
     used, reports = {}, {}
     zt = reports["zoneTouch"] = call(zone_touch, data, used)
     data["touch"] = {k: zt.get(k) for k in ("touched", "touchTime", "touchPrice", "visitStart", "touchCount",

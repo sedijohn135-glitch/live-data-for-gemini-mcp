@@ -16,7 +16,7 @@ You may allow ENTER NOW only when: the zone was touched properly; price action s
 supports or at least does not oppose; liquidity supports or is neutral; momentum is acceptable; RR is valid; there
 is no hard invalidation; the score is above the threshold; confidence is acceptable; risk notes are included.
 If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved too far, MISSED_MOVE.""",
-    inputs=("setup", "geo", "reports", "qc", "consensus", "memory", "cfg", "now", "inspection"),
+    inputs=("setup", "geo", "reports", "qc", "consensus", "memory", "cfg", "now", "inspection", "staff"),
     forbidden=NEVER[:2] + NEVER[3:] + ("ignore a hard invalidation", "confirm from a single agent",
                                        "give ENTER NOW twice for one setup"),
     scoring="In order: invalidated (confidence >= 80) -> INVALIDATED / EXPIRED; TP1 traded after the touch -> "
@@ -80,7 +80,7 @@ GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "priceAction", "structure", "l
              "alreadySent")
 
 
-def gates(r, qc, cons, mem, cfg, conf, score):
+def gates(r, qc, cons, mem, cfg, conf, score, staff=None):
     """The ENTER NOW gates that fail, as (key, text) (empty = all pass)."""
     zt, pa, ms, lq, mo, rk = (r[k] for k in ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum",
                                              "riskReward"))
@@ -92,6 +92,8 @@ def gates(r, qc, cons, mem, cfg, conf, score):
     weak = [i for i in qc["issues"] if "weak_evidence" in i and i.split(":")[0] in core_s]
     b_o = [k for k in BOARD if k in r and stance(r[k]) == "AGAINST" and not r[k]["needsMoreData"]]
     b_s = [k for k in BOARD if k in r and stance(r[k]) == "SUPPORT"]
+    vote = lambda k: (staff or {}).get(k, {}).get("vote", 1)  # noqa: E731  the sheet: probation 0.5, benched 0
+    core_v, bo, bs = (sum(vote(k) for k in x) for x in (core_s, b_o, b_s))
     checks = (
         (qc["qualityOk"], f"data quality not OK ({qc['overallDataQuality']}/100"
                           + (f"; {qc['issues'][0]}" if qc["issues"] else "") + ")"),
@@ -105,7 +107,7 @@ def gates(r, qc, cons, mem, cfg, conf, score):
         (mo["status"] in ("PASS", "CAUTION") and mo["momentumBias"] != "AGAINST_SETUP",
          f"momentum not acceptable ({mo['summary']})"),
         (rk["status"] == "PASS", f"risk/RR not acceptable ({rk['summary']})"),
-        (len(core_s) >= 3, f"only {len(core_s)} of {len(CORE)} core agents support ({', '.join(core_s) or 'none'})"),
+        (core_v >= 3, f"only {core_v:g} of {len(CORE)} core agents support ({', '.join(core_s) or 'none'})"),
         (cons["conflictLevel"] in allowed, f"conflict {cons['conflictLevel']} between the agents"),
         (conf >= cfg.min_confidence, f"confidence {conf} below {cfg.min_confidence}"),
         (not cons["majorRisks"], "major risks: " + ", ".join(cons["majorRisks"])),
@@ -115,7 +117,7 @@ def gates(r, qc, cons, mem, cfg, conf, score):
             "invalidation is clean and conflict LOW)"
             if score >= cfg.enter_score - 10 else "")),
         (not weak, "weak evidence behind: " + ", ".join(i.split(":")[0] for i in weak)),
-        (len(b_o) < 3 or len(b_o) <= len(b_s), "the specialist board is against: "
+        (bo < 3 or bo <= bs, "the specialist board is against: "
          + "; ".join(f"{k} ({r[k]['summary']})" for k in b_o)),
         (not mem["enterSent"], "ENTER NOW was already sent for this setup"))
     return [(key, text) for key, (ok, text) in zip(GATE_KEYS, checks, strict=True) if not ok]
@@ -139,7 +141,7 @@ def run(ctx):
         return decide(ctx, "WAIT", score, conf, [f"possible invalidation, not confirmed: {inv['reason']}"])
     if zt["touchQuality"] == "ZONE_CONSUMED":
         return decide(ctx, "AVOID", score, conf, zt["evidenceAgainst"][:1])
-    found = gates(r, qc, cons, mem, cfg, conf, score)
+    found = gates(r, qc, cons, mem, cfg, conf, score, ctx.get("staff"))
     failed, keys = [t for _, t in found], [k for k, _ in found]
     if not failed:
         held = mem["gateSince"] is not None and now - mem["gateSince"] >= HOLD_MS

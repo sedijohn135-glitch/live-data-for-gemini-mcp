@@ -165,8 +165,8 @@ def check_real_day():
     one ENTER NOW, before its move to TP1. Against the H4 trend or with the trend unknown it waits (no ENTER)."""
     m1, seen, original = load(DEMO_CSV), [], orchestrator.evaluate
 
-    def checked(rec, snap, cfg, now):
-        ev = original(rec, snap, cfg, now)
+    def checked(rec, snap, cfg, now, staff=None):
+        ev = original(rec, snap, cfg, now, staff)
         for key, r in [*ev["reports"].items(), ("qc", ev["qc"]), ("consensus", ev["consensus"]),
                        ("final", ev["final"])]:
             assert not validate(r, SPECS[key]), (key, validate(r, SPECS[key]))
@@ -623,6 +623,36 @@ def check_no_execution():
             assert token not in text, (path.name, token)
 
 
+def check_staff():
+    """The staff sheet: earned weights after 30 cases, probation (half a vote) under 45%, the owner's bench, the walls
+    never touched; each discipline note goes out once; benched core workers take their votes out of an ENTER NOW."""
+    import dataclasses
+
+    from confirmation.agents import supervisor as sv
+    box = {"ledger": {"marketStructure": [10, 25], "priceAction": [5, 30], "momentum": [20, 5], "liquidity": [30, 6]}}
+    files = sv.sheet(box, ("htf", "zoneTouch"))
+    ms = files["marketStructure"]
+    earned = 1 + 0.3 * (10 / 35 - 0.5) / 0.25  # 29% after 35 cases
+    assert (ms["status"], ms["vote"], ms["weight"]) == ("PROBATION", 0.5, round(earned / 2, 2))
+    assert (files["priceAction"]["status"], files["priceAction"]["weight"]) == ("ACTIVE", 0.7)  # a wall: no probation
+    assert files["momentum"]["weight"] == 1.0 and files["liquidity"]["weight"] == 1.3  # under 30 cases / 83%
+    assert (files["htf"]["status"], files["htf"]["vote"], files["zoneTouch"]["status"]) == ("BENCHED", 0, "ACTIVE")
+    notes = sv.discipline(box, files)
+    assert len(notes) == 1 and "marketStructure në PROVË" in notes[0] and not sv.discipline(box, files), notes
+    box["ledger"]["marketStructure"] = [20, 45]  # 30 cases later, still 31%: a removal proposal, once
+    files = sv.sheet(box)
+    notes = sv.discipline(box, files)
+    assert len(notes) == 1 and "CONFIRMATION_BENCH=marketStructure" in notes[0] and not sv.discipline(box, files)
+    box["ledger"]["marketStructure"] = [60, 45]  # 57%: back from probation
+    notes = sv.discipline(box, sv.sheet(box))
+    assert len(notes) == 1 and "doli nga prova" in notes[0], notes
+    m1 = textbook(False)  # the owner benches three core workers: the clean setup has 2 votes left, no ENTER NOW
+    cfg = dataclasses.replace(CFG, bench=("marketStructure", "liquidity", "momentum"))
+    box, _, _ = replay(m1, [("A", BUY)], DAY2(14, 45), m1[-1][0] + MIN, 10, True, 0.25, cfg=cfg)
+    rec = next(iter(box["records"].values()))
+    assert rec["state"] != "CONFIRMED_ENTRY" and "core3of5" in rec["why"]["keys"], (rec["state"], rec.get("why"))
+
+
 def check_smt():
     """The Intermarket Agent: a new extreme that a twin did not make is an SMT divergence in favour; never against."""
     from confirmation import simulate
@@ -745,6 +775,7 @@ def main():
     check_inspector()
     check_board_agents()
     check_follow_agents()
+    check_staff()
     check_smt()
     check_daily_guard()
     check_month_report()
