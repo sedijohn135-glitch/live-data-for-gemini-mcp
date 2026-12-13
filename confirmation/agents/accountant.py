@@ -105,6 +105,10 @@ def month_report(box, month, money_per_r=0.0, costs=0.0):
                       ("Punëtorët më të dobët", [x for x in led[::-1][:3] if x not in best])):
         if xs:
             lines.append(f"{title} (gjithsej): " + ", ".join(f"{k} {r}/{r + w}" for k, r, w in xs) + ".")
+    gates = sorted(((k, w, lo) for k, (w, lo) in (box.get("gates") or {}).items() if w), key=lambda x: -x[1])[:3]
+    if gates:
+        lines.append("Portat që mbajtën jashtë më shumë fitues (gjithsej): "
+                     + ", ".join(f"{k} {w} fitues / {lo} humbës" for k, w, lo in gates) + ".")
     return "\n".join(lines)
 
 

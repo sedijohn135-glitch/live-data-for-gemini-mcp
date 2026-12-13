@@ -33,7 +33,10 @@ def pay(box, rec, worked, now=None):
     """The accountant pays the books; on a wrong decision the Përgjegjësi explains why, once per setup."""
     first = not rec.get("paid")
     accountant.pay(box, rec, worked, now)
-    text = first and supervisor.post_mortem(rec, worked)
+    if not first:
+        return
+    supervisor.gate_costs(box, rec, worked)
+    text = supervisor.post_mortem(rec, worked)
     if text:
         box["outbox"].append([now or rec.get("updated") or rec["setup"]["timestamp"], text])
 
