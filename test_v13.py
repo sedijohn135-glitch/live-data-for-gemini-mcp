@@ -3,7 +3,6 @@ import asyncio
 import json
 
 import v13
-from test_old import flipped
 from test_v6 import UTC, real_day
 
 MIN = v13.MIN
@@ -24,6 +23,11 @@ MIRROR = dict(side="SHORT", kurthi_extreme=3794, entry_zone_low=3785, entry_zone
 
 def candles(rows):
     return [(T0 + i * MIN, o, h, l, c, 100.0) for i, (o, h, l, c) in enumerate(rows)]
+
+
+def flipped(rows, c=7500):
+    """The same day upside down: a SELL that is the BUY's mirror image."""
+    return [(t, c - o, c - l, c - h, c - x, v) for t, o, h, l, x, v in rows]
 
 
 async def run(m1, setup, start, end, every=10_000):
@@ -172,11 +176,33 @@ def check_register_and_state():
     assert list(box) == ["setups", "outbox"] and len(box["setups"]) == 1 and len(box["outbox"]) == 2
 
 
+async def check_shared_helpers():
+    """old.py's helpers, with which V13 and the factory follow a trade: BE after TP1, the stop at TP1 after TP2, a
+    late Telegram message (the removed Old Sniper bot's checks used to cover them)."""
+    old = v13.old
+    for bars, end, r in (([(104, 106.5, 103, 106), (106, 106.2, 103.9, 104)], "be", "+0.17R"),
+                         ([(104, 110.5, 103, 110), (110, 110.2, 105.9, 106)], "locked", "+0.83R")):
+        st = {"side": "BUY", "digits": 2, "tps": [106, 110, 115], "hit": 0, "status": "open", "stop": 100,
+              "entry": {"px": 104, "sl": 100}}
+        events = [ev for i, b in enumerate(bars) for ev in old.trade_bar(st, (i * MIN, *b), 1)]
+        assert events[-1] == end == st["status"], (events, st)
+        text = old.trade_text(st, end, "V13", "now")
+        assert f"{r} (1/3 te çdo TP)" in text, text
+    sent, box = [], {"outbox": [[0, "msg"]]}
+
+    async def send(text):
+        sent.append(text)
+        return True
+    await old.flush(box, 3 * MIN, send, lambda: None)
+    assert sent == ["⚠️ I VONUAR 3 min (Telegram nuk e mori në kohë)\nmsg"] and not box["outbox"], sent
+
+
 async def main():
     await check_real_day()
     await check_touch()
     await check_trade()
     check_register_and_state()
+    await check_shared_helpers()
     print("v13 checks passed")
 
 

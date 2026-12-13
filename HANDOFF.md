@@ -11,30 +11,19 @@ The owner decided this on 13 Dec 2026: "Old Sniper të fshihet komplet nga boti;
 - Quality over speed, but never so strict that every real setup is blocked. Don't rewrite what works.
 - **Tests.** After each phase:
   - all test files pass;
-  - `ruff check --select E,W,F --line-length 120 confirmation test_confirmation.py` is clean (main.py has 43 old
+  - `ruff check --select E,W,F --line-length 120 confirmation test_confirmation.py` is clean (main.py has 40 old
     errors: don't add any).
 - **Merging.** Merge into `claude/wizardly-keller-kal05c` (Railway deploys every merge). Then check the Railway logs
   for "multi-agent confirmation on" and "cTrader ready".
 
-## Phase 7: remove the Old Sniper bot
-- **Delete from `main.py`:**
-  - the MCP tools `watch_old`, `clear_old` and `get_old_status` (`_run_watch_old`, `_run_clear_old`,
-    `_run_old_status` and their `tool(...)` lines, around line 1289-1337);
-  - the loop's `await old.step(...)` (around line 896);
-  - every mention of Old in the server instructions (around line 397-410) and in the `watch_v13` docstring
-    ("setup goes to watch_old ...", around line 1361).
-- **Delete elsewhere:**
-  - the README section "Skill-i `old-sniper` ...";
-  - the old-sniper skill files, if they are in the repo;
-  - the Old bot's checks in `test_old.py`.
-- **Keep old.py's shared helpers.** The factory and V13 import them:
-  - `flip`, `last_swing`, `CHASE_R`, `FOLLOW`, `result`, `trade_bar`, `trade_text`, `flush`;
-  - the importers are `confirmation/after.py`, `agents/structure.py`, `agents/risk.py`, `confirmation/__init__.py`,
-    `orchestrator.py`, `v13.py` and `main.py`.
-  - In `old.py`, remove only the bot (`register`, `step`, its status and its texts).
-  - Grep that nothing still imports a deleted name.
-  - Any helper checks in `test_old.py` move to `test_confirmation.py`.
-- **Stored state:** state.json may still hold `root["old"]`. Ignore it, or drop it on load; never crash on it.
+## Phase 7: DONE (Old Sniper bot removed)
+- The tools `watch_old` / `clear_old` / `get_old_status`, the loop step, the README section, the old-sniper skill
+  files and `test_old.py` are gone. A stored `root["old"]` is dropped on load (it is no longer in `STATE_KEYS`).
+- `old.py` keeps only the shared helpers (`ensure_state(root, key)`, `flip`, `last_swing`, `trade_bar`, `result`,
+  `management`, `trade_text`, `flush` and their constants). Their checks are in `test_v13.py`
+  (`check_shared_helpers`).
+- The V13 skill now sends Turtle Soup Deferred setups to `watch_v6` (Scenario A), so the factory confirms them.
+  Its zip was rebuilt.
 
 ## Phase 8: V13 into the factory
 - **Converter.** Add `from_v13(symbol, watch, sc)` next to `from_v6` in `confirmation/__init__.py`. It turns a V13 setup
@@ -51,7 +40,7 @@ The owner decided this on 13 Dec 2026: "Old Sniper të fshihet komplet nga boti;
   - `clear_v13` never cancels the v6 setups of the same symbol, and v6 never cancels V13's.
 - **One voice.**
   - While the factory runs live, V13's own Telegram is muted, exactly like v6: pass `confirmation.muted(telegram)` to
-    `v13.step` (around main.py line 901). Its HYR TANI at the first touch would bypass the multi-agent decision.
+    `v13.step` (around main.py line 892). Its HYR TANI at the first touch would bypass the multi-agent decision.
   - In simulation mode V13 keeps sending.
 - **Intake.** The intake checks (RR, zone width, SL side, age) must accept V13's real setups. A rejection must say
   why in the reply.

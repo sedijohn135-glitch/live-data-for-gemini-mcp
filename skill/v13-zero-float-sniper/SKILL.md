@@ -115,7 +115,7 @@ Silver Bullet is **exactly** 3 windows: 3–4 AM, 10–11 AM, 2–3 PM. 3–4 PM
 | Model Entry | Watch Tool | Pse |
 |---|---|---|
 | **Zero Float / Shadow Entry** | `watch_v13` | HYR TANI në prekjen e parë të zonës (wick), pa pritur konfirmim: Zero Float ruhet |
-| **Turtle Soup Deferred** | `watch_old` | Konfirmim strukturor (CHoCH + displacement) |
+| **Turtle Soup Deferred** | `watch_v6` (Scenario A) | Konfirmim strukturor: e konfirmon fabrika (CHoCH, displacement, 30 punëtorë) |
 | **Momentum (2022/SB)** | `watch_v6` | Konfirmim 0.5R OK për këto |
 
 ⚠️ **NEVER** përdor `watch_v6` për Zero Float — do të hyn 67+ pt pas zonës → RR 1:0.4.
@@ -161,7 +161,7 @@ Minimume:
 ║ PDA ARRAY     : [type at entry]                          ║
 ║ CISD CONFIRM. : [Yes/No]                                 ║
 ║ KILL ZONE     : [name / weekend warning]                 ║
-║ WATCH TOOL    : watch_v13 / watch_old / watch_v6        ║
+║ WATCH TOOL    : watch_v13 / watch_v6                    ║
 ╠══════════════════════════════════════════════════════════╣
 ║ ⛔ INVALIDATION: M5 close [above/below] [level]          ║
 ╚══════════════════════════════════════════════════════════╝
@@ -206,7 +206,7 @@ beyond `invalidation`: close the trade), TP1-TP3 / SL, and ANULUA when the zone 
 `watch_v13` answers with an error, fix the level it names and call again. On NO SETUP: no call; `clear_v13` stops
 following a symbol, `get_v13_status` lists what is followed.
 
-For Turtle Soup Deferred: call `watch_old` with the setup.
+For Turtle Soup Deferred: call `watch_v6` with the setup as Scenario A (no Scenario B); the factory confirms it.
 For Momentum setups: call `watch_v6` with Scenario A.
 
 ## IRON RULES (never violate)

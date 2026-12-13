@@ -1,7 +1,7 @@
 """V13 Zero Float Sniper (skill v13-zero-float-sniper): the server fires HYR TANI at the first touch of the AI's entry
 zone and follows the trade on Telegram. V13 is Zero Float only: the entry is a LIMIT at the trap's (kurthi) wick
-extreme, and waiting for a confirmation would lose the zero float (Turtle Soup Deferred setups go to watch_old,
-momentum setups to watch_v6).
+extreme, and waiting for a confirmation would lose the zero float (Turtle Soup Deferred and momentum setups go
+to watch_v6).
 
 The AI registers side, kurthi extreme, entry zone, SL, TP1-TP3, invalidation and the unswept BSL / SSL levels of its
 pre-check (Bid prices). The server never places an order and never changes a level. Telegram:
@@ -12,7 +12,7 @@ pre-check (Bid prices). The server never places an order and never changes a lev
   LIMIT fills. In the registration minute only the live Bid counts: that candle holds prices from before it;
 - then the trade, on final M1 candles (a later candle exists, so even the close is final): STAGE 2 SWEEP once, when a
   wick goes beyond the zone's far edge short of the stop; INVALIDATION when an M5 candle (its last M1 candle) closes
-  beyond the invalidation: close the trade; TP1-TP3 / SL / BE as the Old Sniper follows its trades (old.trade_bar).
+  beyond the invalidation: close the trade; TP1-TP3 / SL / BE with old.trade_bar, as the factory follows its trades.
   Within one candle the adverse side comes first. An M5 close beyond the invalidation cannot come before the touch:
   price crosses the zone first.
 No trading hours anywhere.
@@ -80,7 +80,7 @@ async def advance(st, now, quote_fn, history_fn):
     if st["status"] == "open" and now < st["checked"] + MIN:
         return []  # no candle can have become final since the last look
     _, bid, ask = await quote_fn(st["symbol"])
-    # ponytail: catch-up limited to 300 M1 candles (5 h of downtime), as the Old Sniper's
+    # ponytail: catch-up limited to 300 M1 candles (5 h of downtime)
     got = await history_fn(st["symbol"], "M1", min(300, (now - st["checked"]) // MIN + 3), bid, now)
     bars = [old.flip(b, s) for b in got if b[0] >= st["checked"]]  # BUY terms, oldest first, the forming one last
     if st["status"] == "waiting":
