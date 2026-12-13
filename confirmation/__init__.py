@@ -18,7 +18,7 @@ from old import flush
 from v6 import stamp
 
 from . import after, orchestrator, state
-from .agents import ALL, accountant, intake
+from .agents import ALL, accountant, intake, supervisor
 from .config import settings
 from .contract import MIN
 from .market import Market
@@ -169,7 +169,7 @@ def muted(send):
 def step(box, snaps, cfg, now):
     """One evaluation of every active setup whose symbol has a snapshot (the live loop and the simulation).
     -> True when the stored state changed."""
-    changed = False
+    changed, stuck = False, {}
     report = accountant.month_end(box, now, cfg)
     if report:  # the month changed in Tirana: the closed month's report, once
         box["outbox"].append([now, report])
@@ -181,11 +181,13 @@ def step(box, snaps, cfg, now):
             continue
         try:
             ev = orchestrator.evaluate(rec, snap, cfg, now)
+            stuck.update(supervisor.stuck(ev))
             out = state.apply(box, rec, ev, now, cfg)
             if out and rec["state"] in state.TERMINAL:  # the decision ended the setup: what the agents follow now
                 act(box, rec, after.begin(box, rec, ev, snap, now), now, cfg)
         except Exception:
             log.exception("confirmation %s", rec["id"])
+            stuck[rec["id"]] = "vlerësimi u rrëzua (shih log-un)"
             continue
         fin = ev["final"]
         LAST[rec["id"]] = {"t": now, "verdicts": state.verdicts(ev), "failed": fin["failedGates"]}
@@ -203,10 +205,16 @@ def step(box, snaps, cfg, now):
             acts = after.advance(box, rec, snap, now)
         except Exception:
             log.exception("confirmation follow-up %s", rec["id"])
+            stuck[rec["id"]] = "ndjekja pas vendimit u rrëzua (shih log-un)"
             continue
         act(box, rec, acts, now, cfg)
         changed = changed or bool(acts) or not rec.get("follow") \
             or mark != (rec["follow"].get("seen"), rec["follow"].get("m5"))
+    halt = supervisor.line(box, stuck, now)
+    if halt:  # the Përgjegjësi stops the line, or starts it again
+        box["outbox"].append([now, halt])
+        del box["outbox"][:-state.OUTBOX]
+        changed = True
     return state.prune(box, now) or changed
 
 

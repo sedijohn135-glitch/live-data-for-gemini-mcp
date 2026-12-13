@@ -250,6 +250,14 @@ shmangur, R-të e tregtimeve të mbyllura dhe punëtorët më të saktë e më t
 (paratë për 1R) raporti tregon edhe paratë, dhe me `CONFIRMATION_MONTHLY_COSTS` (kostot e muajit: AI, Railway) edhe
 fitimin që mbetet. `/status` tregon raportin e muajit deri tani.
 
+### Përgjegjësi: linja dhe "pse doli gabim"
+
+Nëse një punëtor ngec (rrëzohet) për 30 sekonda ose më shumë, Përgjegjësi dërgon një herë "⛔ LINJA U NDAL" me emrin
+e punëtorit, dhe "✅ LINJA RINISI" kur punon sërish; ndërkohë asnjë ENTER NOW nuk del. Kur tregu e kundërshton vendimin
+(ENTER NOW dhe SL-ja e para, ose pa hyrje dhe TP1 i pari), ai dërgon "🔍 PËRGJEGJËSI · pse doli gabim": kush e gaboi dhe
+kush e kishte të drejtë, me fjalët e veta, dhe shkakun: MAKINË (rregullat) ose RRETHANË (lajme, spread, volatilitet,
+ora).
+
 ## Skill-i `old-sniper` (Old Sniper) dhe boti i konfirmimit
 `skill/old-sniper` është prompt-i yt Old Sniper (SMC Core, Liquidity Traps & Sweeps, Classical Patterns; një setup
 në JSON), me tekstin origjinal të pandryshuar. Në krye ka dy shtesa: të dhënat live dhe boti i Telegram-it. Është

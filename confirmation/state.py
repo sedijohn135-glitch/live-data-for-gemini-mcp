@@ -8,6 +8,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
+from .agents import supervisor
 from .agents.accountant import made, new_score
 from .agents.final import SPEC as FINAL
 from .contract import MIN
@@ -162,6 +163,7 @@ def apply(box, rec, ev, now, cfg):
     rec.update(decision=fin["finalDecision"], score=fin["finalScore"], confidence=fin["finalConfidence"])
     if rec["touch"] is not None and fin["finalDecision"] in ("ENTER NOW", "WAIT", "AVOID"):
         rec["board"] = fin["board"]  # the stances the agents are paid on once the market answers
+        rec["why"] = supervisor.snapshot(ev)  # the Përgjegjësi's notes, for a post-mortem
     fin["shouldNotifyTelegram"] = notify(rec, fin, to, first_touch, now, cfg)
     if to == "CONFIRMED_ENTRY":
         rec["enterSent"] = True
