@@ -1,28 +1,26 @@
-"""Agent 9 · Session / News / Spread: external conditions that lower signal quality. Never invents news: without a
-calendar it says no data."""
+"""Agent 9 · Session: one process, the clock. Which session it is and the hours that thin the market (rollover,
+Friday close, weekly open). News, spread and stale data are the News, Spread and Feed workers' processes; the
+Consensus Agent rebuilds their single old voice (consensus.voice) from the four parts' penalties."""
 from datetime import datetime
 
-from ..contract import MIN, NEVER, NY, Spec, report
+from ..contract import NEVER, NY, Spec, report
 
 SPEC = Spec(
-    name="SessionNewsSpreadAgent", key="session",
-    role="Detects external risk: session context, rollover, high-impact news (when a calendar exists), spread, "
-         "stale data.",
-    prompt="""You are the Session, News and Spread Agent. Your responsibility is to detect external risk conditions
-that can reduce signal quality. If no news API exists, do not hallucinate news. Return NOT_APPLICABLE or CAUTION only
-based on available data.
-Check the session, a high-impact news window if the calendar is available, the spread against its own recent
-baseline, abnormal market conditions (stale candles) and rollover / low-liquidity hours. Do not invent news: with no
-data, say no data. The session is context only: this repo uses no trading-hours filter for XAU and BTC.""",
-    inputs=("setup", "now", "news", "spread", "spreadBaseline", "dataAgeMs"),
-    forbidden=NEVER + ("invent or assume news events", "filter by trading hours"),
-    scoring="Start 100. BLOCK (WAIT): no closed M1 for 3+ min (MARKET_STALE); high-impact USD news within 30 min "
-            "(HIGH_IMPACT_NEWS, the config.yaml rule); spread >= 4x its baseline (ABNORMAL_SPREAD). Penalties: news "
-            "30-90 min ahead 25; spread >= 2.5x baseline 20; rollover 16:55-18:05 NY 20; Friday after 16:00 NY 10; "
-            "Sunday open 18:00-19:00 NY 10. No calendar -> NEWS_DATA_UNAVAILABLE, not checked, no penalty; a "
-            "non-USD symbol -> news not applicable. PASS >= 80, CAUTION below.",
-    output={"session": "Asia | London | New York | rollover", "newsStatus": "CLEAR | SOON | BLOCKED | NO_DATA | "
-            "NOT_APPLICABLE", "spreadRatio": "float or null"},
+    name="SessionAgent", key="session",
+    role="One process, the clock: the session name and the thin-liquidity hours (rollover, Friday close, weekly "
+         "open). Context only.",
+    prompt="""You are the Session Agent. Your one process is the clock: you name the trading session of the current
+New York time and you flag the hours that lower signal quality because liquidity is thin: the daily rollover, the
+approach of the Friday close and the weekly open on Sunday evening. You do not read news, the spread or the candles;
+the News, Spread and Feed workers own those processes. The session is context only: this repo uses no trading-hours
+filter for XAU and BTC, so you never block, you only lower the score.""",
+    inputs=("now",),
+    forbidden=NEVER + ("invent or assume news events", "filter by trading hours", "judge the spread or the feed"),
+    scoring="Penalty 0 plus: rollover 16:55-18:05 NY 20 (ROLLOVER); Friday after 16:00 NY 10 (FRIDAY_CLOSE); Sunday "
+            "18:00-19:00 NY 10 (WEEKLY_OPEN). Score 100 - penalty; PASS without a penalty (NO_OPINION), CAUTION "
+            "with one (WAIT). Confidence 80. Never a block.",
+    output={"session": "Asia | London | New York | rollover", "penalty": "int: points this part takes off the old "
+            "single Session/News/Spread voice"},
     recommendations=("WAIT", "NO_OPINION"),
 )
 
@@ -33,70 +31,18 @@ def session_of(t):
 
 
 def run(ctx):
-    now, sym = ctx["now"], ctx["setup"]["symbol"]
-    t = datetime.fromtimestamp(now / 1000, NY)
-    score, ev_for, ev_against, flags, block, conf = 100, [], [], [], False, 80
-    age = ctx["dataAgeMs"]
-    if age is None or age > 3 * MIN:
-        block = True
-        ev_against.append("no closed M1 candle for 3+ minutes: market closed or feed lag" if age is not None
-                          else "no candles at all")
-        flags.append("MARKET_STALE")
-    name = session_of(t)
-    ev_for.append(f"{name} session ({t:%a %H:%M} NY): context only")
+    t = datetime.fromtimestamp(ctx["now"] / 1000, NY)
+    name, penalty, ev_against, flags = session_of(t), 0, [], []
     minute = t.hour * 60 + t.minute
     windows = ((16 * 60 + 55 <= minute < 18 * 60 + 5, 20, "ROLLOVER", "daily rollover: thin liquidity"),
                (t.weekday() == 4 and t.hour >= 16, 10, "FRIDAY_CLOSE", "Friday close approaching"),
                (t.weekday() == 6 and 18 <= t.hour < 19, 10, "WEEKLY_OPEN", "weekly open: thin market"))
     for hit, pts, flag, text in windows:
         if hit:
-            score -= pts
+            penalty += pts
             ev_against.append(text)
             flags.append(flag)
-    news = ctx["news"]
-    if not ("USD" in sym or sym.startswith(("XAU", "BTC"))):
-        status = "NOT_APPLICABLE"
-        ev_for.append("news: the calendar covers USD events only, not this symbol")
-    elif news is None:
-        status = "NO_DATA"
-        ev_against.append("news: no calendar data, not checked")
-        flags.append("NEWS_DATA_UNAVAILABLE")
-    else:
-        conf += 10
-        near = [e for e in news if abs(e["ms"] - now) <= 30 * MIN]
-        soon = [e for e in news if 30 * MIN < e["ms"] - now <= 90 * MIN]
-        if near:
-            status, block = "BLOCKED", True
-            ev_against.append(f"high-impact USD news within 30 min: {near[0]['title']}")
-            flags.append("HIGH_IMPACT_NEWS")
-        elif soon:
-            status, score = "SOON", score - 25
-            ev_against.append(f"high-impact USD news in {(soon[0]['ms'] - now) // MIN} min: {soon[0]['title']}")
-            flags.append("NEWS_SOON")
-        else:
-            status = "CLEAR"
-            ev_for.append("no high-impact USD news within 90 min")
-    spread, base, ratio = ctx["spread"], ctx["spreadBaseline"], None
-    if spread is None or not base:
-        ev_against.append("spread: " + ("no quote" if spread is None else "baseline not ready yet, not judged"))
-        flags.append("SPREAD_NOT_JUDGED")
-    else:
-        conf += 5
-        ratio = spread / base
-        if ratio >= 4:
-            block = True
-            ev_against.append(f"spread {ratio:.1f}x its baseline: abnormal")
-            flags.append("ABNORMAL_SPREAD")
-        elif ratio >= 2.5:
-            score -= 20
-            ev_against.append(f"spread {ratio:.1f}x its baseline: wide")
-            flags.append("WIDE_SPREAD")
-        else:
-            ev_for.append(f"spread normal ({ratio:.1f}x baseline)")
-    st = "BLOCK" if block else "PASS" if score >= 80 else "CAUTION"
-    return report(SPEC, st, score if not block else min(score, 30), conf, evidence_for=ev_for,
-                  evidence_against=ev_against, flags=flags, hard_block=block,
-                  summary=f"{name}; news {status.lower().replace('_', ' ')}"
-                          + (f"; spread x{ratio:.1f}" if ratio else ""),
-                  recommendation="NO_OPINION" if st == "PASS" else "WAIT", session=name, newsStatus=status,
-                  spreadRatio=None if ratio is None else round(ratio, 2))
+    st = "CAUTION" if penalty else "PASS"
+    return report(SPEC, st, 100 - penalty, 80, evidence_for=[f"{name} session ({t:%a %H:%M} NY): context only"],
+                  evidence_against=ev_against, flags=flags, summary=name + (f" (-{penalty})" if penalty else ""),
+                  recommendation="NO_OPINION" if st == "PASS" else "WAIT", session=name, penalty=penalty)

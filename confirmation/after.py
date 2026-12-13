@@ -18,31 +18,20 @@ Read-only like the rest: nothing here can touch an order or a position."""
 from old import FOLLOW, flip, result, trade_bar, trade_text
 from v6 import stamp
 
-from .agents import false_confirm, manager, manipulation
+from .agents import accountant, first30, hunter, manager
 from .contract import DERIVED, MIN, fmt, follow_mode, geo
 from .orchestrator import View
-from .state import new_score
 
 HUNT_MS = 60 * MIN
 OUTCOME_MS = 24 * 60 * MIN
 COOLDOWN = 10 * MIN  # between two CAUTION notes of the manager (DANGER goes at once)
 NOTES = 15           # manager notes per trade at most
 MANUAL = "Vendimi është yti në MT5: bot-i nuk hap, nuk ndryshon dhe nuk mbyll pozicione."
+pay = accountant.pay
 
 
 def name(st):
     return f"MULTI-AGENT · {st['symbol']} {st['direction']} · {st['setupId']}"
-
-
-def pay(box, rec, worked):
-    """The market answered: each agent's stance at the decision is right or wrong (once per setup)."""
-    if rec.get("paid"):
-        return
-    rec["paid"] = True
-    box.setdefault("score", new_score())["entered" if rec.get("enterSent") else "skipped"][not worked] += 1
-    for k, stance in (rec.get("board") or {}).items():
-        if stance != "NEUTRAL":
-            box.setdefault("ledger", {}).setdefault(k, [0, 0])[(stance == "SUPPORT") != worked] += 1
 
 
 def begin(box, rec, ev, snap, now):
@@ -50,9 +39,9 @@ def begin(box, rec, ev, snap, now):
     st, dec, inv = rec["setup"], ev["final"]["finalDecision"], ev["reports"]["invalidation"]
     touched = rec["touch"] is not None
     if touched and dec == "INVALIDATED" and inv.get("invalidationType") == "SL_TOUCHED":
-        pay(box, rec, False)
+        pay(box, rec, False, now)
     if dec == "MISSED_MOVE":
-        pay(box, rec, True)  # TP1 traded: the setup worked, without a confirmed entry
+        pay(box, rec, True, now)  # TP1 traded: the setup worked, without a confirmed entry
     mode = follow_mode(dec, inv.get("invalidationType"), st["setupId"], touched)
     if mode == "trade":
         px = (snap["ask"] if st["direction"] == "BUY" else snap["bid"]) or snap["bid"]  # what a manual entry paid
@@ -91,12 +80,11 @@ def trade(box, rec, snap, now):
         for e in trade_bar(tr, fb, s):
             acts.append(("send", trade_text(tr, e, title, stamp(tr["at"] or now))))
             if e in ("tp1", "sl"):
-                pay(box, rec, e == "tp1")
+                pay(box, rec, e == "tp1", tr["at"] or now)
         if tr["status"] != "open":
             break
     if tr["status"] != "open":  # closed: SL, BE, the rest at TP1 (locked) or every TP (won)
-        sc = box.setdefault("score", new_score())
-        sc.update(r=round(sc["r"] + result(tr), 2), closed=sc["closed"] + 1)
+        accountant.close_trade(box, result(tr), tr["at"] or now)
     if tr["status"] == "sl" and not st["setupId"].endswith(DERIVED):
         acts[-1] = ("send", acts[-1][1] + "\n👁 Agjentët ndjekin 60 min nëse ishte stop hunt: me prova nga tregu live "
                                           "vjen setup i ri, pa to vjen 'nuk ia vlen më të ndiqet'.")
@@ -116,13 +104,13 @@ def trade(box, rec, snap, now):
         data = {"setup": st, "geo": g, "trade": tr, "now": now, "bid": snap["bid"], "ask": snap["ask"],
                 "m1": [flip(b, s) for b in snap["m1"] if b[0] >= cut], "m5": [flip(b, s) for b in m5 if b[0] >= cut]}
         if not f["fcDone"]:
-            fc = false_confirm.after_entry(View(data, false_confirm.SPEC.inputs))
+            fc = first30.run(View(data, first30.SPEC.inputs))
             if fc["falseConfirmation"]:
                 acts.append(("send", "\n".join([f"❌ {title} · KONFIRMIMI DOLI I RREMË",
                                                 *[f"• {x}" for x in fc["proofs"]],
                                                 "Konfirmimi i hyrjes u rrëzua në 30 minutat e para: mendo të "
                                                 "dalësh herët ose ta mbrosh trade-in.", MANUAL])))
-            f["fcDone"] = fc["falseConfirmation"] or now - tr["entry"]["t"] >= false_confirm.AFTER_MS
+            f["fcDone"] = fc["falseConfirmation"] or now - tr["entry"]["t"] >= first30.AFTER_MS
         acts += notes(f, manager.run(View(data, manager.SPEC.inputs)), title, now)
     return acts
 
@@ -165,10 +153,10 @@ def hunt(box, rec, snap, now):
     data = {"setup": st, "geo": g, "now": now, "hunt": {"from": f["from"], "until": f["until"]},
             "m1": [flip(b, g.s) for b in m1 if b[0] >= f["from"] - 40 * MIN],
             "m5": [flip(b, g.s) for b in snap["m5"] if b[0] >= f["from"] - 70 * MIN]}
-    rep = manipulation.hunt(View(data, manipulation.SPEC.inputs))
+    rep = hunter.run(View(data, hunter.SPEC.inputs))
     sl_taken = any(flip(b, g.s)[3] <= g.sl for b in m1 if b[0] >= f["from"])
     if sl_taken and (rep["trapDetected"] or rep["dead"]):
-        pay(box, rec, False)
+        pay(box, rec, False, now)
     if rep["trapDetected"]:
         new = rep["newSetup"]  # the original setup still gets the market's answer (its TP1 or SL), without a message
         rec["follow"] = None if sl_taken else {"mode": "outcome", "since": now, "until": now + OUTCOME_MS,
@@ -213,7 +201,7 @@ def outcome(box, rec, snap, now):
             rec["follow"] = None
         return []
     rec["follow"] = None
-    pay(box, rec, got[0] == "TP1")
+    pay(box, rec, got[0] == "TP1", got[1])
     if f.get("silent") or f["quiet"] and got[0] == "SL":
         return []  # the agents called it dead and the market agreed, or the -SH setup speaks for it
     tp1, sl = fmt(st["takeProfits"][0], d), fmt(st["stopLoss"], d)

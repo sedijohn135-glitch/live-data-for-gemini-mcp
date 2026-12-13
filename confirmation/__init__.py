@@ -1,12 +1,13 @@
 """Multi-Agent Confirmation (quality first) for MULTISNIPER07 v6.0 setups.
 
-23 deterministic agents (confirmation/agents/) judge each Master V6 scenario on live IC Markets data every
+29 deterministic agents (confirmation/agents/) judge each Master V6 scenario on live IC Markets data every
 CONFIRMATION_AGENT_INTERVAL_MS, the Final Decision Agent alone decides (ENTER NOW, WAIT, AVOID, INVALIDATED,
 CANCELLED, EXPIRED or MISSED_MOVE) and the Final Inspector checks the product before it is sent. After the decision the
-agents keep following (confirmation/after.py): the trade to TP / SL / BE with the Trade Health Manager, the stop hunt
-that turns into a new setup or a dead one, what the market did after a 'no entry'. Telegram is the bridge: the human
-reads the message and, only if they decide to, enters manually in MT5 Mobile. The system never trades: no order, no
-execution, no position change, no MT5 / cTrader execution (there is no broker code in this package at all).
+agents keep following (confirmation/after.py): the trade to TP / SL / BE with the Trade Health Manager and the First 30
+Minutes Guard, the stop hunt that turns into a new setup or a dead one (Stop Hunt Agent), what the market did after a
+'no entry', and the Accountant's books. Telegram is the bridge: the human reads the message and, only if they decide
+to, enters manually in MT5 Mobile. The system never trades: no order, no execution, no position change, no MT5 / cTrader
+execution (there is no broker code in this package at all).
 
 main.py calls ensure_state at start, on_register after watch_v6, on_clear after clear_v6, muted() around v6's own
 Telegram, run(deps) as a background task, and status_text / health for the read-only views."""
@@ -17,7 +18,7 @@ from old import flush
 from v6 import stamp
 
 from . import after, orchestrator, state
-from .agents import intake
+from .agents import ALL, intake
 from .config import settings
 from .contract import MIN
 from .market import Market
@@ -27,7 +28,8 @@ log = logging.getLogger("confirmation")
 LAST = {}  # setupId -> the latest evaluation's verdicts, in memory, for the status view
 JOURNAL = state.Journal(None)  # run() points it at DATA_DIR/confirmation.jsonl
 AGENT_KEYS = ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum", "riskReward", "invalidation",
-              "session", "manipulation", "patterns", "htf", "historian", "ltf", "falseConfirm", "volatility")
+              "session", "news", "spread", "feed", "manipulation", "patterns", "htf", "historian", "ltf",
+              "falseConfirm", "volatility")
 
 
 def ensure_state(root):
@@ -99,8 +101,9 @@ def on_register(root, symbol, watch, now):
     replaced = sum(_cancel(box, rec, "replaced by a new Master V6 analysis", now)
                    for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol])
     unfollow(box, symbol)
-    lines = [f"\nMulti-agent confirmation ({cfg.mode}): 23 agents confirm each scenario on live data; Telegram says "
-             "ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places no order)."
+    lines = [f"\nMulti-agent confirmation ({cfg.mode}): {len(ALL)} agents confirm each scenario on live data; "
+             "Telegram says ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places "
+             "no order)."
              + (" v6's own Telegram messages are off while it runs live." if cfg.mode == "live" else "")]
     for sc in watch["scenarios"]:
         rec, rep = register(box, from_v6(symbol, watch, sc), now, cfg)
@@ -299,4 +302,5 @@ def health(root):
             "active": sum(r["state"] not in state.TERMINAL for r in box["records"].values()),
             "finished": sum(r["state"] in state.TERMINAL for r in box["records"].values()),
             "following": sum(bool(r.get("follow")) for r in box["records"].values()),
-            "ledger": {k: f"{r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())}, "score": box["score"]}
+            "ledger": {k: f"{r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())}, "score": box["score"],
+            "daily": box["daily"], "monthly": box["monthly"]}

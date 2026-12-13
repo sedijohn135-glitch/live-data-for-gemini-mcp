@@ -12,10 +12,11 @@ from types import SimpleNamespace
 import confirmation
 import v6
 from confirmation import after, config, orchestrator, state
-from confirmation.agents import (ALL, SPECS, false_confirm, final, historian, inspector, intake, invalidation,
-                                 liquidity, manager, momentum, patterns, price_action, risk, session)
+from confirmation.agents import (ALL, SPECS, accountant, consensus, false_confirm, feed, final, first30, historian,
+                                 hunter, inspector, intake, invalidation, liquidity, manager, momentum, news, patterns,
+                                 price_action, risk, session, spread)
 from confirmation.config import Config
-from confirmation.contract import CORE, DERIVED, MIN, NEVER, geo, group, validate
+from confirmation.contract import CORE, DERIVED, MIN, NEVER, NY, geo, group, report, validate
 from confirmation.orchestrator import View
 from confirmation.simulate import DEMO, DEMO_CSV, load, replay
 
@@ -86,7 +87,7 @@ def entered(box, timeline):
 
 
 def check_specs():
-    assert len(ALL) == 23 == len(SPECS) == len({m.SPEC.name for m in ALL})
+    assert len(ALL) == 29 == len(SPECS) == len({m.SPEC.name for m in ALL})
     for m in ALL:
         s = m.SPEC
         assert s.name and s.role and len(s.prompt) > 150 and s.inputs and s.scoring and s.output, s.name
@@ -278,9 +279,9 @@ def check_quality_rules():
         "risk too far": (risk, lambda o, c: {
             **o(c), "status": "FAIL", "score": 10, "recommendation": "AVOID", "riskFlags": ["PRICE_TOO_FAR_FROM_ZONE"],
             "evidenceAgainst": ["test: too far"]} if touched(c) else o(c)),
-        "abnormal spread": (session, lambda o, c: {
+        "abnormal spread": (spread, lambda o, c: {
             **o(c), "status": "BLOCK", "score": 30, "hardBlock": True, "riskFlags": ["ABNORMAL_SPREAD"],
-            "evidenceAgainst": ["test: spread 5x"], "recommendation": "WAIT"} if c["now"] > DAY2(15, 14) else o(c)),
+            "evidenceAgainst": ["test: spread 5x"], "recommendation": "WAIT"}),
         "agent crash": (liquidity, boom),
         "schema violation": (momentum, lambda o, c: {k: v for k, v in o(c).items() if k != "efficiency"}),
     }
@@ -401,19 +402,133 @@ def check_follow_agents():
     assert not after.notes(f, rep, "T", t + MIN)  # the same proof is not sent twice
 
 
+def _old_session(ctx):
+    """The original combined SessionNewsSpreadAgent report, to prove the 4 split workers rebuild it identically."""
+    from datetime import datetime
+    now, sym = ctx["now"], ctx["setup"]["symbol"]
+    t = datetime.fromtimestamp(now / 1000, NY)
+    score, ev_for, ev_against, flags, block, conf = 100, [], [], [], False, 80
+    age = ctx["dataAgeMs"]
+    if age is None or age > 3 * MIN:
+        block = True
+        ev_against.append("no closed M1 candle for 3+ minutes: market closed or feed lag" if age is not None
+                          else "no candles at all")
+        flags.append("MARKET_STALE")
+    name = session.session_of(t)
+    ev_for.append(f"{name} session ({t:%a %H:%M} NY): context only")
+    minute = t.hour * 60 + t.minute
+    for hit, pts, flag, text in ((16 * 60 + 55 <= minute < 18 * 60 + 5, 20, "ROLLOVER",
+                                  "daily rollover: thin liquidity"),
+                                 (t.weekday() == 4 and t.hour >= 16, 10, "FRIDAY_CLOSE", "Friday close approaching"),
+                                 (t.weekday() == 6 and 18 <= t.hour < 19, 10, "WEEKLY_OPEN",
+                                  "weekly open: thin market")):
+        if hit:
+            score -= pts
+            ev_against.append(text)
+            flags.append(flag)
+    cal = ctx["news"]
+    if not ("USD" in sym or sym.startswith(("XAU", "BTC"))):
+        status = "NOT_APPLICABLE"
+        ev_for.append("news: the calendar covers USD events only, not this symbol")
+    elif cal is None:
+        status = "NO_DATA"
+        ev_against.append("news: no calendar data, not checked")
+        flags.append("NEWS_DATA_UNAVAILABLE")
+    else:
+        conf += 10
+        near = [e for e in cal if abs(e["ms"] - now) <= 30 * MIN]
+        soon = [e for e in cal if 30 * MIN < e["ms"] - now <= 90 * MIN]
+        if near:
+            status, block = "BLOCKED", True
+            ev_against.append(f"high-impact USD news within 30 min: {near[0]['title']}")
+            flags.append("HIGH_IMPACT_NEWS")
+        elif soon:
+            status, score = "SOON", score - 25
+            ev_against.append(f"high-impact USD news in {(soon[0]['ms'] - now) // MIN} min: {soon[0]['title']}")
+            flags.append("NEWS_SOON")
+        else:
+            status = "CLEAR"
+            ev_for.append("no high-impact USD news within 90 min")
+    sp, base, ratio = ctx["spread"], ctx["spreadBaseline"], None
+    if sp is None or not base:
+        ev_against.append("spread: " + ("no quote" if sp is None else "baseline not ready yet, not judged"))
+        flags.append("SPREAD_NOT_JUDGED")
+    else:
+        conf += 5
+        ratio = sp / base
+        if ratio >= 4:
+            block = True
+            ev_against.append(f"spread {ratio:.1f}x its baseline: abnormal")
+            flags.append("ABNORMAL_SPREAD")
+        elif ratio >= 2.5:
+            score -= 20
+            ev_against.append(f"spread {ratio:.1f}x its baseline: wide")
+            flags.append("WIDE_SPREAD")
+        else:
+            ev_for.append(f"spread normal ({ratio:.1f}x baseline)")
+    st = "BLOCK" if block else "PASS" if score >= 80 else "CAUTION"
+    return report(consensus.SPEC_VOICE, st, score if not block else min(score, 30), conf, evidence_for=ev_for,
+                  evidence_against=ev_against, flags=flags, hard_block=block,
+                  summary=f"{name}; news {status.lower().replace('_', ' ')}"
+                          + (f"; spread x{ratio:.1f}" if ratio else ""),
+                  recommendation="NO_OPINION" if st == "PASS" else "WAIT", session=name, newsStatus=status,
+                  spreadRatio=None if ratio is None else round(ratio, 2))
+
+
 def check_session():
     base = {"setup": {"symbol": "XAUUSD"}, "now": DAY2(15, 0), "news": [], "spread": 0.25, "spreadBaseline": 0.25,
             "dataAgeMs": 20_000}
-    for kw, status, flag in ((dict(), "PASS", None),
-                             (dict(news=[{"ms": DAY2(15, 20), "title": "CPI"}]), "BLOCK", "HIGH_IMPACT_NEWS"),
-                             (dict(news=[{"ms": DAY2(16, 0), "title": "CPI"}]), "CAUTION", "NEWS_SOON"),
-                             (dict(news=None), "PASS", "NEWS_DATA_UNAVAILABLE"),
-                             (dict(spreadBaseline=None), "PASS", "SPREAD_NOT_JUDGED"),
-                             (dict(spread=1.25), "BLOCK", "ABNORMAL_SPREAD"),
-                             (dict(dataAgeMs=None), "BLOCK", "MARKET_STALE")):
-        r = session.run({**base, **kw})
-        assert r["status"] == status and (flag is None or flag in r["riskFlags"]), (kw, r)
-        assert r["hardBlock"] == (status == "BLOCK") and not validate(r, session.SPEC), (kw, r)
+    for mod, kw, status, flag in (
+            (session, dict(), "PASS", None),
+            (session, dict(now=DAY2(22, 15)), "CAUTION", "ROLLOVER"),
+            (session, dict(now=DAY4(21, 30)), "CAUTION", "FRIDAY_CLOSE"),
+            (news, dict(), "PASS", None),
+            (news, dict(news=[{"ms": DAY2(15, 20), "title": "CPI"}]), "BLOCK", "HIGH_IMPACT_NEWS"),
+            (news, dict(news=[{"ms": DAY2(16, 0), "title": "CPI"}]), "CAUTION", "NEWS_SOON"),
+            (news, dict(news=None), "PASS", "NEWS_DATA_UNAVAILABLE"),
+            (news, dict(setup={"symbol": "EURGBP"}), "NOT_APPLICABLE", None),
+            (spread, dict(spreadBaseline=None), "PASS", "SPREAD_NOT_JUDGED"),
+            (spread, dict(spread=0.70), "CAUTION", "WIDE_SPREAD"),
+            (spread, dict(spread=1.25), "BLOCK", "ABNORMAL_SPREAD"),
+            (feed, dict(), "PASS", None),
+            (feed, dict(dataAgeMs=None), "BLOCK", "MARKET_STALE")):
+        r = mod.run({**base, **kw})
+        assert r["status"] == status and (flag is None or flag in r["riskFlags"]), (mod.SPEC.key, kw, r)
+        assert r["hardBlock"] == (status == "BLOCK") and not validate(r, mod.SPEC), (mod.SPEC.key, kw, r)
+    # 1,200 combinations: the 4 single-process workers folded by consensus.voice equal the old session report exactly
+    sun = calendar.timegm((2026, 12, 6, 23, 30, 0)) * 1000  # Sunday 18:30 NY
+    times = (DAY2(15, 0), DAY2(22, 15), DAY4(21, 30), DAY4(22, 10), sun)
+    for t in times:
+        for sym in ("XAUUSD", "BTCUSD", "EURUSD", "EURGBP"):
+            for cal in (None, [], [{"ms": t + 15 * MIN, "title": "CPI"}], [{"ms": t + 60 * MIN, "title": "NFP"}]):
+                for sp, sb in ((None, 0.25), (0.25, None), (0.25, 0.25), (0.70, 0.25), (1.25, 0.25)):
+                    for age in (20_000, 4 * MIN, None):
+                        ctx = {"setup": {"symbol": sym}, "now": t, "news": cal, "spread": sp, "spreadBaseline": sb,
+                               "dataAgeMs": age}
+                        parts = {m.SPEC.key: m.run(View(ctx, m.SPEC.inputs)) for m in (session, news, spread, feed)}
+                        assert consensus.voice(parts) == _old_session(ctx), (ctx, consensus.voice(parts))
+    # Accountant: Tirana (UTC+1 in Dec) midnight splits 22:30 UTC (23:30 Tirana) and 23:30 UTC (00:30 next day)
+    box = state.ensure_state({})
+    t1, t2 = calendar.timegm((2026, 11, 30, 22, 30, 0)) * 1000, calendar.timegm((2026, 11, 30, 23, 30, 0)) * 1000
+    r1 = {"setup": {"timestamp": t1}, "enterSent": True, "board": {"priceAction": "SUPPORT", "htf": "AGAINST"}}
+    r2 = {"setup": {"timestamp": t2}, "enterSent": False, "board": {"priceAction": "AGAINST"}}
+    accountant.pay(box, r1, True, t1)
+    accountant.close_trade(box, 1.5, t1)
+    accountant.pay(box, r2, False, t2)
+    assert box["daily"]["2026-11-30"]["entered"] == [1, 0] and box["daily"]["2026-12-01"]["skipped"] == [0, 1], box
+    assert box["monthly"]["2026-11"]["r"] == 1.5 and box["monthly"]["2026-12"]["skipped"] == [0, 1], box
+    assert box["ledger"] == {"priceAction": [2, 0], "htf": [0, 1]}, box["ledger"]
+    acc = accountant.run({"box": box, "now": t2})
+    assert acc["month"] == "2026-12" and acc["winRatePct"] == 100 and not validate(acc, accountant.SPEC), acc
+    # First 30 Min & Hunter validate against their own SPECs
+    st = intake.run({"raw": dict(RAW, timestamp=t1), "now": t1 + MIN, "maxAgeMin": 240})["setup"]
+    m5 = bars(t1 - 50 * MIN, [(2005, 2005.5, 2004.5, 2005.2)] * 10, 5 * MIN) + bars(
+        t1, [(2004.2, 2006.0, 2004.0, 2005.8), (2005.9, 2006.0, 2001.5, 2001.8)], 5 * MIN)
+    f30 = first30.run({"setup": st, "geo": geo(st), "trade": {"entry": {"px": 2002.0, "t": t1}}, "m5": m5})
+    assert f30["falseConfirmation"] and not validate(f30, first30.SPEC), f30
+    h_rep = hunter.run({"setup": st, "geo": geo(st), "m1": [], "m5": [], "hunt": {"from": t1, "until": t1 + MIN},
+                        "now": t1 + MIN})
+    assert h_rep["dead"] and not validate(h_rep, hunter.SPEC), h_rep
 
 
 def check_config():
@@ -448,7 +563,7 @@ def check_hooks():
         confirmation.settings = lambda: Config(enabled=True, mode="live")
         text = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
         box = root["confirm"]
-        assert "23 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
+        assert "29 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
         assert [r["state"] for r in box["records"].values()] == ["WAITING_FOR_ZONE_TOUCH"] * 2
         # Telegram hears at once that the agents follow the analysis, with the time it was sent
         assert len(box["outbox"]) == 1, box["outbox"]

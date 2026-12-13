@@ -148,24 +148,25 @@ pandryshuar. Në krye ka katër shtesa: të dhënat live, dy skenarë te çdo NO
     arriti TP-në 59.5% (2020–2023) dhe 59.8% (2024–2026), me RR rreth 0.8; kundër trendit 52% / 50%.
   - Pra boti nuk "vërteton institucionet"; jep një hyrje të vonë që kap TP-në më shpesh, sipas zgjedhjes tënde.
 
-## Multi-Agent Confirmation (23 agjentë) mbi skenarët v6
+## Multi-Agent Confirmation (29 agjentë) mbi skenarët v6
 `confirmation/` shton një konfirmim të dedikuar te cilësia mbi skenarët e `watch_v6`. **Nuk është bot trading-u:**
 nuk hap, nuk ndryshon dhe nuk mbyll urdhra ose pozicione, nuk përdor MT5 / cTrader për execution (paketa nuk ka fare
 kod brokeri; `test_confirmation.py` e kontrollon). Telegram është ura: ti lexon mesazhin dhe, vetëm nëse vendos vetë,
 hyn manualisht në MT5 Mobile.
-- **Si punon (zinxhir fabrike):** pas `watch_v6`, çdo skenar (A / B) kalon te Setup Intake Agent. Çdo
-  `CONFIRMATION_AGENT_INTERVAL_MS` serveri merr çmimin dhe qirinjtë M1 / M5 / H1 (H4 / D1 nga H1). Pastaj:
+- **Si punon (zinxhir fabrike, një proces për punëtor):** pas `watch_v6`, çdo skenar (A / B) kalon te Setup Intake
+  Agent. Çdo `CONFIRMATION_AGENT_INTERVAL_MS` serveri merr çmimin dhe qirinjtë M1 / M5 / H1 (H4 / D1 nga H1). Pastaj:
   - Zone Touch dhe Matematikani (Candle Mathematician) masin çdo qiri, refuzim, engulf, RR, TP dhe mbyllje: vetëm numra.
-  - 7 agjentët bazë: Price Action, Market Structure, Liquidity, Momentum & Volatility, Risk & RR, Invalidation,
-    Session/News/Spread.
+  - 10 punëtorët bazë e të jashtëm (një proces secili): Price Action, Market Structure, Liquidity, Momentum, Risk & RR,
+    Invalidation, Session (ora), News (kalendari USD), Spread dhe Feed (freskia e të dhënave).
   - Bordi i 7 specialistëve: Candlestick Patterns (rreth 40 modele, strong / medium / weak), HTF (pse aty duhet të
     reagojë çmimi: FVG / block H1-H4, niveli i ditës së kaluar, swing H4), LTF (M15 / M5 / M1), Volatility,
     Manipulation Detector (stop hunt, kurth likuiditeti, stop run, inducement), False Confirmation dhe Historiani
     (sa larg dhe sa shpejt shkuan kthesat e ngjashme në historinë live M5 / H1 të simbolit).
   - Agent Quality Controller (mbikëqyrësi) dhe Consensus (pesha: PA 22, Structure 20, Liquidity 20, Momentum 13,
-    Risk 15, Session 5, Zone Touch 5).
+    Risk 15, Session/News/Spread/Feed 5, Zone Touch 5).
   - Final Decision (përgjegjësi i punës, që i bashkon të gjitha) dhe Telegram Reporter.
-  - Final Inspector (kontrollori pas prodhimit) dhe Trade Health Manager (pas hyrjes).
+  - Final Inspector (kontrollori pas prodhimit), dhe pas vendimit: Trade Health Manager, First 30 Min (30 minutat e para
+    pas hyrjes), Stop Hunt (`hunter`, 60 min pas SL-së / zonës së thyer) dhe Accountant (llogaritari i librave).
 
   Agjentët janë rregulla deterministe (jo LLM), çdo pretendim me prova nga qirinjtë live. Te `SPEC` e secilit janë
   prompt-i, roli, inputet e lejuara, veprimet e ndaluara, rregullat e score-it dhe skema JSON e daljes.
@@ -199,14 +200,14 @@ hyn manualisht në MT5 Mobile.
   - **Pas ENTER NOW** ndjekin trade-in deri në 7 ditë: 📈 gjysma e rrugës drejt TP-së, ✅ TP1 (mbyll 1/2, SL në BE),
     🏆 TP2, 🛑 SL, ⚖️ BE. Trade Health Manager paralajmëron me prova: 🔴 RREZIK (strukturë e thyer, displacement
     kundër, fitimi po zhduket, M5 brenda / përtej zonës, para TP1) dhe ⚠️ KUJDES, 💚 kur trade-i shërohet. Në 30
-    minutat e para False Confirmation kontrollon nëse konfirmimi ishte i rremë (❌).
-  - **Pas SL-së ose zonës së thyer** Manipulation Detector ndjek 60 min. Me rikthim të provuar (mbyllje M5 përsëri
+    minutat e para First 30 Min kontrollon nëse konfirmimi ishte i rremë (❌).
+  - **Pas SL-së ose zonës së thyer** Stop Hunt (`hunter`) ndjek 60 min. Me rikthim të provuar (mbyllje M5 përsëri
     përtej nivelit + 2 prova të tjera) vjen ⚡ STOP HUNT I KAPUR dhe një setup i ri (`-SH`) që agjentët e gjykojnë nga
     zero. Pa prova vjen ⛔ KY SETUP NUK IA VLEN MË TË NDIQET.
   - **Pas MISSED MOVE** zona ndiqet për një rikthim (setup `-RT`).
   - **Pas AVOID / EXPIRED pa hyrje** ndjekin 24 orë dhe të thonë 📊 çfarë erdhi e para, TP1 apo SL.
-  - **Rroga e agjentëve:** çdo përgjigje e tregut shënohet te llogaria e secilit agjenti (qëndrimi në vendim kundrejt
-    asaj që bëri tregu). `get_v6_status` e tregon.
+  - **Rroga e agjentëve dhe llogaritari:** Accountant shënon çdo përgjigje të tregut te llogaria e secilit agjent dhe
+    mban librat ditorë e mujorë me orën e Tiranës (`Europe/Tirane`). `get_v6_status` e tregon.
   - **Tabela e rezultateve (për testin e një muaji):** `get_v6_status` dhe `/health` tregojnë:
     - sa ENTER NOW arritën TP1 para SL-së (win rate) dhe sa R dhanë trade-et e mbyllura;
     - për setup-et e prekura pa hyrje, sa do kishin fituar (të humbura) dhe sa do kishin humbur (të shmangura).

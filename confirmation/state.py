@@ -8,6 +8,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
+from .agents.accountant import new_score
 from .agents.final import SPEC as FINAL
 from .contract import MIN
 
@@ -37,13 +38,6 @@ class IllegalTransition(ValueError):
     pass
 
 
-def new_score():
-    """What the market answered, per setup (after.pay): entered = ENTER NOW [TP1 before the SL, the SL first],
-    skipped = touched without an entry [TP1 first (a missed winner), the SL first (an avoided loser)]; r = the
-    realised R of the closed trades (1/n at each TP, the rest at the stop), closed = how many."""
-    return {"entered": [0, 0], "skipped": [0, 0], "r": 0.0, "closed": 0}
-
-
 def ensure_state(root):
     """root['confirm'] = {'records': {setupId: record}, 'outbox': [[queued ms, text]]}, repaired in place: the live
     loop, the sender and the MCP tools all hold this same dict, so it is never replaced."""
@@ -61,6 +55,10 @@ def ensure_state(root):
         box["ledger"] = {}  # agent -> [right, wrong]: each agent's stance at the decision against what the market did
     if not isinstance(box.get("score"), dict):
         box["score"] = new_score()
+    if not isinstance(box.get("daily"), dict):
+        box["daily"] = {}
+    if not isinstance(box.get("monthly"), dict):
+        box["monthly"] = {}
     box["outbox"][:] = [m for m in box["outbox"] if isinstance(m, list) and len(m) == 2][-OUTBOX:]
     return box
 

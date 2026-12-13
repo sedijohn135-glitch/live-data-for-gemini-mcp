@@ -1,21 +1,21 @@
-"""Agent 20 · False Confirmation: the devil's advocate of every confirmation. Before ENTER NOW it looks for proof
-that the push is fake; after ENTER NOW it watches the first 30 minutes for proof that the confirmation failed."""
-from core import atr, displacement
+"""Agent 20 · False Confirmation: one process, the devil's advocate before ENTER NOW. Looks for closed-candle proof
+that the push out of the zone is fake. The first 30 minutes after ENTER NOW belong to First30MinAgent
+(agents/first30.py)."""
+from core import atr
 
 from ..contract import MIN, NEVER, Spec, body, fmt, hm, not_applicable, report, rng, since, up, upper
 
 SPEC = Spec(
     name="FalseConfirmationAgent", key="falseConfirm",
-    role="Tries to prove the confirmation false: the push erased or engulfed, price back inside the zone, sellers' "
-         "wicks on the push, a dead-cat bounce, a lower high; after the entry, a confirmation that collapses.",
-    prompt="""You are the False Confirmation Agent, the devil's advocate. Your responsibility is to try to prove that
-the confirmation the other agents see is fake, using closed candles only: the last strong push candle erased by a
-close below its midpoint, an opposite engulfing after the push, an M5 close back inside the zone after it closed
-beyond it, a rejection wick on the push, a bounce too small against the drop into the zone, a lower high with a close
-below the push. One proof is a warning; three points of proof with a major one is a false confirmation and blocks the
-entry. After an ENTER NOW you watch the first 30 minutes: an M5 close back inside the zone with an opposite engulfing
-or a displacement against means the confirmation failed. You never decide the entry.""",
-    inputs=("setup", "geo", "touch", "m1", "m5", "trade", "now"),
+    role="One process, pre-entry devil's advocate: tries to prove the push false (erased, engulfed, back in zone, "
+         "rejected, dead-cat bounce, lower high).",
+    prompt="""You are the False Confirmation Agent, the devil's advocate before an entry. Your one process is to try
+to prove that the confirmation the other agents see is fake, using closed candles only: the last strong push candle
+erased by a close below its midpoint, an opposite engulfing after the push, an M5 close back inside the zone after it
+closed beyond it, a rejection wick on the push, a bounce too small against the drop into the zone, a lower high with a
+close below the push. One proof is a warning; three points of proof with a major one is a false confirmation and blocks
+the entry. Post-entry monitoring belongs to the First 30 Minutes Agent. You never decide the entry.""",
+    inputs=("setup", "geo", "touch", "m1", "m5"),
     forbidden=NEVER + ("judge the HTF context or the RR", "invent a proof the candles do not show"),
     scoring="BUY terms, closed candles since the deepest point of the visit. Major proofs (2 points): PUSH_ERASED (a "
             "close below the midpoint of the last push candle - bullish, body >= 60% of its range, range >= ATR14 - "
@@ -25,12 +25,9 @@ or a displacement against means the confirmation failed. You never decide the en
             "WEAK_BOUNCE (10+ M1 after the low, the bounce < 25% of the drop into the zone), LOWER_HIGH_AFTER_PUSH "
             "(3+ candles after the push high and a close below the push candle's open). Score 85 - 15 per point. "
             "3+ points with a major one: FALSE_CONFIRMATION, BLOCK (AVOID); 1-2 points: CAUTION (WAIT); none with a "
-            "push to judge: PASS (SUPPORT_ENTRY); no push yet: CAUTION. After the entry (first 30 min): an M5 close "
-            "back inside the zone plus an opposite engulfing or a displacement against (>= 1.8 ATR10, body >= 60%) = "
-            "the confirmation failed.",
-    output={"proofs": "[str]", "points": "int", "falseConfirmation": "bool", "phase": "BEFORE_ENTRY | AFTER_ENTRY"},
+            "push to judge: PASS (SUPPORT_ENTRY); no push yet: CAUTION.",
+    output={"proofs": "[str]", "points": "int", "falseConfirmation": "bool"},
 )
-AFTER_MS = 30 * MIN
 
 
 def engulfs(p, b):
@@ -39,7 +36,7 @@ def engulfs(p, b):
 
 def run(ctx):
     t, g, m1, m5, st = ctx["touch"], ctx["geo"], ctx["m1"], ctx["m5"], ctx["setup"]
-    base = dict(proofs=[], points=0, falseConfirmation=False, phase="BEFORE_ENTRY")
+    base = dict(proofs=[], points=0, falseConfirmation=False)
     if not t["touched"]:
         return not_applicable(SPEC, "zone not touched yet", **base)
     d = st["digits"]
@@ -102,28 +99,4 @@ def run(ctx):
                   flags=flags, hard_block=fake,
                   summary=("FALSE CONFIRMATION: " if fake else "") + (", ".join(f for _, f, _ in proofs).lower()
                                                                      or ("push holds" if pushes else "no push yet")),
-                  recommendation=rec, proofs=texts, points=points, falseConfirmation=fake, phase="BEFORE_ENTRY")
-
-
-def after_entry(ctx):
-    """The first 30 min after ENTER NOW: did the confirmation collapse? ctx['trade']: the followed trade (real
-    prices: entry {px, t}). -> a report with falseConfirmation True when it failed."""
-    g, m5, tr, st = ctx["geo"], ctx["m5"], ctx["trade"], ctx["setup"]
-    d, e_t = st["digits"], tr["entry"]["t"]
-    post = [j for j in range(len(m5)) if m5[j][0] + 5 * MIN > e_t]
-    back = next((m5[j] for j in post if m5[j][4] <= g.near), None)
-    hits = []
-    for j in post:
-        b = m5[j]
-        if j and engulfs(m5[j - 1], b):
-            hits.append(f"M5 {hm(b[0])} engulfed the candle before it, against the trade")
-        if j >= 10 and not up(b) and body(b) >= 0.6 * rng(b) and displacement(m5, j) >= 1.8:
-            hits.append(f"M5 {hm(b[0])} displacement against the trade ({displacement(m5, j):.1f}x ATR)")
-    failed = back is not None and bool(hits)
-    proofs = ([f"M5 {hm(back[0])} closed {fmt(g.px(back[4]), d)} back inside the zone"] if back else []) + hits[:2]
-    return report(SPEC, "FAIL" if failed else "PASS", 15 if failed else 80, 75,
-                  evidence_for=[] if failed else ["the confirmation holds after the entry"],
-                  evidence_against=proofs if failed else [], flags=["FALSE_CONFIRMATION"] * failed,
-                  summary="the confirmation failed after the entry" if failed else "the confirmation holds",
-                  recommendation="AVOID" if failed else "NO_OPINION", proofs=proofs, points=2 * len(proofs),
-                  falseConfirmation=failed, phase="AFTER_ENTRY")
+                  recommendation=rec, proofs=texts, points=points, falseConfirmation=fake)

@@ -176,7 +176,8 @@ def decide(ctx, decision, score, conf, reasons, passed=False, failed=()):
                      f"{fmt(rk['chaseLimit'], d)} (0.25R past this price)")
         notes += [x for k in CORE for x in r[k]["evidenceAgainst"][:1]][:2]
         notes += [x for k in BOARD if k in r for x in r[k]["evidenceAgainst"][:1]][:2]
-        notes += [CHECK[f] for f in r["session"]["riskFlags"] if f in CHECK]
+        seen_flags = [f for k in ("news", "spread", "session") for f in r.get(k, {}).get("riskFlags", ())]
+        notes += [CHECK[f] for f in dict.fromkeys(seen_flags) if f in CHECK]
     else:
         notes += [SEVERE[f] for f in cons["majorRisks"] if f in SEVERE][:2]
     notes.append("Rule-based multi-agent check, not a guarantee: the decision and the order are yours.")
