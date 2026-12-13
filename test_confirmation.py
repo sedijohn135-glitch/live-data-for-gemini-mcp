@@ -6,6 +6,7 @@ import contextlib
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import confirmation
 import v6
@@ -296,18 +297,37 @@ def check_config():
 
 
 def check_hooks():
-    root, now, original = {}, DAY4(15, 11), confirmation.settings
+    root, now, original, journal = {}, DAY4(15, 11), confirmation.settings, confirmation.JOURNAL
+    logged = []
     v6.register(root, "XAUUSD", 2, 3720.0, DEMO, now)
     try:
+        confirmation.JOURNAL = SimpleNamespace(write=lambda event, **f: logged.append((event, f)))
         confirmation.settings = lambda: Config(enabled=True, mode="live")
         text = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
         box = root["confirm"]
-        assert "13 agents" in text and "bot places no order" in text, text
+        assert "13 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
         assert [r["state"] for r in box["records"].values()] == ["WAITING_FOR_ZONE_TOUCH"] * 2
+        # Telegram hears at once that the agents follow the analysis, with the time it was sent
+        assert len(box["outbox"]) == 1, box["outbox"]
+        note = box["outbox"][0][1]
+        for line in ("👁 MULTI-AGENT CONFIRMATION — AGJENTËT PO NDJEKIN TREGUN", "Pair: XAUUSD",
+                     "Setup-i i analizës (MASTER_V6) u dërgua: 04.12 16:11 Tiranë / 10:11 NY",
+                     "A BUY · zona 3708.00–3715.00 · SL 3695.00 · TP1 3745.00 · TP2 3779.00",
+                     "B SELL · zona 3779.00–3787.00 · SL 3792.00 · TP1 3745.00 · TP2 3712.00",
+                     "Ndiqen deri: 04.12 20:11 Tiranë / 14:11 NY", "bot-i nuk hap trade"):
+            assert line in note, (line, note)
+        assert not confirmation.announce(box, now, Config())  # once per setup
         v6.register(root, "XAUUSD", 2, 3720.0, DEMO, now + MIN)  # a new analysis replaces the earlier setups
         confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now + MIN)
         assert sorted(r["state"] for r in box["records"].values()) == ["CANCELLED"] * 2 + ["WAITING_FOR_ZONE_TOUCH"] * 2
-        assert not box["outbox"]  # cancelling setups the human never heard about sends nothing
+        # the new notice says it replaces the old one; cancelling setups never touched sends nothing more
+        assert len(box["outbox"]) == 2 and "Zëvendëson analizën e mëparshme të XAUUSD." in box["outbox"][1][1]
+        # a setup registered before the notice existed gets it at the next start
+        for r in box["records"].values():
+            r.pop("announced", None)
+        assert confirmation.announce(box, now + 2 * MIN, Config()) and len(box["outbox"]) == 3
+        assert "Zëvendëson" not in box["outbox"][2][1] and "Pair: XAUUSD" in box["outbox"][2][1]
+        box["outbox"].clear()
         assert "2 setup(s) cancelled" in confirmation.on_clear(root, "XAUUSD", now + 2 * MIN)
         assert "XAUUSD-" in confirmation.status_text(root) and confirmation.health(root)["finished"] == 4
         sent = []
@@ -316,14 +336,15 @@ def check_hooks():
             sent.append(text)
             return True
 
-        assert asyncio.run(confirmation.muted(send)("v6 HYR TANI")) and not sent  # live: no single-rule entry message
+        assert asyncio.run(confirmation.muted(send)("v6 HYR TANI\nSL 3695")) and not sent  # live: no single-rule entry
+        assert ("v6_muted", {"text": "v6 HYR TANI\nSL 3695"}) in logged  # but kept whole for the later comparison
         confirmation.settings = lambda: Config(enabled=True, mode="simulation")
         assert confirmation.muted(send) is send
         confirmation.settings = lambda: Config()
         assert confirmation.muted(send) is send and confirmation.status_text(root) == ""
         assert confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now) == ""
     finally:
-        confirmation.settings = original
+        confirmation.settings, confirmation.JOURNAL = original, journal
 
 
 def check_no_execution():

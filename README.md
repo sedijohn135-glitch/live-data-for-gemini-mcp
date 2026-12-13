@@ -173,7 +173,9 @@ hyn manualisht në MT5 Mobile.
 
   ENTER NOW dërgohet vetëm një herë për setup.
 - **Mesazhet (anglisht):** 🟢 ENTER NOW (plani, agjentët, arsyet ✅, rreziqet ⚠️, "MANUAL MT5 ENTRY ONLY"), 🟡 WAIT,
-  🟠 AVOID, 🔴 INVALIDATED, ⚪ MISSED MOVE / EXPIRED / CANCELLED. Dërgohen vetëm kur ndryshon diçka: prekja e zonës,
+  🟠 AVOID, 🔴 INVALIDATED, ⚪ MISSED MOVE / EXPIRED / CANCELLED. Sapo AI thërret `watch_v6`, vjen 👁 AGJENTËT PO
+  NDJEKIN TREGUN: simboli, ora kur u dërgua analiza, zonat, SL, TP dhe deri kur ndiqen. Pastaj dërgohen vetëm kur
+  ndryshon diçka: prekja e zonës,
   gjendja, vendimi, invalidimi, skadimi, ENTER NOW i parë. WAIT / AVOID kanë 60 s debounce, 10 min pushim dhe deri 8
   për setup; prekja, ENTER NOW dhe mbyllja shkojnë gjithmonë.
 - **Ndezja (Railway → Variables):** `CONFIRMATION_SYSTEM_ENABLED=true`. Pa të nuk ndryshon asgjë: v6 dërgon mesazhet e
@@ -193,7 +195,9 @@ hyn manualisht në MT5 Mobile.
   | `CONFIRMATION_MAX_SETUP_AGE_MINUTES` | `240` | pas kaq minutash pa hyrje: EXPIRED (5–1440) |
 
   Përdor të njëjtat `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` dhe `CTRADER_*`. Nuk ka databazë (`DATABASE_URL` nuk
-  përdoret): gjendja ruhet te `state.json`, çdo vendim te `DATA_DIR/confirmation.jsonl` (për kalibrim).
+  përdoret): gjendja ruhet te `state.json`, çdo vendim te `DATA_DIR/confirmation.jsonl` (për kalibrim). Aty ruhen
+  të plota edhe mesazhet e v6-ës që në `live` nuk shkojnë në Telegram (`v6_muted`), për të krahasuar v6 me agjentët.
+  Për t'i ndjekur setup-et 24 orë si v6: `CONFIRMATION_MAX_SETUP_AGE_MINUTES=1440`.
   `get_v6_status` tregon edhe gjendjen e çdo setup-i dhe verdiktin e çdo agjenti; `/health` ka fushën `confirmation`.
 - **Provë pa llogari:** `python test_confirmation.py`. `python -m confirmation.simulate` riluan 4 dhjetorin 2026 dhe
   shfaq mesazhet pa i dërguar: Skenari A del WAIT në prekje, pastaj ENTER NOW në 10:32 NY (pastaj çmimi arriti TP1
