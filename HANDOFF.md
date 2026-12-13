@@ -138,18 +138,16 @@ Acceptance: every test passes unchanged, except the expected worker counts and n
   - PROBATION: ×0.5 weight and half a vote. BENCHED: only via env `CONFIRMATION_BENCH` (comma list); out of the vote.
   - Never benched (the walls): zoneTouch, priceAction, riskReward, invalidation, feed, news, spread.
   - Wire the sheet into the consensus weights and the vote counts in final.
-- Line stop: a worker in `AGENT_ERROR` or QC-critical for ≥30 s → Telegram "⛔ LINJA U NDAL" once (who, why);
-  recovery → "✅ LINJA RINISI". (Today the line already stops silently: QC fails → WAIT.)
+- Line stop: DONE (`agents/supervisor.py` `stuck` / `line`: a crashed worker or evaluation for ≥30 s → "⛔ LINJA U
+  NDAL" once, then "✅ LINJA RINISI").
 - Spot checks, about every 5 min per active setup, one worker in rotation: re-run gives the same answer, status and
   recommendation agree, every price it quotes is inside the real candle range; re-measure the zone touch and the
   liquidity sweep. A defect → a warning in that worker's file (no Telegram).
 
 ### Phase 5: post-mortems, gate costs, discipline, monthly report
-- Save `rec["why"]` at the decision (next to `rec["board"]` in `state.apply`): each worker's stance and own words, and
-  the failed gates.
-- ENTER NOW → SL first, or no entry → TP1 first: send "🔍 PËRGJEGJËSI · pse doli gabim": who said yes / no, in their
-  own words, and the cause MAKINË (a rule is wrong), PAKUJDESI (a worker misread the data), RRETHANË (news, spike,
-  market), "edhe …" for a second cause. Write the blame into the files.
+- Post-mortem: DONE (`supervisor.snapshot` saves `rec["why"]` at the decision; `supervisor.post_mortem`, called when
+  the accountant pays, sends "🔍 PËRGJEGJËSI · pse doli gabim" with causes MAKINË and RRETHANË). Still to add after
+  Phase 4: PAKUJDESI from the spot checks, and the blame in the worker files.
 - `final.gates()` returns `(ok, key, text)`; new output `failedKeys`. Gate costs: `box["gates"][key] =
   [blocked_winners, blocked_losers]`.
 - Discipline: 3+ warnings in 7 days, or accuracy <45% after ≥30 cases → PROBATION automatically and a Telegram note;

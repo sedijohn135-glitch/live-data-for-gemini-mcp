@@ -645,6 +645,32 @@ def check_month_report():
     assert "Paratë" not in accountant.month_report(box, "2026-12")  # no money per R set: R only
 
 
+def check_supervisor():
+    """Përgjegjësi: the line stops after 30 s stuck (once) and starts again; a wrong decision gets its why."""
+    from confirmation.agents import supervisor
+    box = {}
+    assert supervisor.line(box, {"liquidity": "boom"}, 0) is None and supervisor.line(box, {"x": "y"}, 20_000) is None
+    text = supervisor.line(box, {"liquidity": "boom"}, 31_000)
+    assert "LINJA U NDAL" in text and "liquidity: boom" in text, text
+    assert supervisor.line(box, {"liquidity": "boom"}, 40_000) is None  # once
+    assert "LINJA RINISI" in supervisor.line(box, {}, 41_000) and supervisor.line(box, {}, 42_000) is None
+    ev = {"final": {"board": {"priceAction": "SUPPORT", "momentum": "AGAINST", "htf": "NEUTRAL"},
+                    "failedGates": ["score 78 < 85"]},
+          "reports": {"priceAction": {"summary": "rejection wick at the zone"}, "momentum": {"summary": "chop"},
+                      "news": {"riskFlags": ["NEWS_SOON"]}}}
+    rec = {"setup": {"symbol": "XAUUSD", "direction": "BUY", "setupId": "1-A"}, "decision": "WAIT",
+           "enterSent": True, "why": supervisor.snapshot(ev)}
+    text = supervisor.post_mortem(rec, False)  # ENTER NOW, then the SL first
+    for part in ("pse doli gabim", "priceAction: rejection wick", "momentum: chop", "RRETHANË: NEWS_SOON",
+                 "edhe MAKINË"):
+        assert part in text, (part, text)
+    assert "htf" not in text and supervisor.post_mortem(rec, True) is None  # a right call needs no explanation
+    rec["enterSent"] = False
+    text = supervisor.post_mortem(rec, True)  # stayed out, and TP1 came first
+    assert "MAKINË: e mbajtën jashtë score 78 < 85" in text and "edhe RRETHANË" in text, text
+    assert supervisor.post_mortem(rec, False) is None
+
+
 def main():
     check_specs()
     check_intake_and_view()
@@ -661,6 +687,7 @@ def main():
     check_board_agents()
     check_follow_agents()
     check_month_report()
+    check_supervisor()
     print("confirmation checks passed")
 
 

@@ -1,0 +1,63 @@
+"""Përgjegjësi (the supervisor): he knows every process and produces nothing. He stops the line when a worker is
+stuck (a crash for 30 s or more: one Telegram message, and one more when it runs again), and when the market answers
+against a decision he explains why it went wrong: who said yes and who said no, in their own words, and the cause
+(MAKINË: the rules let it through or kept it out; RRETHANË: news, spread, volatility, the hour)."""
+
+STUCK_MS = 30_000
+CIRCUMSTANCES = {"HIGH_IMPACT_NEWS", "NEWS_SOON", "ABNORMAL_SPREAD", "WIDE_SPREAD", "EXTREME_VOLATILITY", "ROLLOVER",
+                 "FRIDAY_CLOSE", "WEEKLY_OPEN"}
+
+
+def stuck(ev):
+    """The workers that crashed in this evaluation (AGENT_ERROR) -> {worker: what its report says}."""
+    reps = [*ev["reports"].items(), ("quality", ev["qc"]), ("consensus", ev["consensus"]), ("final", ev["final"])]
+    return {k: (r.get("summary") or "crashed")[:120] for k, r in reps if "AGENT_ERROR" in (r.get("riskFlags") or [])}
+
+
+def line(box, stuck_now, now):
+    """Stuck for STUCK_MS -> '⛔ LINJA U NDAL' once; running again -> '✅ LINJA RINISI'. -> text or None."""
+    ln = box.setdefault("line", {"since": None, "sent": False})
+    if not stuck_now:
+        was = ln["sent"]
+        ln.update(since=None, sent=False)
+        return "✅ LINJA RINISI\nPunëtorët punojnë sërish normalisht." if was else None
+    if ln["since"] is None:
+        ln["since"] = now
+    if ln["sent"] or now - ln["since"] < STUCK_MS:
+        return None
+    ln["sent"] = True
+    return "\n".join(["⛔ LINJA U NDAL", *[f"• {k}: {why}" for k, why in sorted(stuck_now.items())],
+                      "Asnjë ENTER NOW nuk del derisa të rregullohet: kontrolli i cilësisë e mban vendimin te WAIT."])
+
+
+def snapshot(ev):
+    """At the decision: each worker's stance in its own words, the missing gates and the circumstances."""
+    fin, reps = ev["final"], ev["reports"]
+    return {"words": {k: [s, (reps.get(k) or {}).get("summary", "")[:140]] for k, s in fin["board"].items()
+                      if s != "NEUTRAL"},
+            "gates": fin["failedGates"][:3],
+            "flags": sorted({f for r in reps.values() for f in (r.get("riskFlags") or []) if f in CIRCUMSTANCES})}
+
+
+def post_mortem(rec, worked):
+    """The market answered against the decision (ENTER NOW and the SL first, or no entry and TP1 first): who was
+    wrong and who was right, in their own words, and the cause. -> text or None."""
+    why, entered, st = rec.get("why"), bool(rec.get("enterSent")), rec["setup"]
+    if not why or entered == bool(worked):
+        return None
+    yes = [(k, w) for k, (s, w) in why["words"].items() if s == "SUPPORT"]
+    no = [(k, w) for k, (s, w) in why["words"].items() if s == "AGAINST"]
+    wrong, right = (yes, no) if entered else (no, yes)
+    said = ("thanë PO", "thanë JO") if entered else ("thanë JO", "thanë PO")
+    lines = [f"🔍 PËRGJEGJËSI · pse doli gabim · {st['symbol']} {st['direction']} · {st['setupId']}",
+             "ENTER NOW, por SL-ja erdhi e para." if entered else
+             f"Pa hyrje ({rec.get('decision')}), por TP1 erdhi i pari."]
+    if wrong:
+        lines += [f"E gabuan ({said[0]}):", *[f"• {k}: {w}" for k, w in wrong[:6]]]
+    if right:
+        lines += [f"E kishin të drejtë ({said[1]}):", *[f"• {k}: {w}" for k, w in right[:4]]]
+    mach = ("MAKINË: rregullat e lanë ENTER NOW të kalojë" if entered
+            else "MAKINË: e mbajtën jashtë " + ("; ".join(why["gates"]) or "rregullat"))
+    circ = "RRETHANË: " + ", ".join(why["flags"]) if why["flags"] else None
+    first, second = (circ, mach) if entered and circ else (mach, circ)
+    return "\n".join(lines + ["Shkaku: " + first + (f"; edhe {second}" if second else "") + "."])

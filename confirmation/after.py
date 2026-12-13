@@ -18,7 +18,7 @@ Read-only like the rest: nothing here can touch an order or a position."""
 from old import FOLLOW, flip, result, trade_bar, trade_text
 from v6 import stamp
 
-from .agents import accountant, first30, hunter, manager
+from .agents import accountant, first30, hunter, manager, supervisor
 from .contract import DERIVED, MIN, fmt, follow_mode, geo
 from .orchestrator import View
 
@@ -27,7 +27,15 @@ OUTCOME_MS = 24 * 60 * MIN
 COOLDOWN = 10 * MIN  # between two CAUTION notes of the manager (DANGER goes at once)
 NOTES = 15           # manager notes per trade at most
 MANUAL = "Vendimi është yti në MT5: bot-i nuk hap, nuk ndryshon dhe nuk mbyll pozicione."
-pay = accountant.pay
+
+
+def pay(box, rec, worked, now=None):
+    """The accountant pays the books; on a wrong decision the Përgjegjësi explains why, once per setup."""
+    first = not rec.get("paid")
+    accountant.pay(box, rec, worked, now)
+    text = first and supervisor.post_mortem(rec, worked)
+    if text:
+        box["outbox"].append([now or rec.get("updated") or rec["setup"]["timestamp"], text])
 
 
 def name(st):
