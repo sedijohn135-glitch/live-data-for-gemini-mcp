@@ -187,6 +187,9 @@ def check_real_day():
             born = {k.split(":")[-1]: r for k, r in box["records"].items() if k.endswith(DERIVED)}
             assert born["B-SH"]["origin"].endswith(":B") and ("A-RT" in born) == (a_end == "MISSED_MOVE"), born
             hunt = next(t for _, t in box["outbox"] if "STOP HUNT I KAPUR" in t)
+            # the scoreboard: A's ENTER NOW won; B (its SL hit at 16:36, after the hunt) was rightly avoided
+            assert box["score"]["entered"] == ([1, 0] if a_end == "CONFIRMED_ENTRY" else [0, 0]) \
+                and box["score"]["skipped"][1] == 1, (trend, box["score"])
             assert "Provat nga tregu live:" in hunt and hunt.count("✅ ") >= 3 and "Setup i ri " in hunt, hunt
         box, timeline, _ = replay(m1, DEMO, DAY4(15, 11), m1[-1][0] + MIN, 10, True, 0.25, cfg=CFG)
     finally:
@@ -216,6 +219,16 @@ def check_real_day():
     # B expired untouched by an entry: 24 h of what the market did next, then the agents are paid
     assert any("ÇFARË NDODHI PAS VENDIMIT" in t and "SL 3792.00 u prek" in t for t in texts), texts
     assert box["ledger"]["priceAction"][0] >= 1 and box["ledger"]["marketStructure"] == [2, 0], box["ledger"]
+    # the month's win rate, read with get_v6_status: A won +1.52R (1/2 at TP1, 1/2 at TP2), B was avoided
+    assert box["score"] == {"entered": [1, 0], "skipped": [0, 1], "r": 1.52, "closed": 1}, box["score"]
+    saved = confirmation.settings
+    try:
+        confirmation.settings = lambda: Config(enabled=True, mode="simulation")
+        text = confirmation.status_text({"confirm": box})
+    finally:
+        confirmation.settings = saved
+    assert "ENTER NOW 1 decided: TP1 before the SL 1, the SL first 0 (100% win rate), 1 closed trade(s) +1.52R" \
+        in text and "the SL first 1 (avoided)" in text, text
 
 
 def check_textbook():

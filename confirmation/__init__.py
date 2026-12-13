@@ -279,6 +279,13 @@ def status_text(root):
                                         "hunt": f"stop-hunt watch until {stamp(fol['until'])}",
                                         "outcome": "what the market does next (TP1 or the SL first)"}[fol["mode"]]
         lines.append(line)
+    sc = box["score"]
+    (won, lost), (missed, avoided) = sc["entered"], sc["skipped"]
+    if won + lost + missed + avoided:
+        lines.append(f"Results (the market's answer): ENTER NOW {won + lost} decided: TP1 before the SL {won}, the SL "
+                     f"first {lost}" + (f" ({won / (won + lost):.0%} win rate)" if won + lost else "")
+                     + f", {sc['closed']} closed trade(s) {sc['r']:+.2f}R · touched without an entry "
+                     f"{missed + avoided}: TP1 came first {missed} (missed), the SL first {avoided} (avoided)")
     if box["ledger"]:
         lines.append("Agents' record (stance at the decision vs the market's answer, right/total): " + ", ".join(
             f"{k} {r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())))
@@ -292,4 +299,4 @@ def health(root):
             "active": sum(r["state"] not in state.TERMINAL for r in box["records"].values()),
             "finished": sum(r["state"] in state.TERMINAL for r in box["records"].values()),
             "following": sum(bool(r.get("follow")) for r in box["records"].values()),
-            "ledger": {k: f"{r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())}}
+            "ledger": {k: f"{r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())}, "score": box["score"]}

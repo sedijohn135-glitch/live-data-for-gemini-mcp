@@ -37,6 +37,13 @@ class IllegalTransition(ValueError):
     pass
 
 
+def new_score():
+    """What the market answered, per setup (after.pay): entered = ENTER NOW [TP1 before the SL, the SL first],
+    skipped = touched without an entry [TP1 first (a missed winner), the SL first (an avoided loser)]; r = the
+    realised R of the closed trades (1/n at each TP, the rest at the stop), closed = how many."""
+    return {"entered": [0, 0], "skipped": [0, 0], "r": 0.0, "closed": 0}
+
+
 def ensure_state(root):
     """root['confirm'] = {'records': {setupId: record}, 'outbox': [[queued ms, text]]}, repaired in place: the live
     loop, the sender and the MCP tools all hold this same dict, so it is never replaced."""
@@ -52,6 +59,8 @@ def ensure_state(root):
         box["outbox"] = []
     if not isinstance(box.get("ledger"), dict):
         box["ledger"] = {}  # agent -> [right, wrong]: each agent's stance at the decision against what the market did
+    if not isinstance(box.get("score"), dict):
+        box["score"] = new_score()
     box["outbox"][:] = [m for m in box["outbox"] if isinstance(m, list) and len(m) == 2][-OUTBOX:]
     return box
 
@@ -199,9 +208,9 @@ def prune(box, now):
 
 class Journal:
     """The decision log, one JSON object per line (DATA_DIR/confirmation.jsonl): registrations, state and decision
-    changes with every agent's verdict, messages, errors. Rotates to .1 past 5 MB. path=None: log only."""
+    changes with every agent's verdict, messages, errors. Rotates to .1 past 50 MB. path=None: log only."""
 
-    def __init__(self, path, max_bytes=5_000_000):
+    def __init__(self, path, max_bytes=50_000_000):  # a month of decisions stays whole for the review
         self.path, self.max_bytes = path, max_bytes
 
     def write(self, event, **fields):
