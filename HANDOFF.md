@@ -148,8 +148,9 @@ Acceptance: every test passes unchanged, except the expected worker counts and n
 - Post-mortem: DONE (`supervisor.snapshot` saves `rec["why"]` at the decision; `supervisor.post_mortem`, called when
   the accountant pays, sends "🔍 PËRGJEGJËSI · pse doli gabim" with causes MAKINË and RRETHANË). Still to add after
   Phase 4: PAKUJDESI from the spot checks, and the blame in the worker files.
-- `final.gates()` returns `(ok, key, text)`; new output `failedKeys`. Gate costs: `box["gates"][key] =
-  [blocked_winners, blocked_losers]`.
+- Gate costs: DONE (`final.GATE_KEYS`, output `failedKeys`; `supervisor.gate_costs` keeps `box["gates"][key] =
+  [winners blocked, losers blocked]` for touched setups without an entry; shown in /status, /health and the monthly
+  report).
 - Discipline: 3+ warnings in 7 days, or accuracy <45% after ≥30 cases → PROBATION automatically and a Telegram note;
   still bad → a removal proposal in Telegram. The owner decides; benching = setting `CONFIRMATION_BENCH` on Railway.
 - Monthly report: DONE (`accountant.month_report`, sent once at the Tirana month change; production, results, R,

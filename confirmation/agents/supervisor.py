@@ -35,8 +35,17 @@ def snapshot(ev):
     fin, reps = ev["final"], ev["reports"]
     return {"words": {k: [s, (reps.get(k) or {}).get("summary", "")[:140]] for k, s in fin["board"].items()
                       if s != "NEUTRAL"},
-            "gates": fin["failedGates"][:3],
+            "gates": fin["failedGates"][:3], "keys": list(fin.get("failedKeys") or []),
             "flags": sorted({f for r in reps.values() for f in (r.get("riskFlags") or []) if f in CIRCUMSTANCES})}
+
+
+def gate_costs(box, rec, worked):
+    """A touched setup stayed out and the market answered: each gate that held it back blocked a winner or a loser
+    (box['gates'][key] = [winners blocked, losers blocked])."""
+    if rec.get("enterSent") or not rec.get("why"):
+        return
+    for k in rec["why"].get("keys", []):
+        box.setdefault("gates", {}).setdefault(k, [0, 0])[not worked] += 1
 
 
 def post_mortem(rec, worked):

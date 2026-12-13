@@ -41,6 +41,7 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "finalScore": "0-100", "finalConfidence": "0-100", "mainReasons": "[str]", "riskNotes": "[str]",
             "agentSummary": "{agent: text}", "manualActionText": "str", "telegramPriority": "HIGH | MEDIUM | LOW",
             "shouldNotifyTelegram": "bool (set by the dedup rules)", "gatesPassed": "bool", "failedGates": "[str]",
+            "failedKeys": "[str]: the failed gates' keys (GATE_KEYS)",
             "board": "{agent: SUPPORT | AGAINST | NEUTRAL}: every agent's stance, for the ledger"},
     recommendations=("SUPPORT_ENTRY", "WAIT", "AVOID", "INVALIDATE"),
 )
@@ -73,8 +74,13 @@ def confidence(r, qc, cons):
                  - {"LOW": 0, "MEDIUM": 5, "HIGH": 15}[cons["conflictLevel"]])
 
 
+GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "priceAction", "structure", "liquidity", "momentum", "riskReward",
+             "core3of5", "conflict", "confidence", "majorRisks", "h4Trend", "score", "weakEvidence", "board",
+             "alreadySent")
+
+
 def gates(r, qc, cons, mem, cfg, conf, score):
-    """The ENTER NOW gates that fail (empty = all pass)."""
+    """The ENTER NOW gates that fail, as (key, text) (empty = all pass)."""
     zt, pa, ms, lq, mo, rk = (r[k] for k in ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum",
                                              "riskReward"))
     core_s = [k for k in CORE if r[k]["recommendation"] == "SUPPORT_ENTRY"]
@@ -111,7 +117,7 @@ def gates(r, qc, cons, mem, cfg, conf, score):
         (len(b_o) < 3 or len(b_o) <= len(b_s), "the specialist board is against: "
          + "; ".join(f"{k} ({r[k]['summary']})" for k in b_o)),
         (not mem["enterSent"], "ENTER NOW was already sent for this setup"))
-    return [text for ok, text in checks if not ok]
+    return [(key, text) for key, (ok, text) in zip(GATE_KEYS, checks, strict=True) if not ok]
 
 
 def run(ctx):
@@ -132,14 +138,15 @@ def run(ctx):
         return decide(ctx, "WAIT", score, conf, [f"possible invalidation, not confirmed: {inv['reason']}"])
     if zt["touchQuality"] == "ZONE_CONSUMED":
         return decide(ctx, "AVOID", score, conf, zt["evidenceAgainst"][:1])
-    failed = gates(r, qc, cons, mem, cfg, conf, score)
+    found = gates(r, qc, cons, mem, cfg, conf, score)
+    failed, keys = [t for _, t in found], [k for k, _ in found]
     if not failed:
         held = mem["gateSince"] is not None and now - mem["gateSince"] >= HOLD_MS
         insp = ctx.get("inspection")
         if held and insp and not insp["approved"]:  # the controller found a defect: repaired as WAIT
             return decide(ctx, "WAIT", score, conf, [f"the Final Inspector sent ENTER NOW back: {x}"
                                                      for x in insp["defects"][:2]],
-                          failed=[f"Final Inspector: {x}" for x in insp["defects"]])
+                          failed=[f"Final Inspector: {x}" for x in insp["defects"]], keys=["inspector"])
         if held:
             supporters = sorted((k for k in CORE if r[k]["recommendation"] == "SUPPORT_ENTRY"),
                                 key=lambda k: -WEIGHTS[k])
@@ -162,10 +169,10 @@ def run(ctx):
         decision = "AVOID"
     else:
         decision = "WAIT"
-    return decide(ctx, decision, score, conf, failed[:3], failed=failed)
+    return decide(ctx, decision, score, conf, failed[:3], failed=failed, keys=keys)
 
 
-def decide(ctx, decision, score, conf, reasons, passed=False, failed=()):
+def decide(ctx, decision, score, conf, reasons, passed=False, failed=(), keys=()):
     r, st, g, cons = ctx["reports"], ctx["setup"], ctx["geo"], ctx["consensus"]
     d, rk = st["digits"], r["riskReward"]
     status, rec, priority = LOOK[decision]
@@ -198,7 +205,7 @@ def decide(ctx, decision, score, conf, reasons, passed=False, failed=()):
                   else score, finalConfidence=conf, mainReasons=list(reasons), riskNotes=notes,
                   agentSummary={k: f"{x['status']} {x['score']} — {x['summary']}" for k, x in r.items()},
                   manualActionText=action, telegramPriority=priority, shouldNotifyTelegram=False, gatesPassed=passed,
-                  failedGates=list(failed), board={k: stance(x) for k, x in r.items()})
+                  failedGates=list(failed), failedKeys=list(keys), board={k: stance(x) for k, x in r.items()})
 
 
 def cancelled(setup, reason):
@@ -208,4 +215,4 @@ def cancelled(setup, reason):
                   recommendation="AVOID", finalDecision="CANCELLED", finalScore=0, finalConfidence=100,
                   mainReasons=[reason], riskNotes=["Do not enter this setup."], agentSummary={},
                   manualActionText="Do not enter: the setup was cancelled.", telegramPriority="LOW",
-                  shouldNotifyTelegram=False, gatesPassed=False, failedGates=[], board={})
+                  shouldNotifyTelegram=False, gatesPassed=False, failedGates=[], failedKeys=[], board={})

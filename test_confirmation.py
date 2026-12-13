@@ -669,6 +669,14 @@ def check_supervisor():
     text = supervisor.post_mortem(rec, True)  # stayed out, and TP1 came first
     assert "MAKINË: e mbajtën jashtë score 78 < 85" in text and "edhe RRETHANË" in text, text
     assert supervisor.post_mortem(rec, False) is None
+    ev["final"]["failedKeys"] = ["score", "core3of5"]  # gate costs: what held a touched setup back
+    rec["why"], box = supervisor.snapshot(ev), {}
+    supervisor.gate_costs(box, rec, True)
+    supervisor.gate_costs(box, rec, False)
+    supervisor.gate_costs(box, dict(rec, enterSent=True), True)  # an entry is not held back by a gate
+    assert box["gates"] == {"score": [1, 1], "core3of5": [1, 1]}, box
+    assert "score 1 fitues / 1 humbës" in accountant.month_report(box, "2026-12")
+    assert len(set(final.GATE_KEYS)) == 17
 
 
 def main():

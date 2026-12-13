@@ -256,7 +256,8 @@ Nëse një punëtor ngec (rrëzohet) për 30 sekonda ose më shumë, Përgjegjë
 e punëtorit, dhe "✅ LINJA RINISI" kur punon sërish; ndërkohë asnjë ENTER NOW nuk del. Kur tregu e kundërshton vendimin
 (ENTER NOW dhe SL-ja e para, ose pa hyrje dhe TP1 i pari), ai dërgon "🔍 PËRGJEGJËSI · pse doli gabim": kush e gaboi dhe
 kush e kishte të drejtë, me fjalët e veta, dhe shkakun: MAKINË (rregullat) ose RRETHANË (lajme, spread, volatilitet,
-ora).
+ora). Ai mban edhe kostot e portave: për çdo rregull të ENTER NOW, sa setupe fituese e sa humbëse mbajti jashtë;
+`/status` dhe raporti i muajit tregojnë se cila portë bllokon më shumë fitues (a është sistemi shumë i rreptë).
 
 ## Skill-i `old-sniper` (Old Sniper) dhe boti i konfirmimit
 `skill/old-sniper` është prompt-i yt Old Sniper (SMC Core, Liquidity Traps & Sweeps, Classical Patterns; një setup

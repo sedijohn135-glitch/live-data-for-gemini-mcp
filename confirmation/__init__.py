@@ -306,6 +306,9 @@ def status_text(root):
     if box["ledger"]:
         lines.append("Agents' record (stance at the decision vs the market's answer, right/total): " + ", ".join(
             f"{k} {r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())))
+    if box.get("gates"):
+        lines.append("Gates that held touched setups back (winners/losers blocked): " + ", ".join(
+            f"{k} {w}/{lo}" for k, (w, lo) in sorted(box["gates"].items(), key=lambda x: -x[1][0])))
     month = max({**box["monthly"], **box.get("made", {})}, default=None)
     if month:
         lines.append("Monthly report so far:\n" + accountant.month_report(box, month, cfg.money_per_r,
@@ -321,4 +324,5 @@ def health(root):
             "finished": sum(r["state"] in state.TERMINAL for r in box["records"].values()),
             "following": sum(bool(r.get("follow")) for r in box["records"].values()),
             "ledger": {k: f"{r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())}, "score": box["score"],
-            "daily": box["daily"], "monthly": box["monthly"], "made": box.get("made", {})}
+            "daily": box["daily"], "monthly": box["monthly"], "made": box.get("made", {}),
+            "gates": box.get("gates", {})}
