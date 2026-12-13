@@ -250,6 +250,9 @@ shmangur, R-të e tregtimeve të mbyllura dhe punëtorët më të saktë e më t
 (paratë për 1R) raporti tregon edhe paratë, dhe me `CONFIRMATION_MONTHLY_COSTS` (kostot e muajit: AI, Railway) edhe
 fitimin që mbetet. `/status` tregon raportin e muajit deri tani.
 
+Roja ditore: kur sot (ora e Tiranës) kanë humbur 2 ose më shumë ENTER NOW, çdo ENTER NOW i ri del me shënimin
+"⚠️ ROJA DITORE". Shënimi nuk e bllokon hyrjen; vendimi mbetet i pronarit.
+
 ### Përgjegjësi: linja dhe "pse doli gabim"
 
 Nëse një punëtor ngec (rrëzohet) për 30 sekonda ose më shumë, Përgjegjësi dërgon një herë "⛔ LINJA U NDAL" me emrin

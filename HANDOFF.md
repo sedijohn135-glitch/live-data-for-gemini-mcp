@@ -130,7 +130,8 @@ Acceptance: every test passes unchanged, except the expected worker counts and n
 - During the zone visit the setup symbol makes a new extreme (BUY terms: a lower low) and the partner does not →
   IN_FAVOUR, PASS, SUPPORT_ENTRY. No divergence → CAUTION, NO_OPINION. No partner data → needs data.
   It is a board member: add it to `final.BOARD`, the reporter's board and `agents/__init__.py`.
-- Daily guard: Tirana date; 2+ losses today → a risk note on ENTER NOW (not a block).
+- Daily guard: DONE (`accountant.daily_guard`, added to the ENTER NOW text in `state.apply`: 2+ ENTER NOW lost
+  today, Tirana date → "⚠️ ROJA DITORE", never a block).
 
 ### Phase 4: Përgjegjësi (the supervisor)
 - Staff sheet `box["files"][worker]`: cases, right, wrong, warnings, status.

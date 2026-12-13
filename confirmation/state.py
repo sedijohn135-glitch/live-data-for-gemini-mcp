@@ -9,7 +9,7 @@ import logging
 from datetime import datetime, timezone
 
 from .agents import supervisor
-from .agents.accountant import made, new_score
+from .agents.accountant import daily_guard, made, new_score
 from .agents.final import SPEC as FINAL
 from .contract import MIN
 
@@ -168,6 +168,7 @@ def apply(box, rec, ev, now, cfg):
     if to == "CONFIRMED_ENTRY":
         rec["enterSent"] = True
         made(box, "enter", now)
+        ev["message"] += daily_guard(box, now)  # a risk note, never a block
     if fin["shouldNotifyTelegram"]:
         queue(box, rec, ev["message"], now, terminal=to in TERMINAL, key=key_of(fin, cfg))
     if (rec["state"], rec["decision"]) == before and not fin["shouldNotifyTelegram"]:

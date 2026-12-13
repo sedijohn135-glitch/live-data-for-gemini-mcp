@@ -623,6 +623,24 @@ def check_no_execution():
             assert token not in text, (path.name, token)
 
 
+def check_daily_guard():
+    """2+ ENTER NOW lost today (Tirana) put a risk note on the next ENTER NOW; the decision stays the same."""
+    now, day = DAY2(15, 0), accountant.day_key(DAY2(15, 0))
+    box = {"daily": {day: {"entered": [3, 1], "skipped": [0, 0], "r": 0.0, "closed": 0}}}
+    assert accountant.daily_guard(box, now) == "" == accountant.daily_guard({}, now)
+    box["daily"][day]["entered"][1] = 2
+    assert "ROJA DITORE: sot kanë humbur 2 ENTER NOW" in accountant.daily_guard(box, now)
+    assert accountant.daily_guard(box, now + 24 * 60 * MIN) == ""  # a new day starts clean
+    real, state.daily_guard = state.daily_guard, lambda box, now: "\nGUARD"
+    try:
+        box, _, _ = textbook_run(step=10)
+    finally:
+        state.daily_guard = real
+    rec = next(iter(box["records"].values()))
+    noted = [t for _, t in box["outbox"] if t.endswith("\nGUARD")]
+    assert rec["state"] == "CONFIRMED_ENTRY" and len(noted) == 1 and "ENTER NOW" in noted[0].splitlines()[0], noted
+
+
 def check_month_report():
     """The accountant's monthly report: production, the market's answer, R, money; once at the Tirana month change."""
     from datetime import datetime
@@ -694,6 +712,7 @@ def main():
     check_inspector()
     check_board_agents()
     check_follow_agents()
+    check_daily_guard()
     check_month_report()
     check_supervisor()
     print("confirmation checks passed")
