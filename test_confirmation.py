@@ -890,6 +890,53 @@ def check_spot_checks():
     assert zone_touch.SPEC.key in rec["defects"] and "liquidity" in rec["defects"]
 
 
+def check_phase5_discipline_and_blame():
+    """Phase 5: PAKUJDESI cause + blame in worker files; 3+ warnings in 7 days -> PROBATION and removal proposal;
+    monthly report includes staff weights/warnings/statuses, gate costs and proposals."""
+    from confirmation.agents import supervisor as sv
+    box, t0 = state.ensure_state({}), DAY2(15, 0)
+    # 1) PAKUJDESI in post_mortem + blame written into box['files'][worker]
+    ev = {"final": {"board": {"priceAction": "SUPPORT", "momentum": "AGAINST"}, "failedGates": ["score 74 < 85"],
+                    "failedKeys": ["score"]},
+          "reports": {"priceAction": {"summary": "rejection wick"}, "momentum": {"summary": "chop"}}}
+    rec = {"id": "1-A", "setup": {"symbol": "XAUUSD", "direction": "BUY", "setupId": "1-A", "timestamp": t0},
+           "decision": "WAIT", "enterSent": False, "board": ev["final"]["board"],
+           "defects": {"momentum": "status FAIL disagrees with SUPPORT_ENTRY"}}
+    rec["why"] = sv.snapshot(ev, rec)
+    after.pay(box, rec, True, t0)  # stayed out, TP1 came first -> momentum was wrong AND careless
+    pm = box["outbox"][-1][1]
+    assert "PAKUJDESI: momentum" in pm and "edhe MAKINË" in pm, pm
+    assert box["files"]["momentum"]["blames"] == 1 and box["files"]["momentum"]["blame"][0][2] == "PAKUJDESI", box
+    # 2) 3+ warnings in 7 days -> PROBATION (half vote & half weight), walls immune; 3 more -> proposal; >7d -> ACTIVE
+    for i in range(3):
+        sv.warn(box, "htf", t0 + i * MIN, f"S:{i}", "quoted price outside candle range")
+        sv.warn(box, "priceAction", t0 + i * MIN, f"S:{i}", "test wall warning")
+    files = sv.sheet(box, (), t0 + 10 * MIN)
+    assert (files["htf"]["status"], files["htf"]["vote"], files["htf"]["weight"]) == ("PROBATION", 0.5, 0.5), files
+    assert files["priceAction"]["status"] == "ACTIVE", files  # wall: never on probation
+    notes = sv.discipline(box, files)
+    assert len(notes) == 1 and "htf në PROVË" in notes[0] and "3 paralajmërime" in notes[0], notes
+    for i in range(3, 6):
+        sv.warn(box, "htf", t0 + i * MIN, f"S:{i}", "quoted price outside candle range")
+    files = sv.sheet(box, (), t0 + 20 * MIN)
+    notes = sv.discipline(box, files)
+    assert len(notes) == 1 and "propozim: hiqe htf" in notes[0], notes
+    # 3) Monthly report shows salaries (weight, warnings, status), gate costs, and active proposals
+    box["ledger"]["liquidity"] = [30, 5]
+    accountant.made(box, "registered", t0)
+    accountant.made(box, "touched", t0)
+    accountant.made(box, "other", t0)
+    rep = accountant.month_report(box, accountant.month_key(t0), bench=("ltf",), now=t0 + 20 * MIN)
+    for part in ("1 të prekura", "1 vendime të tjera", "Fleta e stafit", "liquidity 30/35 ×1.3 ACTIVE",
+                 "htf 0/0 ×0.5 PROBATION (6 paralajmërime)", "ltf 0/0 ×0 BENCHED", "score 1 fitues / 0 humbës",
+                 "Propozime për pronarin: shqyrto heqjen e htf"):
+        assert part in rep, (part, rep)
+    # 8 days later with no new warnings: htf leaves probation
+    later = t0 + sv.WEEK_MS + 60 * MIN
+    notes = sv.discipline(box, sv.sheet(box, (), later))
+    assert len(notes) == 1 and "htf doli nga prova" in notes[0], notes
+
+
 def main():
     check_specs()
     check_intake_and_view()
@@ -912,6 +959,7 @@ def main():
     check_supervisor()
     check_facts_and_manipulation()
     check_spot_checks()
+    check_phase5_discipline_and_blame()
     print("confirmation checks passed")
 
 

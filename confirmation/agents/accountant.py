@@ -84,20 +84,24 @@ def close_trade(box, r_val, now):
 
 
 def made(box, what, now):
-    """Production: a registered setup or a sent ENTER NOW, in this month's book (Tirana time)."""
+    """Production: registered, touched, enter or other terminal decisions, in this month's book (Tirana time)."""
     store = box.setdefault("made", {})
-    store.setdefault(month_key(now), {"registered": 0, "enter": 0})[what] += 1
+    row = store.setdefault(month_key(now), {"registered": 0, "touched": 0, "enter": 0, "other": 0})
+    row[what] = row.get(what, 0) + 1
     for old in sorted(store)[:-24]:
         del store[old]
 
 
-def month_report(box, month, money_per_r=0.0, costs=0.0):
-    """The owner's monthly report (Albanian): production, the market's answer, R, money, the workers' record."""
+def month_report(box, month, money_per_r=0.0, costs=0.0, bench=(), now=None):
+    """The owner's monthly report (Albanian): production, results, R, money, staff salaries, gate costs, proposals."""
+    from . import supervisor
     sc = (box.get("monthly") or {}).get(month) or new_score()
-    mk = (box.get("made") or {}).get(month) or {"registered": 0, "enter": 0}
+    mk = (box.get("made") or {}).get(month) or {}
+    reg, tch, ent, oth = mk.get("registered", 0), mk.get("touched", 0), mk.get("enter", 0), mk.get("other", 0)
+    extra = (f", {tch} të prekura" if tch else "") + (f", {oth} vendime të tjera" if oth else "")
     (won, lost), (missed, avoided) = sc["entered"], sc["skipped"]
     lines = [f"📒 RAPORTI I MUAJIT {month}",
-             f"Prodhimi: {mk['registered']} setupe të regjistruara, {mk['enter']} ENTER NOW të dërguara.",
+             f"Prodhimi: {reg} setupe të regjistruara{extra}, {ent} ENTER NOW të dërguara.",
              f"ENTER NOW: {won} fituan (TP1 para SL-së), {lost} humbën (SL-ja e para)"
              + (f", {round(100 * won / (won + lost))}% fitore." if won + lost else "."),
              f"Pa hyrje: {missed} fitues të humbur, {avoided} humbës të shmangur.",
@@ -113,10 +117,23 @@ def month_report(box, month, money_per_r=0.0, costs=0.0):
                       ("Punëtorët më të dobët", [x for x in led[::-1][:3] if x not in best])):
         if xs:
             lines.append(f"{title} (gjithsej): " + ", ".join(f"{k} {r}/{r + w}" for k, r, w in xs) + ".")
-    gates = sorted(((k, w, lo) for k, (w, lo) in (box.get("gates") or {}).items() if w), key=lambda x: -x[1])[:3]
+    files = supervisor.sheet(box, bench, now)
+    salaries = [f"{k} {f['right']}/{f['cases']} ×{f['weight']:g} {f['status']}"
+                + (f" ({f['warnings']} paralajmërime)" if f["warnings"] else "")
+                for k, f in sorted(files.items())
+                if f["cases"] >= 5 or f["warnings"] or f["status"] != "ACTIVE" or f["weight"] != 1]
+    if salaries:
+        lines.append("Fleta e stafit (rekordi, pesha, statusi): " + ", ".join(salaries) + ".")
+    gates = sorted(((k, w, lo) for k, (w, lo) in (box.get("gates") or {}).items() if w or lo),
+                   key=lambda x: (-x[1], -x[2]))[:5]
     if gates:
         lines.append("Portat që mbajtën jashtë më shumë fitues (gjithsej): "
                      + ", ".join(f"{k} {w} fitues / {lo} humbës" for k, w, lo in gates) + ".")
+    props = sorted(k for k, n in (box.get("staffNotes") or {}).items()
+                   if isinstance(n, dict) and n.get("proposed") and k not in bench)
+    if props:
+        lines.append("Propozime për pronarin: shqyrto heqjen e " + ", ".join(props)
+                     + " (CONFIRMATION_BENCH në Railway).")
     return "\n".join(lines)
 
 
@@ -126,7 +143,7 @@ def month_end(box, now, cfg):
     box["bookMonth"] = month
     if last is None or last == month:
         return None
-    return month_report(box, last, cfg.money_per_r, cfg.monthly_costs)
+    return month_report(box, last, cfg.money_per_r, cfg.monthly_costs, cfg.bench, now)
 
 
 def run(ctx):

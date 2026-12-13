@@ -154,6 +154,7 @@ def apply(box, rec, ev, now, cfg):
     if first_touch:
         rec["touch"] = {"t": zt["touchTime"], "px": zt["touchPrice"]}
         move(rec, "ZONE_TOUCHED", zt["agentName"], now, zt["summary"])
+        made(box, "touched", now)
     rest, to = rec["state"], target(fin, rec["touch"] is not None, cfg)
     if rest in NEXT and "AGENTS_ANALYZING" in NEXT[rest]:
         transition(rec, "AGENTS_ANALYZING", "Orchestrator")  # transient: never stored as a resting state
@@ -171,6 +172,8 @@ def apply(box, rec, ev, now, cfg):
         rec["enterSent"] = True
         made(box, "enter", now)
         ev["message"] += daily_guard(box, now)  # a risk note, never a block
+    elif to in TERMINAL and to != "CANCELLED":
+        made(box, "other", now)
     if fin["shouldNotifyTelegram"]:
         queue(box, rec, ev["message"], now, terminal=to in TERMINAL, key=key_of(fin, cfg))
     if (rec["state"], rec["decision"]) == before and not fin["shouldNotifyTelegram"]:
