@@ -259,9 +259,11 @@ më sipër gjetën që modelet e qirinjve dhe MSS-ja nuk i dallojnë setup-et fi
 nuk është matur ende me backtest.
 
 ## Skill-i `v13-zero-float-sniper` (V13 Zero Float Sniper) dhe boti i tij
-`skill/v13-zero-float-sniper` është V13 yt, me tekstin origjinal. Ndryshojnë vetëm tri vende: matrica e STEP 5 (Zero
-Float → `watch_v13`), rreshti WATCH TOOL i output-it dhe STEP 8 (thirrja e `watch_v13` me numrat e bllokut, në vend
-të "LIMIT manual"). V13 është vetëm Zero Float: Turtle Soup Deferred shkon te `watch_old`, momentumi te `watch_v6`.
+`skill/v13-zero-float-sniper` është V13 yt, me tekstin origjinal. Ndryshojnë vetëm katër vende: nxitja (që të mos
+përplaset me V11), matrica e STEP 5 (Zero Float → `watch_v13`), rreshti WATCH TOOL i output-it dhe STEP 8 (thirrja e
+`watch_v13` me numrat e bllokut, në vend të "LIMIT manual"). V13 është vetëm Zero Float: Turtle Soup Deferred shkon te
+`watch_old`, momentumi te `watch_v6`.
+- **Nxitja:** `v13 xau`, `v13 btc`, ose `v13` me një simbol tjetër. `xau` / `btc` pa "v13" mbetet për V11.
 - **Instalimi:** në Claude ngarko `skill/v13-zero-float-sniper.zip` te Skills dhe zëvendëso `v13-zero-float-sniper` e
   vjetër.
 
