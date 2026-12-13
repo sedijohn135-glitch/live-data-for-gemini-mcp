@@ -8,7 +8,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from .agents.accountant import new_score
+from .agents.accountant import made, new_score
 from .agents.final import SPEC as FINAL
 from .contract import MIN
 
@@ -165,6 +165,7 @@ def apply(box, rec, ev, now, cfg):
     fin["shouldNotifyTelegram"] = notify(rec, fin, to, first_touch, now, cfg)
     if to == "CONFIRMED_ENTRY":
         rec["enterSent"] = True
+        made(box, "enter", now)
     if fin["shouldNotifyTelegram"]:
         queue(box, rec, ev["message"], now, terminal=to in TERMINAL, key=key_of(fin, cfg))
     if (rec["state"], rec["decision"]) == before and not fin["shouldNotifyTelegram"]:

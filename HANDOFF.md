@@ -154,10 +154,9 @@ Acceptance: every test passes unchanged, except the expected worker counts and n
   [blocked_winners, blocked_losers]`.
 - Discipline: 3+ warnings in 7 days, or accuracy <45% after ≥30 cases → PROBATION automatically and a Telegram note;
   still bad → a removal proposal in Telegram. The owner decides; benching = setting `CONFIRMATION_BENCH` on Railway.
-- Monthly report at the Tirana month change (Telegram, `status_text`, `health`): production (registered, touched,
-  ENTER NOW, other decisions), results (won, lost, missed, avoided, total R), money = R × `CONFIRMATION_MONEY_PER_R`
-  − `CONFIRMATION_MONTHLY_COSTS` = profit (only when both are set), salaries (each worker's record, earned weight,
-  warnings, status), gate costs, proposals.
+- Monthly report: DONE (`accountant.month_report`, sent once at the Tirana month change; production, results, R,
+  money with the optional env `CONFIRMATION_MONEY_PER_R` and `CONFIRMATION_MONTHLY_COSTS`, the workers' record).
+  After Phase 4, add each worker's earned weight, warnings and status to it, and the gate costs and proposals.
 
 ### Phase 6: finish
 - Tests for every piece; a README section in Albanian ("Fabrika: punëtorët dhe Përgjegjësi"); ruff; all 8 test

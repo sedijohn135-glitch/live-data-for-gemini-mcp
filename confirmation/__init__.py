@@ -18,7 +18,7 @@ from old import flush
 from v6 import stamp
 
 from . import after, orchestrator, state
-from .agents import ALL, intake
+from .agents import ALL, accountant, intake
 from .config import settings
 from .contract import MIN
 from .market import Market
@@ -53,6 +53,7 @@ def register(box, raw, now, cfg):
         return None, rep
     rec = state.new_record(rep, now)
     box["records"][rec["id"]] = rec
+    accountant.made(box, "registered", now)
     return rec, rep
 
 
@@ -169,6 +170,11 @@ def step(box, snaps, cfg, now):
     """One evaluation of every active setup whose symbol has a snapshot (the live loop and the simulation).
     -> True when the stored state changed."""
     changed = False
+    report = accountant.month_end(box, now, cfg)
+    if report:  # the month changed in Tirana: the closed month's report, once
+        box["outbox"].append([now, report])
+        del box["outbox"][:-state.OUTBOX]
+        changed = True
     for rec in [r for r in box["records"].values() if r["state"] not in state.TERMINAL]:
         snap = snaps.get(rec["setup"]["pair"])
         if snap is None:
@@ -292,6 +298,10 @@ def status_text(root):
     if box["ledger"]:
         lines.append("Agents' record (stance at the decision vs the market's answer, right/total): " + ", ".join(
             f"{k} {r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())))
+    month = max({**box["monthly"], **box.get("made", {})}, default=None)
+    if month:
+        lines.append("Monthly report so far:\n" + accountant.month_report(box, month, cfg.money_per_r,
+                                                                         cfg.monthly_costs))
     return "\n".join(lines if len(lines) > 1 else lines + ["- no setups"])
 
 
@@ -303,4 +313,4 @@ def health(root):
             "finished": sum(r["state"] in state.TERMINAL for r in box["records"].values()),
             "following": sum(bool(r.get("follow")) for r in box["records"].values()),
             "ledger": {k: f"{r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())}, "score": box["score"],
-            "daily": box["daily"], "monthly": box["monthly"]}
+            "daily": box["daily"], "monthly": box["monthly"], "made": box.get("made", {})}

@@ -20,7 +20,8 @@ time (Europe/Tirane). You never judge a setup before the market answers and you 
     scoring="No opinion on setups: counts exact pieces. Entered: [TP1 before SL, SL first]; skipped (touched without "
             "an entry): [TP1 first (missed), SL first (avoided)]; r = realised R of closed trades, closed = count. "
             "Ledger per worker: [right, wrong] where SUPPORT on a winner or AGAINST on a loser is right. Daily key "
-            "YYYY-MM-DD and monthly key YYYY-MM in Europe/Tirane.",
+            "YYYY-MM-DD and monthly key YYYY-MM in Europe/Tirane. Production per month: setups registered, ENTER "
+            "NOW sent. At the Tirana month change the closed month's report goes to the owner once.",
     output={"day": "YYYY-MM-DD (Europe/Tirane)", "month": "YYYY-MM (Europe/Tirane)",
             "today": "{entered, skipped, r, closed}", "thisMonth": "{entered, skipped, r, closed}",
             "total": "{entered, skipped, r, closed}", "winRatePct": "int or null"},
@@ -72,6 +73,48 @@ def close_trade(box, r_val, now):
     """A followed trade closed: add its realised R to the all-time, daily and monthly books."""
     for sc in _books(box, now):
         sc.update(r=round(sc["r"] + r_val, 2), closed=sc["closed"] + 1)
+
+
+def made(box, what, now):
+    """Production: a registered setup or a sent ENTER NOW, in this month's book (Tirana time)."""
+    store = box.setdefault("made", {})
+    store.setdefault(month_key(now), {"registered": 0, "enter": 0})[what] += 1
+    for old in sorted(store)[:-24]:
+        del store[old]
+
+
+def month_report(box, month, money_per_r=0.0, costs=0.0):
+    """The owner's monthly report (Albanian): production, the market's answer, R, money, the workers' record."""
+    sc = (box.get("monthly") or {}).get(month) or new_score()
+    mk = (box.get("made") or {}).get(month) or {"registered": 0, "enter": 0}
+    (won, lost), (missed, avoided) = sc["entered"], sc["skipped"]
+    lines = [f"📒 RAPORTI I MUAJIT {month}",
+             f"Prodhimi: {mk['registered']} setupe të regjistruara, {mk['enter']} ENTER NOW të dërguara.",
+             f"ENTER NOW: {won} fituan (TP1 para SL-së), {lost} humbën (SL-ja e para)"
+             + (f", {round(100 * won / (won + lost))}% fitore." if won + lost else "."),
+             f"Pa hyrje: {missed} fitues të humbur, {avoided} humbës të shmangur.",
+             f"Tregtime të mbyllura: {sc['closed']}, gjithsej {sc['r']:+.2f}R."]
+    if money_per_r:
+        gross = sc["r"] * money_per_r
+        lines.append(f"Paratë: {sc['r']:+.2f}R × {money_per_r:g} = {gross:+.2f}"
+                     + (f"; kostot e muajit {costs:g}; fitimi {gross - costs:+.2f}." if costs else "."))
+    led = sorted(((k, r, w) for k, (r, w) in (box.get("ledger") or {}).items() if r + w >= 5),
+                 key=lambda x: -x[1] / (x[1] + x[2]))
+    best = led[:3]
+    for title, xs in (("Punëtorët më të saktë", best),
+                      ("Punëtorët më të dobët", [x for x in led[::-1][:3] if x not in best])):
+        if xs:
+            lines.append(f"{title} (gjithsej): " + ", ".join(f"{k} {r}/{r + w}" for k, r, w in xs) + ".")
+    return "\n".join(lines)
+
+
+def month_end(box, now, cfg):
+    """At the Tirana month change the closed month's report is due, once. -> its text or None."""
+    month, last = month_key(now), box.get("bookMonth")
+    box["bookMonth"] = month
+    if last is None or last == month:
+        return None
+    return month_report(box, last, cfg.money_per_r, cfg.monthly_costs)
 
 
 def run(ctx):
