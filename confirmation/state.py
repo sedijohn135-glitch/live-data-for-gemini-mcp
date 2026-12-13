@@ -50,6 +50,8 @@ def ensure_state(root):
         del box["records"][k]
     if not isinstance(box.get("outbox"), list):
         box["outbox"] = []
+    if not isinstance(box.get("ledger"), dict):
+        box["ledger"] = {}  # agent -> [right, wrong]: each agent's stance at the decision against what the market did
     box["outbox"][:] = [m for m in box["outbox"] if isinstance(m, list) and len(m) == 2][-OUTBOX:]
     return box
 
@@ -111,6 +113,9 @@ def notify(rec, fin, to, first_touch, now, cfg):
     if to in TERMINAL:
         return to != "CANCELLED" or rec["sent"] > 0
     if first_touch:
+        if rec.get("quietTouch"):  # a stop-hunt setup: the ⚡ message already said it, the dedup starts from here
+            rec.update(lastKey=key_of(fin, cfg), lastSent=now)
+            return False
         return True
     if rec["touch"] is None:
         return False
@@ -148,6 +153,8 @@ def apply(box, rec, ev, now, cfg):
         rec["history"] = (rec["history"] + [[now, to, fin["agentName"], "; ".join(fin["mainReasons"][:2])[:160]]])[-40:]
     rec["gateSince"] = (rec["gateSince"] or now) if fin["gatesPassed"] else None
     rec.update(decision=fin["finalDecision"], score=fin["finalScore"], confidence=fin["finalConfidence"])
+    if rec["touch"] is not None and fin["finalDecision"] in ("ENTER NOW", "WAIT", "AVOID"):
+        rec["board"] = fin["board"]  # the stances the agents are paid on once the market answers
     fin["shouldNotifyTelegram"] = notify(rec, fin, to, first_touch, now, cfg)
     if to == "CONFIRMED_ENTRY":
         rec["enterSent"] = True
@@ -180,10 +187,10 @@ def cancel(box, rec, reason, now, fin, text):
 
 
 def prune(box, now):
-    """Finished records go KEEP after their last change; at most 50 records."""
+    """Finished records go KEEP after their last change; at most 50 records; one still followed always stays."""
     recs = box["records"]
     keep = [k for k, r in recs.items() if r["state"] not in TERMINAL or now - r["updated"] < KEEP]
-    keep = set(sorted(keep, key=lambda k: recs[k]["updated"])[-50:])
+    keep = set(sorted(keep, key=lambda k: recs[k]["updated"])[-50:]) | {k for k, r in recs.items() if r.get("follow")}
     gone = [k for k in recs if k not in keep]
     for k in gone:
         del recs[k]

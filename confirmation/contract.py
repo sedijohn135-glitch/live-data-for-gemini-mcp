@@ -30,6 +30,11 @@ SEVERE = {
     "RR_BELOW_1": "reward below 1R from here",
     "ZONE_BROKEN": "an M5 candle closed through the zone",
     "AGENT_ERROR": "an agent failed: its data could not be judged",
+    "STRONG_OPPOSITE_PATTERN": "a strong opposite candlestick pattern just closed",
+    "LTF_ALL_AGAINST": "M15, M5 and M1 all move against the setup",
+    "LIQUIDITY_TRAP_CONFIRMED": "a liquidity trap is proven (fake reclaim, new extreme beyond the sweep)",
+    "STOP_RUN_BOTH_SIDES": "a stop run on both sides (manipulation candle)",
+    "FALSE_CONFIRMATION": "the confirmation is proven fake (the push was erased / rejected)",
 }
 
 
@@ -135,6 +140,47 @@ def body(b):
 
 def up(b):
     return b[4] > b[1]
+
+
+def lower(b):
+    return min(b[1], b[4]) - b[3]
+
+
+def upper(b):
+    return b[2] - max(b[1], b[4])
+
+
+def group(bars, minutes):
+    """Candles of a higher timeframe built from lower ones by time (the last group may still be forming)."""
+    out, span = [], minutes * MIN
+    for t, o, h, lo, c, v in bars:
+        k = t // span * span
+        if out and out[-1][0] == k:
+            p = out[-1]
+            out[-1] = (k, p[1], max(p[2], h), min(p[3], lo), c, p[5] + v)
+        else:
+            out.append((k, o, h, lo, c, v))
+    return out
+
+
+DERIVED = ("-SH", "-RT")  # setups born from a stop hunt / a retest: followed, never derived again
+HUNT = ("SL_TOUCHED", "CLOSE_BEYOND_INVALIDATION", "ZONE_BROKEN_ACCEPTED", "OPPOSITE_DISPLACEMENT")
+
+
+def follow_mode(decision, inv_type, setup_id, touched):
+    """What the agents keep following after a decision that ends a setup: 'trade' (after ENTER NOW), 'hunt' (price
+    went beyond: a stop hunt or a dead setup?), 'retest' (the move left: a new setup on the same zone), 'outcome' (did
+    TP1 or the SL come first after the decision?) or None."""
+    derived = setup_id.endswith(DERIVED)
+    if decision == "ENTER NOW":
+        return "trade"
+    if decision == "INVALIDATED" and inv_type in HUNT and not derived:
+        return "hunt"
+    if decision == "MISSED_MOVE":
+        return None if derived else "retest"
+    if touched and decision in ("INVALIDATED", "EXPIRED") and inv_type != "SL_TOUCHED":
+        return "outcome"
+    return None
 
 
 def fmt(x, digits):

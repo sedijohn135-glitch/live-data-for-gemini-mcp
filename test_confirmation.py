@@ -4,17 +4,18 @@ import asyncio
 import calendar
 import contextlib
 import logging
+import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import confirmation
 import v6
-from confirmation import config, orchestrator, state
-from confirmation.agents import (ALL, SPECS, final, intake, invalidation, liquidity, momentum, price_action, risk,
-                                 session)
+from confirmation import after, config, orchestrator, state
+from confirmation.agents import (ALL, SPECS, false_confirm, final, historian, inspector, intake, invalidation,
+                                 liquidity, manager, momentum, patterns, price_action, risk, session)
 from confirmation.config import Config
-from confirmation.contract import MIN, NEVER, validate
+from confirmation.contract import CORE, DERIVED, MIN, NEVER, geo, group, validate
 from confirmation.orchestrator import View
 from confirmation.simulate import DEMO, DEMO_CSV, load, replay
 
@@ -24,6 +25,8 @@ DAY4 = lambda h, m: calendar.timegm((2026, 12, 4, h, m, 0)) * 1000  # noqa: E731
 DAY2 = lambda h, m: calendar.timegm((2026, 12, 2, h, m, 0)) * 1000  # noqa: E731  the made-up day (a Wednesday)
 BUY = dict(side="LONG", zone_low=2000, zone_high=2004, entry=2002, sl=1992, tps=[2025, 2045], invalidation=0, name="")
 SELL = dict(side="SHORT", zone_low=1996, zone_high=2000, entry=1998, sl=2008, tps=[1975, 1955], invalidation=0, name="")
+RAW = dict(setupId="X:H", source="MASTER_V6", pair="XAUUSD", direction="BUY", zoneLow=2000, zoneHigh=2004, entry=2002,
+           stopLoss=1992, takeProfits=[2025, 2045], invalidation=1992, timeframe="H1", digits=2)
 ENTER_LINES = ("🟢 MULTI-AGENT CONFIRMATION — ENTER NOW", "Pair: XAUUSD", "Direction: ", "Setup ID: ",
                "Current price: ", "Zone: ", "SL: ", "TP: ", "Final score: ", "Final confidence: ", "Agent summary:",
                "Price Action: ", "Market Structure: ", "Liquidity: ", "Momentum: ", "Risk/RR: ", "Invalidation: ",
@@ -55,6 +58,13 @@ def textbook(mirror=False):
     return bars
 
 
+def bars(t, ohlc, span=MIN):
+    return [(t + i * span, o, h, lo, c, 100.0) for i, (o, h, lo, c) in enumerate(ohlc)]
+
+
+DRIFT = [(2012 - .3 * i, 2012.4 - .3 * i, 2011.2 - .3 * i, 2011.7 - .3 * i) for i in range(20)]  # M1 down to ~2006
+
+
 def textbook_run(mirror=False, step=10):
     m1 = textbook(mirror)
     return replay(m1, [("A", SELL if mirror else BUY)], DAY2(14, 45), m1[-1][0] + MIN, step, not mirror, 0.25, cfg=CFG)
@@ -76,7 +86,7 @@ def entered(box, timeline):
 
 
 def check_specs():
-    assert len(ALL) == 13 == len(SPECS) == len({m.SPEC.name for m in ALL})
+    assert len(ALL) == 23 == len(SPECS) == len({m.SPEC.name for m in ALL})
     for m in ALL:
         s = m.SPEC
         assert s.name and s.role and len(s.prompt) > 150 and s.inputs and s.scoring and s.output, s.name
@@ -170,8 +180,14 @@ def check_real_day():
         for trend, a_end in ((True, "CONFIRMED_ENTRY"), (False, "MISSED_MOVE"), (None, "MISSED_MOVE")):
             box, _, _ = replay(m1, DEMO, DAY4(15, 11), m1[-1][0] + MIN, 10, trend, 0.25,
                                cfg=Config(enabled=True, mode="simulation", max_age_min=600))
-            ends = {k[-1]: r["state"] for k, r in box["records"].items()}
+            ends = {k[-1]: r["state"] for k, r in box["records"].items() if not k.endswith(DERIVED)}
             assert ends == {"A": a_end, "B": "INVALIDATED"}, (trend, ends)
+            # B's SL was swept and price closed back under it: the hunt proves the stop hunt and a new setup is born
+            # for the agents to judge from zero; a missed A gets a retest setup on its zone
+            born = {k.split(":")[-1]: r for k, r in box["records"].items() if k.endswith(DERIVED)}
+            assert born["B-SH"]["origin"].endswith(":B") and ("A-RT" in born) == (a_end == "MISSED_MOVE"), born
+            hunt = next(t for _, t in box["outbox"] if "STOP HUNT I KAPUR" in t)
+            assert "Provat nga tregu live:" in hunt and hunt.count("✅ ") >= 3 and "Setup i ri " in hunt, hunt
         box, timeline, _ = replay(m1, DEMO, DAY4(15, 11), m1[-1][0] + MIN, 10, True, 0.25, cfg=CFG)
     finally:
         orchestrator.evaluate = original
@@ -184,12 +200,22 @@ def check_real_day():
     tp1 = next(i for i, b in enumerate(after) if b[2] >= 3745)
     assert all(b[3] > 3695 for b in after[:tp1 + 1]), "ENTER NOW before a stop-out"
     texts = [text for _, text in box["outbox"]]
-    assert texts[0].startswith("🟡 MULTI-AGENT CONFIRMATION — WAIT") and "Zone touched at 3714.33" in texts[0] \
+    decisions = [t for t in texts if "MULTI-AGENT CONFIRMATION — " in t.splitlines()[0]]
+    assert decisions[0].startswith("🟡 MULTI-AGENT CONFIRMATION — WAIT") and "Zone touched at 3714.33" in texts[0] \
         and "Conflicts / Missing confirmation:" in texts[0] \
         and texts[0].endswith("WAIT — NO MANUAL ENTRY YET"), texts[0]
     sent = [t for t in texts if t.startswith("🟢")]
     assert len(sent) == 1 and all(line in sent[0] for line in ENTER_LINES) and "Direction: BUY" in sent[0], texts
-    assert len(texts) <= 8, texts  # the dedup keeps a whole day to a handful of messages
+    assert "Specialist board:" in sent[0] and "Pas hyrjes agjentët ndjekin trade-in live" in sent[0], sent[0]
+    assert len(decisions) <= 8, decisions  # the dedup keeps a whole day to a handful of decisions
+    # after the ENTER NOW the agents follow A: half-way, TP1 (close 1/2, SL to BE), TP2, never a false alarm
+    heads = [t.splitlines()[0].split(" · ")[-1] for t in texts if " · XAUUSD BUY · " in t.splitlines()[0]]
+    assert heads[0] == "GJYSMA E RRUGËS" and [h for h in heads if "U ARRIT" in h or "PREK" in h] == \
+        ["TP1 U ARRIT", "TP2 U ARRIT"] and "MENAXHERI: RREZIK" not in heads, heads
+    assert any("Mbyll 1/2 dhe çoje SL-në në BE" in t for t in texts), texts
+    # B expired untouched by an entry: 24 h of what the market did next, then the agents are paid
+    assert any("ÇFARË NDODHI PAS VENDIMIT" in t and "SL 3792.00 u prek" in t for t in texts), texts
+    assert box["ledger"]["priceAction"][0] >= 1 and box["ledger"]["marketStructure"] == [2, 0], box["ledger"]
 
 
 def check_textbook():
@@ -212,10 +238,13 @@ def check_textbook():
         assert len(enter) == 1 and enter[0][0] - first_pass >= final.HOLD_MS and calls[-1] == enter[0], \
             (enter, calls[-3:])
         texts = [text for _, text in box["outbox"]]
-        assert len(texts) == 2 and texts[0].startswith("🟡 MULTI-AGENT CONFIRMATION — WAIT"), texts
-        assert all(line in texts[1] for line in ENTER_LINES), texts[1]
-        assert ("Direction: SELL" if mirror else "Direction: BUY") in texts[1] and "Do not chase" in texts[1]
-        assert "not a guarantee" in texts[1] and "News calendar unavailable" in texts[1], texts[1]
+        sent = [t for t in texts if "MULTI-AGENT CONFIRMATION — " in t.splitlines()[0]]
+        assert len(sent) == 2 and sent[0].startswith("🟡 MULTI-AGENT CONFIRMATION — WAIT"), texts
+        assert all(line in sent[1] for line in ENTER_LINES), sent[1]
+        assert ("Direction: SELL" if mirror else "Direction: BUY") in sent[1] and "Do not chase" in sent[1]
+        assert "not a guarantee" in sent[1] and "News calendar unavailable" in sent[1], sent[1]
+        heads = [t.splitlines()[0].split(" · ")[-1] for t in texts if t not in sent]  # the agents follow the trade
+        assert "TP1 U ARRIT" in heads and "SL U PREK" not in heads, heads
 
 
 def check_quality_rules():
@@ -248,14 +277,115 @@ def check_quality_rules():
             box, timeline, _ = textbook_run(step=10)
         logging.getLogger("confirmation").disabled = False
         assert not entered(box, timeline), (name, timeline)
-        decisions = {x[3] for x in timeline}
+        decisions = {x[3] for x in timeline if not x[1].endswith(DERIVED)}  # a retest setup starts undecided
         if name == "hard invalidation":
             assert next(iter(box["records"].values()))["state"] == "INVALIDATED", timeline
-            assert box["outbox"][-1][1].startswith("🔴 MULTI-AGENT CONFIRMATION — INVALIDATED") \
-                and "Invalidation reason:" in box["outbox"][-1][1] \
-                and box["outbox"][-1][1].endswith("Final status: CANCELLED — DO NOT ENTER"), box["outbox"][-1][1]
+            inv = next(t for _, t in box["outbox"] if t.startswith("🔴 MULTI-AGENT CONFIRMATION — INVALIDATED"))
+            assert "Invalidation reason:" in inv and inv.endswith("Final status: CANCELLED — DO NOT ENTER"), inv
+            assert "Agjentët nuk ndalen: 60 min ndjekin nëse ishte stop hunt" in inv, inv  # what is followed next
         if name in ("abnormal spread", "agent crash", "schema violation"):
             assert decisions <= {"WAIT", "MISSED_MOVE"}, (name, decisions)  # temporary / data problems: WAIT
+
+
+def check_inspector():
+    """The controller after production: a defective ENTER NOW is sent back and repaired as WAIT, never sent."""
+    st = intake.run({"raw": dict(RAW, timestamp=DAY2(15, 0)), "now": DAY2(15, 1), "maxAgeMin": 240})["setup"]
+    reps = {k: {"hardBlock": False, "status": "PASS", "riskFlags": [], "recommendation": "SUPPORT_ENTRY"} for k in CORE}
+    fin = {"finalDecision": "ENTER NOW", "finalScore": 80, "mainReasons": ["x"], "riskNotes": ["y"]}
+    msg = "Setup ID: X:H\nSL: 1992\nTP: 2025\nFinal score: 80\nWhy confirmed:\n✅ x\nRisks:\n⚠️ y\n" \
+          "Final status: ENTER NOW — MANUAL MT5 ENTRY ONLY"
+    ok = inspector.run({"setup": st, "final": fin, "message": msg, "reports": reps, "bid": 2003.0, "ask": 2003.25,
+                        "dataAgeMs": 20_000})
+    assert ok["approved"] and not validate(ok, inspector.SPEC), ok
+    bad = inspector.run({"setup": st, "final": fin, "message": msg.replace("Why confirmed:\n", ""), "bid": 2026.0,
+                         "reports": {**reps, "liquidity": {**reps["liquidity"], "hardBlock": True}}, "ask": 2026.25,
+                         "dataAgeMs": 5 * MIN})
+    assert not bad["approved"] and bad["riskFlags"] == ["PRODUCT_DEFECT"] and len(bad["defects"]) == 4, bad["defects"]
+    calls = []
+
+    def reject(original, ctx):
+        out = original(ctx)
+        return out if ctx["final"]["finalDecision"] != "ENTER NOW" else {**out, "approved": False,
+                                                                         "defects": ["test: defect"]}
+
+    def spy(original, ctx):
+        calls.append(original(ctx))
+        return calls[-1]
+
+    with patched(inspector, reject), patched(final, spy):
+        box, timeline, _ = textbook_run(step=10)
+    assert not entered(box, timeline), timeline
+    assert "Final Inspector: test: defect" in {g for c in calls for g in c["failedGates"]}, calls[-1]
+
+
+def check_board_agents():
+    """Candlestick patterns (the arrival is no signal, a strong opposite pattern vetoes), the false confirmation and
+    the Historian on made-up candles, BUY terms."""
+    st = intake.run({"raw": dict(RAW, timestamp=DAY2(15, 0)), "now": DAY2(15, 1), "maxAgeMin": 240})["setup"]
+    g, t, touch = geo(st), DAY2(15, 0), {"touched": True, "visitStart": DAY2(15, 1)}
+    visit = [(2005.5, 2006.8, 2005.3, 2006.5), (2006.8, 2007.0, 2003.2, 2003.5),  # the arrival: a bearish engulfing
+             (2003.5, 2003.8, 2001.0, 2001.6), (2001.4, 2005.0, 2001.2, 2004.8), (2004.8, 2006.0, 2004.5, 2005.8)]
+    m1 = bars(t - 20 * MIN, DRIFT) + bars(t, visit)
+    p = patterns.run({"geo": g, "touch": touch, "m1": m1, "m5": []})
+    assert p["status"] == "PASS" and not p["patternsAgainst"] and not validate(p, patterns.SPEC), p
+    assert any(x["name"] == "Bullish Engulfing" and x["atZone"] and x["confirmed"] for x in p["patternsWith"]), p
+    m1 += bars(t + 5 * MIN, [(2005.8, 2007.1, 2005.6, 2007.0), (2007.2, 2007.4, 2003.8, 2004.0),
+                             (2004.0, 2004.2, 2002.8, 2003.0)])  # a bearish engulfing after the low, confirmed
+    p = patterns.run({"geo": g, "touch": touch, "m1": m1, "m5": []})
+    assert p["status"] == "FAIL" and p["riskFlags"] == ["STRONG_OPPOSITE_PATTERN"], p
+    push = [(2005.0, 2005.2, 2003.6, 2003.8), (2003.8, 2004.0, 2001.0, 2001.5), (2001.5, 2004.6, 2001.4, 2004.4),
+            (2004.5, 2004.6, 2001.0, 2001.2)]  # the push is erased and engulfed by the next candle
+    fc = false_confirm.run({"touch": {"touched": True, "visitStart": t}, "geo": g, "setup": st, "trade": None,
+                            "m1": bars(t - 20 * MIN, DRIFT) + bars(t, push), "m5": [], "now": t + 5 * MIN})
+    assert fc["falseConfirmation"] and fc["hardBlock"] and fc["status"] == "BLOCK", fc
+    assert {"PUSH_ERASED", "OPPOSITE_ENGULFING"} <= set(fc["riskFlags"]) and not validate(fc, false_confirm.SPEC)
+    hist = []  # 3000 M5 candles of 60-point swings: every past turn ran far beyond the TP1 distance
+    for i in range(3000):
+        o, c = 2000 + 30 * math.sin(i / 10), 2000 + 30 * math.sin((i + 1) / 10)
+        hist.append((t - (3000 - i) * 5 * MIN, o, max(o, c) + 2 + i % 3 * .3, min(o, c) - 2 - i % 4 * .3, c, 1.0))
+    h = historian.run({"setup": st, "geo": g, "m5h": hist, "h1": [], "bid": 2002.0, "ask": 2002.25, "now": t})
+    assert h["status"] == "PASS" and h["analogs"] >= 20 and h["hitRateTP1"] > h["randomBaseline"], h
+    assert "HOURS_UNKNOWN" in h["riskFlags"] and not validate(h, historian.SPEC), h
+
+
+def check_follow_agents():
+    """After the decision: a proven stop hunt becomes a new setup, a real break is 'not worth following', the Trade
+    Health Manager warns (DANGER while the trade can still lose, CAUTION after TP1) once per new signal."""
+    t, box = DAY2(15, 0), {"records": {}, "outbox": [], "ledger": {}}
+    pre = bars(t - 40 * MIN, [(2006 - .07 * i, 2006.6 - .07 * i + 1.5 * (i == 30), 2005.4 - .07 * i,
+                               2006 - .07 * (i + 1)) for i in range(40)])
+    sweep = [(2003.2, 2003.4, 2000.8, 2001.0), (2001.0, 2001.2, 1997.6, 1998.0), (1998.0, 1998.3, 1995.2, 1995.4),
+             (1995.4, 1995.6, 1990.0, 1994.6), (1994.6, 1996.8, 1994.4, 1996.6), (1996.6, 1999.2, 1996.4, 1999.0),
+             (1999.0, 2003.2, 1998.8, 2003.0), (2003.0, 2006.2, 2002.8, 2006.0), (2006.0, 2007.2, 2005.6, 2007.0),
+             (2007.0, 2007.6, 2006.4, 2007.4), (2007.4, 2008.0, 2007.0, 2007.8)]  # the SL 1992 swept, closed back
+    for sid, path in (("X:H", sweep), ("X:D", [(2003 - 3 * i, 2003.3 - 3 * i, 2000 - 3 * i, 2000.2 - 3 * i)
+                                               for i in range(10)])):  # X:D: a real break, 1.9R through the SL
+        rec, _ = confirmation.register(box, dict(RAW, setupId=sid, timestamp=t - 60 * MIN), t - 60 * MIN, CFG)
+        rec["follow"] = {"mode": "hunt", "from": t, "until": t + after.HUNT_MS, "seen": 0, "why": "the SL was taken"}
+        m1 = pre + bars(t, path)
+        now = m1[-1][0] + MIN
+        acts = after.advance(box, rec, {"m1": m1, "m5": [b for b in group(m1, 5) if b[0] + 5 * MIN <= now]}, now)
+        confirmation.act(box, rec, acts, now, CFG)
+        assert rec["follow"] is None, rec["follow"]
+    new, (_, hunt), (_, dead) = box["records"]["X:H-SH"], *box["outbox"]
+    assert new["quietTouch"] and new["origin"] == "X:H" and new["state"] == "WAITING_FOR_ZONE_TOUCH", new
+    assert (new["setup"]["zoneLow"], new["setup"]["zoneHigh"], new["setup"]["stopLoss"]) == (1990, 1992, 1989), new
+    assert "STOP HUNT I KAPUR" in hunt and hunt.count("✅ ") >= 3 and "wicked to 1990.00" in hunt, hunt
+    assert "X:D · KY SETUP NUK IA VLEN MË TË NDIQET" in dead and "1.9R beyond the SL 1992.00" in dead, dead
+    st = new["setup"] | {"zoneLow": 2000, "zoneHigh": 2004, "entry": 2002, "stopLoss": 1992, "invalidation": 1992}
+    m5 = bars(t - 50 * MIN, [(2002, 2002.5, 2001.5, 2002)] * 10, 5 * MIN) + bars(t, [
+        (2002 + 2 * i, 2003 + 2 * i, 2001.6 + 2 * i, 2004 + 2 * i) for i in range(5)] + [
+        (2012 - 1.5 * i, 2012.3 - 1.5 * i, 2010.3 - 1.5 * i, 2010.5 - 1.5 * i) for i in range(4)], 5 * MIN)
+    tr = {"side": "BUY", "digits": 2, "tps": [2025, 2045], "stop": 1992, "hit": 0, "status": "open", "at": None,
+          "best": 2012.4, "entry": {"px": 2002.0, "t": t, "sl": 1992}}  # +1R at best, +0.2R now
+    ctx = {"setup": st, "geo": geo(st), "trade": tr, "m1": [], "m5": m5, "bid": 2004.0, "ask": 2004.25, "now": t}
+    rep = manager.run(ctx)
+    assert rep["health"] == "DANGER" and rep["riskFlags"] == ["PROFIT_FADING"] and not validate(rep, manager.SPEC)
+    assert manager.run({**ctx, "trade": {**tr, "hit": 1, "stop": 2002.0}})["health"] == "CAUTION"  # SL at BE
+    f = {"flags": [], "notes": 0, "noteAt": 0, "warned": False, "legs": [], "trade": tr}
+    sent = after.notes(f, rep, "T", t)
+    assert len(sent) == 1 and sent[0][1].startswith("🔴 T · MENAXHERI: RREZIK") and "+0.20R" in sent[0][1], sent
+    assert not after.notes(f, rep, "T", t + MIN)  # the same proof is not sent twice
 
 
 def check_session():
@@ -305,7 +435,7 @@ def check_hooks():
         confirmation.settings = lambda: Config(enabled=True, mode="live")
         text = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
         box = root["confirm"]
-        assert "13 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
+        assert "23 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
         assert [r["state"] for r in box["records"].values()] == ["WAITING_FOR_ZONE_TOUCH"] * 2
         # Telegram hears at once that the agents follow the analysis, with the time it was sent
         assert len(box["outbox"]) == 1, box["outbox"]
@@ -377,6 +507,9 @@ def main():
     check_real_day()
     check_textbook()
     check_quality_rules()
+    check_inspector()
+    check_board_agents()
+    check_follow_agents()
     print("confirmation checks passed")
 
 

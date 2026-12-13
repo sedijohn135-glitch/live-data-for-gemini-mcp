@@ -16,7 +16,7 @@ You may allow ENTER NOW only when: the zone was touched properly; price action s
 supports or at least does not oppose; liquidity supports or is neutral; momentum is acceptable; RR is valid; there
 is no hard invalidation; the score is above the threshold; confidence is acceptable; risk notes are included.
 If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved too far, MISSED_MOVE.""",
-    inputs=("setup", "geo", "reports", "qc", "consensus", "memory", "cfg", "now"),
+    inputs=("setup", "geo", "reports", "qc", "consensus", "memory", "cfg", "now", "inspection"),
     forbidden=NEVER[:2] + NEVER[3:] + ("ignore a hard invalidation", "confirm from a single agent",
                                        "give ENTER NOW twice for one setup"),
     scoring="In order: invalidated (confidence >= 80) -> INVALIDATED / EXPIRED; TP1 traded after the touch -> "
@@ -27,8 +27,12 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "CONFIRMATION_MAX_CONFLICT_LEVEL and never HIGH; confidence >= CONFIRMATION_MIN_CONFIDENCE; no major "
             "risk; against the H4 trend only with a confirmed liquidity reclaim; no weak evidence; score >= "
             "CONFIRMATION_ENTER_SCORE, or >= ENTER - 10 when the critical agents (price action, structure, "
-            "risk/RR) all support, invalidation is clean and conflict LOW (not from AVOID); the gates must hold "
-            "2 s on 2+ evaluations; once per setup. Otherwise: a temporary block (news, "
+            "risk/RR) all support, invalidation is clean and conflict LOW (not from AVOID); the specialist board "
+            "(patterns, HTF, LTF, volatility, manipulation, false confirmation, historian) not against: fewer than 3 "
+            "of them opposing with data, or no more opposing than supporting; the gates must hold 2 s on 2+ "
+            "evaluations; the Final Inspector approves the product (else WAIT with its defects); once per setup. "
+            "The board's best proofs join the reasons and its warnings the risk notes. Otherwise: a temporary block "
+            "(news, "
             "spread, stale data, volatility) or poor data -> WAIT; another block -> AVOID; core agents still "
             "needing data, with fewer than 2 opposing -> WAIT; score < 40 -> AVOID; "
             "< CONFIRMATION_WAIT_SCORE -> AVOID with 2+ core agents opposing, else WAIT; else WAIT. Final confidence "
@@ -36,9 +40,11 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
     output={"finalDecision": "ENTER NOW | WAIT | AVOID | INVALIDATED | CANCELLED | EXPIRED | MISSED_MOVE",
             "finalScore": "0-100", "finalConfidence": "0-100", "mainReasons": "[str]", "riskNotes": "[str]",
             "agentSummary": "{agent: text}", "manualActionText": "str", "telegramPriority": "HIGH | MEDIUM | LOW",
-            "shouldNotifyTelegram": "bool (set by the dedup rules)", "gatesPassed": "bool", "failedGates": "[str]"},
+            "shouldNotifyTelegram": "bool (set by the dedup rules)", "gatesPassed": "bool", "failedGates": "[str]",
+            "board": "{agent: SUPPORT | AGAINST | NEUTRAL}: every agent's stance, for the ledger"},
     recommendations=("SUPPORT_ENTRY", "WAIT", "AVOID", "INVALIDATE"),
 )
+BOARD = ("manipulation", "patterns", "htf", "historian", "ltf", "falseConfirm", "volatility")  # by weight of proof
 CRITICAL = ("priceAction", "marketStructure", "riskReward")  # "all critical agents agree" in the 75-84 band
 MISSED_R = 2.0  # beyond 1R: no ENTER (too far), a pullback may still come; at 2R (or TP1 traded) the move is gone
 CHECK = {"NEWS_DATA_UNAVAILABLE": "News calendar unavailable: check high-impact USD news yourself before entering.",
@@ -50,6 +56,14 @@ LOOK = {"ENTER NOW": ("PASS", "SUPPORT_ENTRY", "HIGH"), "WAIT": ("CAUTION", "WAI
         "AVOID": ("FAIL", "AVOID", "MEDIUM"), "INVALIDATED": ("BLOCK", "INVALIDATE", "MEDIUM"),
         "EXPIRED": ("BLOCK", "INVALIDATE", "MEDIUM"), "MISSED_MOVE": ("BLOCK", "AVOID", "MEDIUM"),
         "CANCELLED": ("BLOCK", "AVOID", "LOW")}
+
+
+def stance(x):
+    if x["status"] == "NOT_APPLICABLE":
+        return "NEUTRAL"
+    if x["recommendation"] in ("AVOID", "INVALIDATE") or x["status"] in ("FAIL", "BLOCK"):
+        return "AGAINST"
+    return "SUPPORT" if x["recommendation"] == "SUPPORT_ENTRY" else "NEUTRAL"
 
 
 def confidence(r, qc, cons):
@@ -69,6 +83,8 @@ def gates(r, qc, cons, mem, cfg, conf, score):
     near = score >= cfg.enter_score - 10 and all(r[k]["recommendation"] == "SUPPORT_ENTRY" for k in CRITICAL) \
         and r["invalidation"]["status"] == "PASS" and cons["conflictLevel"] == "LOW" and mem["state"] != "AVOID"
     weak = [i for i in qc["issues"] if "weak_evidence" in i and i.split(":")[0] in core_s]
+    b_o = [k for k in BOARD if k in r and stance(r[k]) == "AGAINST" and not r[k]["needsMoreData"]]
+    b_s = [k for k in BOARD if k in r and stance(r[k]) == "SUPPORT"]
     checks = (
         (qc["qualityOk"], f"data quality not OK ({qc['overallDataQuality']}/100"
                           + (f"; {qc['issues'][0]}" if qc["issues"] else "") + ")"),
@@ -92,6 +108,8 @@ def gates(r, qc, cons, mem, cfg, conf, score):
             "invalidation is clean and conflict LOW)"
             if score >= cfg.enter_score - 10 else "")),
         (not weak, "weak evidence behind: " + ", ".join(i.split(":")[0] for i in weak)),
+        (len(b_o) < 3 or len(b_o) <= len(b_s), "the specialist board is against: "
+         + "; ".join(f"{k} ({r[k]['summary']})" for k in b_o)),
         (not mem["enterSent"], "ENTER NOW was already sent for this setup"))
     return [text for ok, text in checks if not ok]
 
@@ -117,11 +135,18 @@ def run(ctx):
     failed = gates(r, qc, cons, mem, cfg, conf, score)
     if not failed:
         held = mem["gateSince"] is not None and now - mem["gateSince"] >= HOLD_MS
+        insp = ctx.get("inspection")
+        if held and insp and not insp["approved"]:  # the controller found a defect: repaired as WAIT
+            return decide(ctx, "WAIT", score, conf, [f"the Final Inspector sent ENTER NOW back: {x}"
+                                                     for x in insp["defects"][:2]],
+                          failed=[f"Final Inspector: {x}" for x in insp["defects"]])
         if held:
             supporters = sorted((k for k in CORE if r[k]["recommendation"] == "SUPPORT_ENTRY"),
                                 key=lambda k: -WEIGHTS[k])
+            board = [r[k]["evidenceFor"][0] for k in BOARD if k in r and stance(r[k]) == "SUPPORT"
+                     and r[k]["evidenceFor"]][:2]
             return decide(ctx, "ENTER NOW", score, conf, [r[k]["evidenceFor"][0] for k in supporters
-                                                          if r[k]["evidenceFor"]][:4], passed=True)
+                                                          if r[k]["evidenceFor"]][:4] + board, passed=True)
         return decide(ctx, "WAIT", score, conf, ["every confirmation is met: it must hold 2 s before ENTER NOW"],
                       passed=True)
     blocks = [k for k, x in r.items() if x["hardBlock"] and k != "invalidation"]
@@ -150,6 +175,7 @@ def decide(ctx, decision, score, conf, reasons, passed=False, failed=()):
         notes.append(f"Do not chase: skip it if the {word} is {'above' if g.s > 0 else 'below'} "
                      f"{fmt(rk['chaseLimit'], d)} (0.25R past this price)")
         notes += [x for k in CORE for x in r[k]["evidenceAgainst"][:1]][:2]
+        notes += [x for k in BOARD if k in r for x in r[k]["evidenceAgainst"][:1]][:2]
         notes += [CHECK[f] for f in r["session"]["riskFlags"] if f in CHECK]
     else:
         notes += [SEVERE[f] for f in cons["majorRisks"] if f in SEVERE][:2]
@@ -171,7 +197,7 @@ def decide(ctx, decision, score, conf, reasons, passed=False, failed=()):
                   else score, finalConfidence=conf, mainReasons=list(reasons), riskNotes=notes,
                   agentSummary={k: f"{x['status']} {x['score']} — {x['summary']}" for k, x in r.items()},
                   manualActionText=action, telegramPriority=priority, shouldNotifyTelegram=False, gatesPassed=passed,
-                  failedGates=list(failed))
+                  failedGates=list(failed), board={k: stance(x) for k, x in r.items()})
 
 
 def cancelled(setup, reason):
@@ -181,4 +207,4 @@ def cancelled(setup, reason):
                   recommendation="AVOID", finalDecision="CANCELLED", finalScore=0, finalConfidence=100,
                   mainReasons=[reason], riskNotes=["Do not enter this setup."], agentSummary={},
                   manualActionText="Do not enter: the setup was cancelled.", telegramPriority="LOW",
-                  shouldNotifyTelegram=False, gatesPassed=False, failedGates=[])
+                  shouldNotifyTelegram=False, gatesPassed=False, failedGates=[], board={})

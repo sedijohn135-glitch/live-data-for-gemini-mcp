@@ -25,8 +25,10 @@ the Final Decision Agent answer WAIT.""",
     recommendations=("WAIT", "NO_OPINION"),
 )
 OPINION = ("PASS", "FAIL", "BLOCK")
-ACK = {"news": "NEWS_DATA_UNAVAILABLE", "h4Up": "H4_TREND_UNKNOWN", "spreadBaseline": "SPREAD_NOT_JUDGED",
-       "spread": "SPREAD_NOT_JUDGED"}  # an agent that flags the gap says so openly: not a hallucination
+ACK = {"news": ("NEWS_DATA_UNAVAILABLE",), "h4Up": ("H4_TREND_UNKNOWN",), "spreadBaseline": ("SPREAD_NOT_JUDGED",),
+       "spread": ("SPREAD_NOT_JUDGED",), "h1": ("HTF_DATA_LIMITED", "ADR_UNKNOWN", "HOURS_UNKNOWN"),
+       "h4": ("HTF_DATA_LIMITED",), "d1": ("HTF_DATA_LIMITED", "ADR_UNKNOWN"),
+       "bid": ("ADR_UNKNOWN",)}  # an agent that flags the gap says so openly: not a hallucination
 
 
 def run(ctx):
@@ -40,7 +42,8 @@ def run(ctx):
         if r.get("status") == "NOT_APPLICABLE":
             reliability[key] = clamp(rel)
             continue
-        empty = [k for k in used.get(key, ()) if not avail.get(k, True) and ACK.get(k) not in r.get("riskFlags", [])]
+        empty = [k for k in used.get(key, ()) if not avail.get(k, True)
+                 and not set(ACK.get(k, ())) & set(r.get("riskFlags", []))]
         if empty and r.get("status") in OPINION and r.get("confidence", 0) >= 60 and not r.get("needsMoreData"):
             issues.append((key, "HALLUCINATION", f"{r['status']} at confidence {r['confidence']} without data: "
                            + ", ".join(empty), True))

@@ -2,9 +2,10 @@
 I/O, no clock, no network, so the live loop and the offline simulation run exactly the same code."""
 import logging
 
+from core import aggregate, bucket
 from old import flip
 
-from .agents import SPECIALISTS, SPECS, consensus, final, quality, reporter, zone_touch
+from .agents import SPECIALISTS, SPECS, consensus, final, inspector, metrics, quality, reporter, zone_touch
 from .contract import MIN, geo, report
 
 log = logging.getLogger("confirmation")
@@ -33,7 +34,7 @@ def call(module, data, used=None):
     try:
         out = module.run(view)
     except Exception as e:
-        if module not in SPECIALISTS + (zone_touch,):
+        if module not in SPECIALISTS + (zone_touch, metrics):
             raise
         log.exception("%s failed", module.SPEC.name)
         out = report(module.SPEC, "FAIL", 0, 0, flags=["AGENT_ERROR"], needs_more_data=True,
@@ -50,31 +51,41 @@ def evaluate(rec, snap, cfg, now):
     """rec: the stored record (setup + memory); snap: market.snapshot(). -> {reports, qc, consensus, final, message}."""
     st = rec["setup"]
     g = geo(st)
-    cut = st["timestamp"] - CONTEXT
+    cut, h1 = st["timestamp"] - CONTEXT, snap.get("h1") or []
     data = {"setup": st, "geo": g, "now": now, "bid": snap["bid"], "ask": snap["ask"], "spread": snap["spread"],
             "m1": [flip(b, g.s) for b in snap["m1"] if b[0] >= cut],
             "m5": [flip(b, g.s) for b in snap["m5"] if b[0] >= cut],
+            "h1": [flip(b, g.s) for b in h1],  # HTF context: the whole H1 history, H4 / D1 closed candles from it
+            "h4": [flip(b, g.s) for b in aggregate(h1, "H4") if b[0] != bucket(now, "H4")],
+            "d1": [flip(b, g.s) for b in aggregate(h1, "D1") if b[0] != bucket(now, "D1")],
+            "m5h": [flip(b, g.s) for b in snap["m5"]],  # the whole M5 history, for the Historian
             "h4Up": snap["h4Up"], "news": snap["news"], "spreadBaseline": snap["spreadBaseline"],
             "dataAgeMs": snap["dataAgeMs"], "maxAgeMin": cfg.max_age_min}
     used, reports = {}, {}
     zt = reports["zoneTouch"] = call(zone_touch, data, used)
     data["touch"] = {k: zt.get(k) for k in ("touched", "touchTime", "touchPrice", "visitStart", "touchCount",
                                             "touchQuality")}
+    reports["metrics"] = call(metrics, data, used)  # the measurements first: numbers, never an opinion
     for m in SPECIALISTS:
         reports[m.SPEC.key] = call(m, data, used)
     data.update(reports=reports, specs=SPECS, used=used, available={
         "m1": bool(data["m1"]), "m5": bool(data["m5"]), "bid": data["bid"] is not None, "ask": data["ask"] is not None,
         "spread": data["spread"] is not None, "h4Up": data["h4Up"] is not None, "news": data["news"] is not None,
-        "spreadBaseline": data["spreadBaseline"] is not None, "dataAgeMs": data["dataAgeMs"] is not None})
+        "spreadBaseline": data["spreadBaseline"] is not None, "dataAgeMs": data["dataAgeMs"] is not None,
+        "h1": bool(data["h1"]), "h4": bool(data["h4"]), "d1": bool(data["d1"])})
     data["qc"] = call(quality, data)
     data["consensus"] = call(consensus, data)
     data["memory"] = {"state": rec["state"], "gateSince": rec.get("gateSince"),
                       "enterSent": rec.get("enterSent", False), "touchedBefore": rec.get("touch") is not None}
     data["cfg"] = cfg
     data["final"] = call(final, data)
-    msg = call(reporter, data)["text"]
+    data["message"] = msg = call(reporter, data)["text"]
+    insp = data["inspection"] = call(inspector, data)  # the controller checks the finished product
+    if not insp["approved"] and data["final"]["finalDecision"] == "ENTER NOW":  # repair: decided and written again
+        data["final"] = call(final, data)
+        msg = call(reporter, data)["text"]
     return {"reports": reports, "qc": data["qc"], "consensus": data["consensus"], "final": data["final"],
-            "message": msg}
+            "message": msg, "inspection": insp}
 
 
 def cancel_message(rec, reason, bid=None, ask=None):

@@ -1,10 +1,12 @@
 """Multi-Agent Confirmation (quality first) for MULTISNIPER07 v6.0 setups.
 
-13 deterministic agents (confirmation/agents/) judge each Master V6 scenario on live IC Markets data every
-CONFIRMATION_AGENT_INTERVAL_MS, and the Final Decision Agent alone decides: ENTER NOW, WAIT, AVOID, INVALIDATED,
-CANCELLED, EXPIRED or MISSED_MOVE. Telegram is the bridge: the human reads the message and, only if they decide to,
-enters manually in MT5 Mobile. The system never trades: no order, no execution, no position change, no MT5 / cTrader
-execution (there is no broker code in this package at all).
+23 deterministic agents (confirmation/agents/) judge each Master V6 scenario on live IC Markets data every
+CONFIRMATION_AGENT_INTERVAL_MS, the Final Decision Agent alone decides (ENTER NOW, WAIT, AVOID, INVALIDATED,
+CANCELLED, EXPIRED or MISSED_MOVE) and the Final Inspector checks the product before it is sent. After the decision the
+agents keep following (confirmation/after.py): the trade to TP / SL / BE with the Trade Health Manager, the stop hunt
+that turns into a new setup or a dead one, what the market did after a 'no entry'. Telegram is the bridge: the human
+reads the message and, only if they decide to, enters manually in MT5 Mobile. The system never trades: no order, no
+execution, no position change, no MT5 / cTrader execution (there is no broker code in this package at all).
 
 main.py calls ensure_state at start, on_register after watch_v6, on_clear after clear_v6, muted() around v6's own
 Telegram, run(deps) as a background task, and status_text / health for the read-only views."""
@@ -14,7 +16,7 @@ import logging
 from old import flush
 from v6 import stamp
 
-from . import orchestrator, state
+from . import after, orchestrator, state
 from .agents import intake
 from .config import settings
 from .contract import MIN
@@ -25,7 +27,7 @@ log = logging.getLogger("confirmation")
 LAST = {}  # setupId -> the latest evaluation's verdicts, in memory, for the status view
 JOURNAL = state.Journal(None)  # run() points it at DATA_DIR/confirmation.jsonl
 AGENT_KEYS = ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum", "riskReward", "invalidation",
-              "session")
+              "session", "manipulation", "patterns", "htf", "historian", "ltf", "falseConfirm", "volatility")
 
 
 def ensure_state(root):
@@ -96,7 +98,8 @@ def on_register(root, symbol, watch, now):
     box = ensure_state(root)
     replaced = sum(_cancel(box, rec, "replaced by a new Master V6 analysis", now)
                    for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol])
-    lines = [f"\nMulti-agent confirmation ({cfg.mode}): 13 agents confirm each scenario on live data; Telegram says "
+    unfollow(box, symbol)
+    lines = [f"\nMulti-agent confirmation ({cfg.mode}): 23 agents confirm each scenario on live data; Telegram says "
              "ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places no order)."
              + (" v6's own Telegram messages are off while it runs live." if cfg.mode == "live" else "")]
     for sc in watch["scenarios"]:
@@ -115,7 +118,34 @@ def on_clear(root, symbol, now):
     box = ensure_state(root)
     n = sum(_cancel(box, r, "cleared with clear_v6", now) for r in list(box["records"].values())
             if r["setup"]["pair"] == symbol)
+    unfollow(box, symbol)
     return f" Multi-agent confirmation: {n} setup(s) cancelled." if n else ""
+
+
+def unfollow(box, symbol):
+    """A new analysis (or clear_v6) ends the symbol's stop-hunt / outcome watches; a trade is followed to its end."""
+    for r in box["records"].values():
+        if r["setup"]["pair"] == symbol and r.get("follow") and r["follow"]["mode"] != "trade":
+            r["follow"] = None
+
+
+def act(box, rec, actions, now, cfg):
+    """The follow-up's actions: a message to queue, or a new setup born from it (a stop hunt, a retest)."""
+    for a in actions:
+        if a[0] == "send":
+            box["outbox"].append([now, a[1]])
+            JOURNAL.write("follow", setupId=rec["id"], text=a[1])
+            continue
+        raw, text = a[1], a[2]
+        new, rep = register(box, raw, now, cfg)
+        if new:
+            new.update(announced=True, quietTouch=raw["source"] == "STOP_HUNT", origin=rec["id"])
+        elif text:
+            text += f"\n(Setup-i i ri u refuzua nga agjenti i hyrjes: {rep['summary']})"
+        if text:
+            box["outbox"].append([now, text])
+        JOURNAL.write("derived", setupId=raw["setupId"], origin=rec["id"], accepted=bool(new), text=text)
+    del box["outbox"][:-state.OUTBOX]
 
 
 def muted(send):
@@ -143,6 +173,8 @@ def step(box, snaps, cfg, now):
         try:
             ev = orchestrator.evaluate(rec, snap, cfg, now)
             out = state.apply(box, rec, ev, now, cfg)
+            if out and rec["state"] in state.TERMINAL:  # the decision ended the setup: what the agents follow now
+                act(box, rec, after.begin(box, rec, ev, snap, now), now, cfg)
         except Exception:
             log.exception("confirmation %s", rec["id"])
             continue
@@ -151,7 +183,21 @@ def step(box, snaps, cfg, now):
         if out:
             changed = True
             JOURNAL.write("decision", setupId=rec["id"], **out, reasons=fin["mainReasons"], failed=fin["failedGates"],
-                          agents=state.verdicts(ev), message=ev["message"] if out["notified"] else None)
+                          agents=state.verdicts(ev), inspector=ev["inspection"]["summary"],
+                          message=ev["message"] if out["notified"] else None)
+    for rec in [r for r in box["records"].values() if r.get("follow")]:
+        snap = snaps.get(rec["setup"]["pair"])
+        if snap is None:
+            continue
+        mark = (rec["follow"].get("seen"), rec["follow"].get("m5"))
+        try:
+            acts = after.advance(box, rec, snap, now)
+        except Exception:
+            log.exception("confirmation follow-up %s", rec["id"])
+            continue
+        act(box, rec, acts, now, cfg)
+        changed = changed or bool(acts) or not rec.get("follow") \
+            or mark != (rec["follow"].get("seen"), rec["follow"].get("m5"))
     return state.prune(box, now) or changed
 
 
@@ -196,7 +242,8 @@ async def run(deps):
                 continue
             try:
                 now = deps.now()
-                active = {r["setup"]["pair"] for r in box["records"].values() if r["state"] not in state.TERMINAL}
+                active = {r["setup"]["pair"] for r in box["records"].values()
+                          if r["state"] not in state.TERMINAL or r.get("follow")}
                 snaps = {s: await market.snapshot(s, now) for s in sorted(active)}
                 if step(box, snaps, cfg, now):
                     deps.save()
@@ -224,7 +271,17 @@ def status_text(root):
             line += " · " + ", ".join(f"{k} {v[0]} {v[1]}" for k, v in last["verdicts"].items() if k in AGENT_KEYS)
             if last["failed"]:
                 line += " · missing: " + "; ".join(last["failed"][:3])
+        fol = rec.get("follow")
+        if fol:
+            tr = fol.get("trade") or {}
+            line += " · following: " + {"trade": f"the trade ({tr.get('status')}, {tr.get('hit')} TP hit, stop "
+                                                 f"{tr.get('stop')})",
+                                        "hunt": f"stop-hunt watch until {stamp(fol['until'])}",
+                                        "outcome": "what the market does next (TP1 or the SL first)"}[fol["mode"]]
         lines.append(line)
+    if box["ledger"]:
+        lines.append("Agents' record (stance at the decision vs the market's answer, right/total): " + ", ".join(
+            f"{k} {r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())))
     return "\n".join(lines if len(lines) > 1 else lines + ["- no setups"])
 
 
@@ -233,4 +290,6 @@ def health(root):
     box = ensure_state(root)
     return {"enabled": cfg.enabled, "mode": cfg.mode, "outbox": len(box["outbox"]),
             "active": sum(r["state"] not in state.TERMINAL for r in box["records"].values()),
-            "finished": sum(r["state"] in state.TERMINAL for r in box["records"].values())}
+            "finished": sum(r["state"] in state.TERMINAL for r in box["records"].values()),
+            "following": sum(bool(r.get("follow")) for r in box["records"].values()),
+            "ledger": {k: f"{r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())}}
