@@ -47,7 +47,7 @@ def run(ctx):
     base = dict(htfBias="UNCLEAR", location="UNKNOWN", rangePositionPct=None, confluences=[], obstacles=[],
                 nearestObstacleR=None, reason="")
     if not h1:
-        return not_applicable(SPEC, "no H1 candles: HTF context unavailable", **base)
+        return not_applicable(SPEC, "no H1 candles: HTF context unavailable", facts={}, **base)
     d = st["digits"]
     lvl = lambda x: fmt(g.px(x), d)  # noqa: E731
     span = lambda lo, hi: f"{fmt(min(g.px(lo), g.px(hi)), d)}-{fmt(max(g.px(lo), g.px(hi)), d)}"  # noqa: E731
@@ -58,18 +58,21 @@ def run(ctx):
     tp1 = g.tps[0] if g.tps else None
     visit = m1[since(m1, t["visitStart"]):] if t["touched"] else []
     low = min((b[3] for b in visit), default=None)
-    conf, obst = [], []
+    conf, obst, levels, zones = [], [], [], []
     for side, lo, hi, kind, tf in arrays(h1[-120:], "H1") + (arrays(h4[-60:], "H4") if len(h4) >= 5 else []):
         if side > 0 and lo <= hi_b and hi >= lo_b:
             conf.append(f"the zone sits in the {tf} {word(side)} {kind} {span(lo, hi)}")
+            zones.append({"lo": min(g.px(lo), g.px(hi)), "hi": max(g.px(lo), g.px(hi)), "tf": tf, "kind": kind})
         elif side < 0 and tp1 is not None and g.near < lo < tp1:
             obst.append((lo, f"{tf} {word(side)} {kind} {span(lo, hi)}"))
     if d1:
         pdl, pdh = d1[-1][3], d1[-1][2]
         if low is not None and low < pdl <= hi_b:
             conf.append(f"the visit swept the previous day {low_w} {lvl(pdl)} (HTF liquidity)")
+            levels.append({"price": g.px(pdl), "label": f"previous day {low_w}", "swept": True})
         elif lo_b <= pdl <= hi_b:
             conf.append(f"the previous day {low_w} {lvl(pdl)} is at the zone")
+            levels.append({"price": g.px(pdl), "label": f"previous day {low_w}", "swept": False})
         if tp1 is not None and g.near < pdh < tp1:
             obst.append((pdh, f"the previous day {high_w} {lvl(pdh)}"))
     if len(h4) >= 5:
@@ -77,8 +80,9 @@ def run(ctx):
         x = next((h4[i][3] for i in reversed(lows[-3:]) if lo_b <= h4[i][3] <= hi_b
                   or (low is not None and low < h4[i][3] <= hi_b)), None)
         if x is not None:
-            conf.append(f"H4 swing {low_w} {lvl(x)} " + ("swept by the visit" if low is not None and low < x
-                                                          else "at the zone"))
+            swept_h4 = bool(low is not None and low < x)
+            conf.append(f"H4 swing {low_w} {lvl(x)} " + ("swept by the visit" if swept_h4 else "at the zone"))
+            levels.append({"price": g.px(x), "label": f"H4 swing {low_w}", "swept": swept_h4})
         obst += [(h4[i][2], f"H4 swing {high_w} {lvl(h4[i][2])}") for i in highs[-3:]
                  if tp1 is not None and g.near < h4[i][2] < tp1]
     src = h4 if len(h4) >= 12 else h1 if len(h1) >= 24 else None
@@ -122,4 +126,7 @@ def run(ctx):
                   recommendation={"PASS": "SUPPORT_ENTRY", "CAUTION": "WAIT", "FAIL": "AVOID"}[status],
                   htfBias=bias, location=location, rangePositionPct=None if pos is None else round(100 * pos),
                   confluences=conf, obstacles=[x for _, x in obst], nearestObstacleR=near_r and round(near_r, 2),
-                  reason=reason)
+                  reason=reason,
+                  facts={"htfBias": bias, "location": location, "levels": levels,
+                         "sweptLevels": [x["price"] for x in levels if x["swept"]], "zones": zones,
+                         "obstacles": [{"price": g.px(lv), "label": txt} for lv, txt in obst]})

@@ -63,19 +63,26 @@ def evaluate(rec, snap, cfg, now, staff=None):
                          for p, m1 in (snap.get("partners") or {}).items()},
             "h4Up": snap["h4Up"], "news": snap["news"], "spreadBaseline": snap["spreadBaseline"],
             "dataAgeMs": snap["dataAgeMs"], "maxAgeMin": cfg.max_age_min,
-            "staff": staff or {}}  # the Përgjegjësi's sheet: earned weights and votes
-    used, reports = {}, {}
-    zt = reports["zoneTouch"] = call(zone_touch, data, used)
+            "staff": staff or {}, "facts": {}}  # the Përgjegjësi's sheet + shared worker facts
+    used, reports, facts = {}, {}, data["facts"]
+
+    def run_worker(mod):
+        rep = reports[mod.SPEC.key] = call(mod, data, used)
+        if isinstance(rep.get("facts"), dict):
+            facts[mod.SPEC.key] = rep["facts"]
+        return rep
+
+    zt = run_worker(zone_touch)
     data["touch"] = {k: zt.get(k) for k in ("touched", "touchTime", "touchPrice", "visitStart", "touchCount",
                                             "touchQuality")}
-    reports["metrics"] = call(metrics, data, used)  # the measurements first: numbers, never an opinion
+    run_worker(metrics)  # the measurements first: numbers, never an opinion
     for m in SPECIALISTS:
-        reports[m.SPEC.key] = call(m, data, used)
+        run_worker(m)
     data.update(reports=reports, specs=SPECS, used=used, available={
         "m1": bool(data["m1"]), "m5": bool(data["m5"]), "bid": data["bid"] is not None, "ask": data["ask"] is not None,
         "spread": data["spread"] is not None, "h4Up": data["h4Up"] is not None, "news": data["news"] is not None,
         "spreadBaseline": data["spreadBaseline"] is not None, "dataAgeMs": data["dataAgeMs"] is not None,
-        "h1": bool(data["h1"]), "h4": bool(data["h4"]), "d1": bool(data["d1"])})
+        "h1": bool(data["h1"]), "h4": bool(data["h4"]), "d1": bool(data["d1"]), "facts": True})
     data["qc"] = call(quality, data)
     data["consensus"] = call(consensus, data)
     data["memory"] = {"state": rec["state"], "gateSince": rec.get("gateSince"),
@@ -87,8 +94,8 @@ def evaluate(rec, snap, cfg, now, staff=None):
     if not insp["approved"] and data["final"]["finalDecision"] == "ENTER NOW":  # repair: decided and written again
         data["final"] = call(final, data)
         msg = call(reporter, data)["text"]
-    return {"reports": reports, "qc": data["qc"], "consensus": data["consensus"], "final": data["final"],
-            "message": msg, "inspection": insp}
+    return {"reports": reports, "facts": facts, "qc": data["qc"], "consensus": data["consensus"],
+            "final": data["final"], "message": msg, "inspection": insp}
 
 
 def cancel_message(rec, reason, bid=None, ask=None):

@@ -103,4 +103,6 @@ def run(ctx):
                   flags=flags, hard_block=block, needs_more_data=few,
                   summary=f"{bias.lower().replace('_', ' ')}, volatility {vol.lower()}",
                   recommendation={"PASS": "SUPPORT_ENTRY", "CAUTION": "WAIT"}.get(status, "AVOID"),
-                  momentumBias=bias, volatilityRisk=vol, volRatio=round(ratio, 2), efficiency=round(eff, 2))
+                  momentumBias=bias, volatilityRisk=vol, volRatio=round(ratio, 2), efficiency=round(eff, 2),
+                  facts={"momentumBias": bias, "regime": vol, "volatilityRisk": vol, "volRatio": round(ratio, 2),
+                         "spikeRatio": round(spike, 2), "spike": vol == "EXTREME" or spike >= 3.0})

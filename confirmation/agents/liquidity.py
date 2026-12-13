@@ -55,24 +55,30 @@ def run(ctx):
     t, g, m1, m5 = ctx["touch"], ctx["geo"], ctx["m1"], ctx["m5"]
     if not t["touched"]:
         return not_applicable(SPEC, "zone not touched yet", liquidityEventDetected=False, sweepQuality="NONE",
-                              reclaimConfirmed=False, sweptLevel=None, pools=0)
+                              reclaimConfirmed=False, sweptLevel=None, pools=0, facts={})
     d, cut = ctx["setup"]["digits"], t["visitStart"] - 15 * MIN
     found = pools(m1, m5, g, cut)
+    pool_facts = [{"price": g.px(lv), "tf": tf, "members": n} for lv, tf, n in found]
     i0 = since(m1, cut)
     if not found:
         return report(SPEC, "CAUTION", 60, 50, summary="no clear liquidity pool near the zone",
                       evidence_against=["no swing pool between the SL and the zone to judge"],
                       recommendation="NO_OPINION", liquidityEventDetected=False, sweepQuality="NONE",
-                      reclaimConfirmed=False, sweptLevel=None, pools=0)
+                      reclaimConfirmed=False, sweptLevel=None, pools=0,
+                      facts={"pools": [], "swept": False, "sweptLevel": None, "sweepTime": None, "sweepExtreme": None,
+                             "reclaimed": False, "reclaimTime": None, "sweepQuality": "NONE"})
     low = min((b[3] for b in m1[i0:]), default=None)
     swept = [p for p in found if low is not None and low < p[0]]
     rest = [p for p in found if low is None or low >= p[0]]
     score, ev_for, ev_against, flags, quality, reclaimed, level = 60, [], [], [], "NONE", False, None
+    sweep_t = reclaim_t = sweep_ext = None
     side = "low" if g.s > 0 else "high"
     if swept:
         level, tf, n = max(swept, key=lambda p: (p[1] == "M5" or p[2] > 1, -p[0]))
         j = next(j for j in range(i0, len(m1)) if m1[j][3] < level)
         back = next((r for r in range(j, len(m1)) if m1[r][4] > level), None)
+        sweep_t, reclaim_t = m1[j][0], (m1[back][0] if back is not None else None)
+        sweep_ext = g.px(min(b[3] for b in m1[j:]))
         reclaimed = back is not None and m1[-1][4] > level
         name = f"{'equal ' + side + 's' if n > 1 else tf + ' swing ' + side} {fmt(g.px(level), d)}"
         ev_for.append(f"swept the {name} at {hm(m1[j][0])}")
@@ -115,4 +121,7 @@ def run(ctx):
                   recommendation={"PASS": "SUPPORT_ENTRY", "FAIL": "AVOID"}.get(
                       status, "NO_OPINION" if not flags else "WAIT"),
                   liquidityEventDetected=bool(swept), sweepQuality=quality, reclaimConfirmed=reclaimed,
-                  sweptLevel=g.px(level), pools=len(found))
+                  sweptLevel=g.px(level), pools=len(found),
+                  facts={"pools": pool_facts, "swept": bool(swept), "sweptLevel": g.px(level), "sweepTime": sweep_t,
+                         "sweepExtreme": sweep_ext, "reclaimed": reclaimed, "reclaimTime": reclaim_t,
+                         "sweepQuality": quality})

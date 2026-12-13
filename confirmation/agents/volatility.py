@@ -91,4 +91,7 @@ def run(ctx):
                   else f"{regime.lower()} volatility ({ratio:.1f}x)",
                   recommendation={"PASS": "NO_OPINION", "CAUTION": "WAIT", "FAIL": "AVOID"}[status],
                   regime=regime, atrRatio=round(ratio, 2), slInAtr=noise and round(noise, 2),
-                  adr=adr and round(adr, d), todayRangePct=today_pct, tp1InAdrLeft=fits)
+                  adr=adr and round(adr, d), todayRangePct=today_pct, tp1InAdrLeft=fits,
+                  facts={"regime": regime, "atrRatio": round(ratio, 2), "slInAtr": noise and round(noise, 2),
+                         "spike": regime == "EXTREME", "compression": "COMPRESSION" in flags,
+                         "expansionAgainst": "VOLATILITY_EXPANSION_AGAINST" in flags})
