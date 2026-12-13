@@ -842,6 +842,54 @@ def check_facts_and_manipulation():
         assert any("XAGUSD" in x for x in ev["reports"]["manipulation"]["evidenceFor"]), ev["reports"]["manipulation"]
 
 
+def check_spot_checks():
+    """Përgjegjësi's 5-min rotating spot checks: honest workers get 0 warnings; non-determinism, status/recommendation
+    mismatch, out-of-range prices, and crooked zoneTouch / liquidity sweeps each write a silent warning to files."""
+    from confirmation.agents import structure, supervisor, zone_touch
+    from confirmation.market import snapshot
+    tb = textbook(False)
+    now = DAY2(15, 22)
+    closed = [b for b in tb if b[0] + MIN <= now]
+    m5 = [b for b in group(closed, 5) if b[0] + 5 * MIN <= now]
+    h1 = [b for b in group(closed, 60) if b[0] + 60 * MIN <= now]
+    snap = snapshot("XAUUSD", now, 2, closed[-1][4], closed[-1][4] + 0.25, closed, m5, True, [], [0.25] * 30, h1)
+    box = state.ensure_state({})
+    rec, _ = confirmation.register(box, dict(RAW, timestamp=DAY2(14, 45)), DAY2(14, 45), CFG)
+    ev = orchestrator.evaluate(rec, snap, CFG, now)
+    # Full rotation across all 20 production workers on honest data -> 0 warnings, spotIdx advances every 5 min
+    for step_i in range(len(orchestrator.LINE)):
+        t_i = DAY2(14, 45) + (step_i + 1) * supervisor.SPOT_MS
+        got = supervisor.spot_check(box, rec, ev, snap, CFG, t_i, {}, orchestrator.LINE, orchestrator.rerun)
+        assert not got, (step_i, got)
+    assert rec["spotIdx"] == len(orchestrator.LINE) and not box["files"] and not box["outbox"]
+    # Before 5 min have passed: no spot check runs
+    assert not supervisor.spot_check(box, rec, ev, snap, CFG, t_i + 60_000, {}, orchestrator.LINE, orchestrator.rerun)
+    # 1) Non-determinism: re-run gives a different score
+    pa_rep = ev["reports"]["priceAction"]
+    assert "different answer" in (supervisor.inspect_worker(
+        price_action, pa_rep, {**pa_rep, "score": 12}, rec, snap, ev) or "")
+    # 2) Status and recommendation disagree (PASS + AVOID)
+    bad_rec = {**pa_rep, "status": "PASS", "recommendation": "AVOID"}
+    assert "disagrees" in (supervisor.inspect_worker(price_action, bad_rec, bad_rec, rec, snap, ev) or "")
+    # 3) Quoted price outside real candle range (structured field and text quote)
+    ms_rep = ev["reports"]["marketStructure"]
+    bad_px = {**ms_rep, "chochLevel": 2450.0}
+    assert "outside candle range" in (supervisor.inspect_worker(structure, bad_px, bad_px, rec, snap, ev) or "")
+    bad_txt = {**pa_rep, "summary": "wick to 2450.00 confirmed"}
+    assert "outside candle range" in (supervisor.inspect_worker(price_action, bad_txt, bad_txt, rec, snap, ev) or "")
+    # 4) Re-measuring zoneTouch and liquidity sweep catches crooked claims and files silent warnings (no Telegram)
+    fake_ev = {**ev, "reports": {
+        **ev["reports"],
+        "zoneTouch": {**ev["reports"]["zoneTouch"], "touched": False},
+        "liquidity": {**ev["reports"]["liquidity"], "liquidityEventDetected": True, "sweptLevel": 1995.50}}}
+    found = supervisor.spot_check(box, rec, fake_ev, snap, CFG, t_i + supervisor.SPOT_MS, {}, orchestrator.LINE,
+                                  orchestrator.rerun)
+    assert "zoneTouch" in found and "liquidity" in found and not box["outbox"], (found, box["outbox"])
+    files = supervisor.sheet(box, (), t_i + supervisor.SPOT_MS)
+    assert files["zoneTouch"]["warnings"] == 1 and files["liquidity"]["recentWarnings"] == 1, files
+    assert zone_touch.SPEC.key in rec["defects"] and "liquidity" in rec["defects"]
+
+
 def main():
     check_specs()
     check_intake_and_view()
@@ -863,6 +911,7 @@ def main():
     check_month_report()
     check_supervisor()
     check_facts_and_manipulation()
+    check_spot_checks()
     print("confirmation checks passed")
 
 
