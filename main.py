@@ -889,7 +889,7 @@ async def watch():
                 log.warning("v6: %s", e)
         if state["v13"]["setups"] or state["v13"]["outbox"]:
             try:
-                await v13.step(state, now, quote, history, telegram, save)
+                await v13_step(now)
             except Exception as e:
                 log.warning("v13: %s", e)
         await step_plans(now)
@@ -1280,6 +1280,10 @@ for _server in (raw, mcp):
 LEVELS = list[Annotated[float, Field(gt=0)]]
 
 
+async def v13_step(now):
+    await v13.step(state, now, quote, history, telegram, save, confirmation.muted(telegram, "v13"))
+
+
 async def _run_watch_v13(
     symbol: RAW_SYMBOL,
     side: Annotated[Literal["LONG", "SHORT"], Field(description="DIRECTION: LONG or SHORT")],
@@ -1309,8 +1313,10 @@ async def _run_watch_v13(
     digits, bid, ask = await quote(name)
     if not (bid and ask):
         raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
-    out = v13.register(state, name, digits, bid, now_ms(), side, kurthi_extreme, entry_zone_low, entry_zone_high, sl,
+    now = now_ms()
+    out = v13.register(state, name, digits, bid, now, side, kurthi_extreme, entry_zone_low, entry_zone_high, sl,
                        [tp1, tp2, tp3], invalidation, bsl_levels, ssl_levels)
+    out += confirmation.on_register_v13(state, name, old.ensure_state(state, "v13")["setups"][-1], now)
     save()
     return out + telegram_note()
 
@@ -1321,13 +1327,16 @@ async def _run_clear_v13(symbol: RAW_SYMBOL) -> str:
     box = old.ensure_state(state, "v13")
     gone = [x for x in box["setups"] if x["symbol"] == name]
     box["setups"] = [x for x in box["setups"] if x["symbol"] != name]
+    note = confirmation.on_clear_v13(state, name, now_ms())
     save()
-    return f"{name}: {len(gone)} V13 setup(s) cleared." if gone else f"{name}: no V13 setups were watched."
+    return (f"{name}: {len(gone)} V13 setup(s) cleared." if gone else f"{name}: no V13 setups were watched.") + note
 
 
 async def _run_v13_status() -> str:
     """Read-only: the V13 Zero Float setups the server follows now, with their status."""
-    return "\n".join(v13.summary(x) for x in old.ensure_state(state, "v13")["setups"]) or "No V13 setups watched."
+    out = "\n".join(v13.summary(x) for x in old.ensure_state(state, "v13")["setups"]) or "No V13 setups watched."
+    extra = confirmation.status_text(state)
+    return out + ("\n\n" + extra if extra else "")
 
 
 tool(_run_watch_v13, annotations=ALARM, on=raw, name="watch_v13")

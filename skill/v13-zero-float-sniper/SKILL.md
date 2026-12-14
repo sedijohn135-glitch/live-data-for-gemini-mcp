@@ -114,7 +114,7 @@ Silver Bullet is **exactly** 3 windows: 3–4 AM, 10–11 AM, 2–3 PM. 3–4 PM
 
 | Model Entry | Watch Tool | Pse |
 |---|---|---|
-| **Zero Float / Shadow Entry** | `watch_v13` | HYR TANI në prekjen e parë të zonës (wick), pa pritur konfirmim: Zero Float ruhet |
+| **Zero Float / Shadow Entry** | `watch_v13` | Zero Float me `kurthi_extreme` dhe BSL/SSL pre-check (kur fabrika është live, e konfirmojnë 30 punëtorët para ENTER NOW) |
 | **Turtle Soup Deferred** | `watch_v6` (Scenario A) | Konfirmim strukturor: e konfirmon fabrika (CHoCH, displacement, 30 punëtorë) |
 | **Momentum (2022/SB)** | `watch_v6` | Konfirmim 0.5R OK për këto |
 
@@ -200,11 +200,12 @@ before printing it. Do NOT call `watch_v6` for Zero Float.
 - `invalidation` = the level of `⛔ INVALIDATION: M5 close [above/below] [level]`, at or beyond the zone's far edge
 - `bsl_levels` / `ssl_levels` = every unswept level of the BSL/SSL CHECK (`[]` = none)
 
-The server never places orders: the LIMIT in MT5 stays the user's. It sends on Telegram the registration with the
-BSL/SSL pre-check, ZONA U PREK → HYR TANI at the first wick touch of the zone, STAGE 2 SWEEP, INVALIDATION (M5 close
-beyond `invalidation`: close the trade), TP1-TP3 / SL, and ANULUA when the zone is not touched within 3 h. If
-`watch_v13` answers with an error, fix the level it names and call again. On NO SETUP: no call; `clear_v13` stops
-following a symbol, `get_v13_status` lists what is followed.
+The server never places orders: the manual entry / LIMIT in MT5 stays the user's. When the multi-agent factory is live,
+its 30 agents follow the `watch_v13` setup and send ENTER NOW on Telegram (marked `V13`) only when confirmed; when the
+factory is off, V13 sends the registration with the BSL/SSL pre-check, ZONA U PREK → HYR TANI at the first wick touch of
+the zone, STAGE 2 SWEEP, INVALIDATION (M5 close beyond `invalidation`: close the trade), TP1-TP3 / SL, and ANULUA when
+the zone is not touched within 3 h. If `watch_v13` answers with an error, fix the level it names and call again. On NO
+SETUP: no call; `clear_v13` stops following a symbol, `get_v13_status` lists what is followed.
 
 For Turtle Soup Deferred: call `watch_v6` with the setup as Scenario A (no Scenario B); the factory confirms it.
 For Momentum setups: call `watch_v6` with Scenario A.

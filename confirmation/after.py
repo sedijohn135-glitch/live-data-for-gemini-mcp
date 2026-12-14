@@ -19,7 +19,7 @@ from old import FOLLOW, flip, result, trade_bar, trade_text
 from v6 import stamp
 
 from .agents import accountant, first30, hunter, manager, supervisor
-from .contract import DERIVED, MIN, fmt, follow_mode, geo
+from .contract import DERIVED, MIN, fmt, follow_mode, geo, source_tag
 from .orchestrator import View
 
 HUNT_MS = 60 * MIN
@@ -42,7 +42,7 @@ def pay(box, rec, worked, now=None):
 
 
 def name(st):
-    return f"MULTI-AGENT · {st['symbol']} {st['direction']} · {st['setupId']}"
+    return f"MULTI-AGENT ({source_tag(st)}) · {st['symbol']} {st['direction']} · {st['setupId']}"
 
 
 def begin(box, rec, ev, snap, now):

@@ -183,6 +183,20 @@ def follow_mode(decision, inv_type, setup_id, touched):
     return None
 
 
+def is_v13(x):
+    """True when a record, setup dict or setupId belongs to V13 (including its -SH / -RT derived setups)."""
+    if isinstance(x, dict):
+        sid = x.get("id") or x.get("setupId") or (x.get("setup") or {}).get("setupId") or ""
+        src = x.get("source") or (x.get("setup") or {}).get("source") or ""
+        return str(sid).startswith("V13-") or src == "V13"
+    return str(x).startswith("V13-")
+
+
+def source_tag(x):
+    """Short source name shown to the owner on Telegram headers: 'V13' or 'V6'."""
+    return "V13" if is_v13(x) else "V6"
+
+
 def fmt(x, digits):
     return "n/a" if x is None else f"{x:.{digits}f}"
 

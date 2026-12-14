@@ -201,10 +201,11 @@ def summary(st):
     return line
 
 
-async def step(root, now, quote_fn, history_fn, send_fn, save_fn):
-    """Every 10 s: one look at each setup, then the queued messages, oldest first. quote_fn(symbol) -> (digits, bid,
-    ask); history_fn(symbol, tf, count, bid, now) -> candles, the forming one last; send_fn(text) -> True when sent."""
+async def step(root, now, quote_fn, history_fn, send_fn, save_fn, muted_fn=None):
+    """Every 10 s: one look at each setup, then the queued messages, oldest first. A setup followed by the live
+    factory (st['factory']) goes to muted_fn; pre-merge setups not tracked by the factory keep sending via send_fn."""
     box = old.ensure_state(root, "v13")
+    mute = muted_fn if muted_fn and muted_fn is not send_fn else None
     changed = False
     for st in box["setups"]:
         before = json.dumps(st, sort_keys=True)
@@ -213,7 +214,12 @@ async def step(root, now, quote_fn, history_fn, send_fn, save_fn):
         except Exception as e:  # one setup's failure (a timeout, a symbol gone) must not hold the others' messages
             log.warning("v13 %s: %s", st["id"], e)
             continue
-        box["outbox"] += [[now, text(st, ev, at)] for ev, at in events]
+        msgs = [text(st, ev, at) for ev, at in events]
+        if mute and st.get("factory"):
+            for m in msgs:
+                await mute(m)
+        else:
+            box["outbox"] += [[now, m] for m in msgs]
         changed |= json.dumps(st, sort_keys=True) != before
     if changed:
         box["setups"][:] = [x for x in box["setups"] if x["status"] in ACTIVE]

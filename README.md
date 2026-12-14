@@ -148,13 +148,15 @@ pandryshuar. Në krye ka katër shtesa: të dhënat live, dy skenarë te çdo NO
     arriti TP-në 59.5% (2020–2023) dhe 59.8% (2024–2026), me RR rreth 0.8; kundër trendit 52% / 50%.
   - Pra boti nuk "vërteton institucionet"; jep një hyrje të vonë që kap TP-në më shpesh, sipas zgjedhjes tënde.
 
-## Multi-Agent Confirmation (30 agjentë) mbi skenarët v6
-`confirmation/` shton një konfirmim të dedikuar te cilësia mbi skenarët e `watch_v6`. **Nuk është bot trading-u:**
+## Multi-Agent Confirmation (30 agjentë) mbi skenarët v6 dhe setup-et V13
+`confirmation/` shton një konfirmim të dedikuar te cilësia mbi skenarët e `watch_v6` (`master-v6`) dhe setup-et e
+`watch_v13` (`v13-zero-float-sniper`). **Nuk është bot trading-u:**
 nuk hap, nuk ndryshon dhe nuk mbyll urdhra ose pozicione, nuk përdor MT5 / cTrader për execution (paketa nuk ka fare
-kod brokeri; `test_confirmation.py` e kontrollon). Telegram është ura: ti lexon mesazhin dhe, vetëm nëse vendos vetë,
-hyn manualisht në MT5 Mobile.
-- **Si punon (zinxhir fabrike, një proces për punëtor):** pas `watch_v6`, çdo skenar (A / B) kalon te Setup Intake
-  Agent. Çdo `CONFIRMATION_AGENT_INTERVAL_MS` serveri merr çmimin dhe qirinjtë M1 / M5 / H1 (H4 / D1 nga H1). Pastaj:
+kod brokeri; `test_confirmation.py` e kontrollon). Telegram është ura: ti lexon mesazhin (kryet tregon burimin, `V6`
+ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
+- **Si punon (zinxhir fabrike, një proces për punëtor):** pas `watch_v6` ose `watch_v13`, çdo setup kalon te Setup
+  Intake Agent (burimet mbahen veç: `V13-` në ID, pra `clear_v13` nuk prek `v6` dhe anasjelltas). Çdo
+  `CONFIRMATION_AGENT_INTERVAL_MS` serveri merr çmimin dhe qirinjtë M1 / M5 / H1 (H4 / D1 nga H1). Pastaj:
   - Zone Touch dhe Matematikani (Candle Mathematician) masin çdo qiri, refuzim, engulf, RR, TP dhe mbyllje: vetëm numra.
   - 10 punëtorët bazë e të jashtëm (një proces secili): Price Action, Market Structure, Liquidity, Momentum, Risk & RR,
     Invalidation, Session (ora), News (kalendari USD), Spread dhe Feed (freskia e të dhënave).
@@ -190,10 +192,10 @@ hyn manualisht në MT5 Mobile.
   - 2R larg ose TP1 i arritur → MISSED_MOVE.
 
   ENTER NOW dërgohet vetëm një herë për setup.
-- **Mesazhet (anglisht):** 🟢 ENTER NOW (plani, agjentët, arsyet ✅, rreziqet ⚠️, "MANUAL MT5 ENTRY ONLY"), 🟡 WAIT,
-  🟠 AVOID, 🔴 INVALIDATED, ⚪ MISSED MOVE / EXPIRED / CANCELLED. Sapo AI thërret `watch_v6`, vjen 👁 AGJENTËT PO
-  NDJEKIN TREGUN: simboli, ora kur u dërgua analiza, zonat, SL, TP dhe deri kur ndiqen. Pastaj dërgohen vetëm kur
-  ndryshon diçka: prekja e zonës,
+- **Mesazhet (anglisht, me `· V6` ose `· V13` në krye):** 🟢 ENTER NOW (plani, agjentët, arsyet ✅, rreziqet ⚠️,
+  "MANUAL MT5 ENTRY ONLY"), 🟡 WAIT, 🟠 AVOID, 🔴 INVALIDATED, ⚪ MISSED MOVE / EXPIRED / CANCELLED. Sapo AI thërret
+  `watch_v6` ose `watch_v13`, vjen 👁 AGJENTËT PO NDJEKIN TREGUN: simboli, burimi, ora kur u dërgua analiza, zonat, SL,
+  TP dhe deri kur ndiqen. Pastaj dërgohen vetëm kur ndryshon diçka: prekja e zonës,
   gjendja, vendimi, invalidimi, skadimi, ENTER NOW i parë. WAIT / AVOID kanë 60 s debounce, 10 min pushim dhe deri 8
   për setup; prekja, ENTER NOW dhe mbyllja shkojnë gjithmonë.
 - **Pas vendimit agjentët nuk ndalen (mesazhet shqip):**
@@ -207,15 +209,16 @@ hyn manualisht në MT5 Mobile.
   - **Pas MISSED MOVE** zona ndiqet për një rikthim (setup `-RT`).
   - **Pas AVOID / EXPIRED pa hyrje** ndjekin 24 orë dhe të thonë 📊 çfarë erdhi e para, TP1 apo SL.
   - **Rroga e agjentëve dhe llogaritari:** Accountant shënon çdo përgjigje të tregut te llogaria e secilit agjent dhe
-    mban librat ditorë e mujorë me orën e Tiranës (`Europe/Tirane`). `get_v6_status` e tregon.
-  - **Tabela e rezultateve (për testin e një muaji):** `get_v6_status` dhe `/health` tregojnë:
+    mban librat ditorë e mujorë me orën e Tiranës (`Europe/Tirane`). `get_v6_status` / `get_v13_status` e tregojnë.
+  - **Tabela e rezultateve (për testin e një muaji):** `get_v6_status`, `get_v13_status` dhe `/health` tregojnë:
     - sa ENTER NOW arritën TP1 para SL-së (win rate) dhe sa R dhanë trade-et e mbyllura;
     - për setup-et e prekura pa hyrje, sa do kishin fituar (të humbura) dhe sa do kishin humbur (të shmangura).
     Regjistri `confirmation.jsonl` rrotullohet pas 50 MB, që një muaj vendimesh të mbetet i plotë.
-- **Ndezja (Railway → Variables):** `CONFIRMATION_SYSTEM_ENABLED=true`. Pa të nuk ndryshon asgjë: v6 dërgon mesazhet e
-  veta si më parë. Me `CONFIRMATION_MODE=live`, mesazhet e v6-ës (ZONA U PREK / HYR TANI) heshtin, sepse HYR TANI me
-  një rregull të vetëm do ta anashkalonte vendimin e agjentëve. Me `simulation`, sistemi analizon njësoj, por mesazhet
-  e tij shkojnë vetëm në log dhe v6 vazhdon si më parë.
+- **Ndezja (Railway → Variables):** `CONFIRMATION_SYSTEM_ENABLED=true`. Pa të nuk ndryshon asgjë: v6 dhe V13 dërgojnë
+  mesazhet e veta si më parë. Me `CONFIRMATION_MODE=live`, mesazhet e v6-ës dhe të setup-eve V13 që ndjek fabrika
+  heshtin, sepse HYR TANI me një rregull të vetëm do ta anashkalonte vendimin e agjentëve (setup-et dhe trade-t e V13
+  që ekzistonin para se t'i marrë fabrika vazhdojnë të njoftojnë normalisht). Me `simulation`, sistemi analizon njësoj,
+  por mesazhet e tij shkojnë vetëm në log dhe v6 / V13 vazhdojnë si më parë.
 
   | Variabla | Parazgjedhja | Kuptimi |
   |---|---|---|
@@ -230,15 +233,17 @@ hyn manualisht në MT5 Mobile.
 
   Përdor të njëjtat `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` dhe `CTRADER_*`. Nuk ka databazë (`DATABASE_URL` nuk
   përdoret): gjendja ruhet te `state.json`, çdo vendim te `DATA_DIR/confirmation.jsonl` (për kalibrim). Aty ruhen
-  të plota edhe mesazhet e v6-ës që në `live` nuk shkojnë në Telegram (`v6_muted`), për të krahasuar v6 me agjentët.
-  Për t'i ndjekur setup-et 24 orë si v6: `CONFIRMATION_MAX_SETUP_AGE_MINUTES=1440`.
-  `get_v6_status` tregon edhe gjendjen e çdo setup-i dhe verdiktin e çdo agjenti; `/health` ka fushën `confirmation`.
-- **Provë pa llogari:** `python test_confirmation.py`. `python -m confirmation.simulate` riluan 4 dhjetorin 2026 dhe
+  të plota edhe mesazhet e v6-ës dhe V13-ës që në `live` nuk shkojnë në Telegram (`v6_muted`, `v13_muted`), për t'i
+  krahasuar me agjentët. Për t'i ndjekur setup-et 24 orë si v6: `CONFIRMATION_MAX_SETUP_AGE_MINUTES=1440`.
+  `get_v6_status` dhe `get_v13_status` tregojnë edhe gjendjen e çdo setup-i dhe verdiktin e çdo agjenti; `/health` ka
+  fushën `confirmation`.
+- **Provë pa llogari:** `python test_confirmation.py`. `python -m confirmation.simulate` riluan 4 dhjetorin 2026 (me
+  `--v13` riluan një setup V13 Zero Float) dhe
   shfaq mesazhet pa i dërguar: Skenari A del WAIT në prekje, pastaj ENTER NOW në 10:32 NY, 📈 në 10:40, ✅ TP1 në
   11:03 dhe 🏆 TP2 në 14:10; B del AVOID, pastaj EXPIRED dhe 📊 (SL 3792 u prek në 16:36, para TP1). Me
   `CONFIRMATION_MAX_SETUP_AGE_MINUTES=600` B invalidohet në 15:10 dhe në 15:15 vjen ⚡ stop hunt-i i kapur. Setup-et e
   tua i provon me `--csv`,
-  `--setup '{"side": "LONG", ...}'`, `--start HH:MM` dhe `--trend up|down|none`.
+  `--setup '{"side": "LONG", ...}'` (ose `--v13 '{"side": "LONG", ...}'`), `--start HH:MM` dhe `--trend up|down|none`.
 - **Kalibrimi:** çdo agjent kryesor jep pikë në shkallën e Final Decision Agent: 75+ = mbështet setup-in, 85+ =
   fort, 60 = neutral (p.sh. pa sweep). Kështu një setup që plotëson çdo kusht të ENTER NOW nuk bllokohet nga numri.
 

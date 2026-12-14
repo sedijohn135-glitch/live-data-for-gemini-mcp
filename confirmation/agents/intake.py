@@ -1,13 +1,13 @@
-"""Agent 1 · Setup Intake: validates and normalizes a Master V6 setup before it reaches live confirmation."""
+"""Agent 1 · Setup Intake: validates and normalizes a Master V6 or V13 setup before live confirmation."""
 import re
 
 from ..contract import MIN, NEVER, Spec, report
 
 SPEC = Spec(
     name="SetupIntakeAgent", key="intake",
-    role="Data-quality gate for incoming Master V6 setups: complete, logically consistent and normalized, or rejected.",
+    role="Data-quality gate for incoming Master V6 and V13 setups: complete, consistent and normalized, or rejected.",
     prompt="""You are the Setup Intake Agent. Your only responsibility is to validate and normalize incoming setups
-from Master V6. You do not analyze live price reaction. You do not confirm entries. You do not invalidate based on
+from Master V6 or V13. You do not analyze live price reaction. You do not confirm entries. You do not invalidate from
 market movement. You only check data quality and logical consistency.
 Check setupId, pair, direction, zoneLow, zoneHigh, stopLoss, take profits if available, timestamp, timeframe or
 source; that the BUY/SELL logic is right and the stop loss is on the correct side of the zone. An incomplete or
