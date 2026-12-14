@@ -608,7 +608,7 @@ def check_hooks():
 def check_no_execution():
     """The package can only read: no broker / network module, no order API anywhere in it."""
     allowed = {"argparse", "asyncio", "bisect", "collections", "csv", "dataclasses", "datetime", "functools", "json",
-               "logging", "os", "pathlib", "re", "statistics", "zoneinfo", "core", "old", "v6"}
+               "logging", "os", "pathlib", "re", "statistics", "zoneinfo", "core", "old", "v6", "v13"}
     for path in PKG.rglob("*.py"):
         text = path.read_text()
         for node in ast.walk(ast.parse(text)):
@@ -937,6 +937,117 @@ def check_phase5_discipline_and_blame():
     assert len(notes) == 1 and "htf doli nga prova" in notes[0], notes
 
 
+def check_v13_factory():
+    """Phase 8: V13 Zero Float setups in the factory, replay_v13 simulator, v6/V13 source isolation, V13/V6 Telegram
+    headers, and selective live muting (factory-tracked V13 muted, pre-merge V13 setups/trades unmuted)."""
+    import v13
+    from confirmation.simulate import DEMO_V13, replay_v13
+    now, m1 = DAY4(15, 11), load(DEMO_CSV)
+    # 1) Converter + intake: real V13 setups pass; kurthi_extreme is invalidation when it fits, else fallback
+    root = {}
+    v13.register(root, "XAUUSD", 2, 3720.0, now, **DEMO_V13)
+    st = root["v13"]["setups"][-1]
+    raw = confirmation.from_v13("XAUUSD", st)
+    assert (raw["setupId"], raw["source"], raw["direction"], raw["entry"], raw["invalidation"]) == \
+        (f"V13-XAUUSD-{now}", "V13", "BUY", 3715, 3706), raw
+    inside = confirmation.from_v13("XAUUSD", {**st, "kurthi": 3710, "inv": 3705})  # kurthi inside zone -> inv fits
+    assert inside["invalidation"] == 3705, inside
+    beyond = confirmation.from_v13("XAUUSD", {**st, "kurthi": 3695, "inv": 3690})  # both beyond SL -> SL used
+    assert beyond["invalidation"] == 3700, beyond
+    # 2) Simulator V13 path on 4 Dec 2026: ENTER NOW with V13 header, followed to TP1..TP3
+    box, timeline, wtext = replay_v13(m1, DEMO_V13, now, m1[-1][0] + MIN, 10, True, 0.25, cfg=CFG)
+    assert "XAUUSD BUY Zero Float zone 3708.00-3715.00" in wtext, wtext
+    rec = box["records"][f"V13-XAUUSD-{now}"]
+    assert rec["state"] == "CONFIRMED_ENTRY" and any(x[3] == "ENTER NOW" for x in timeline), timeline
+    texts = [t for _, t in box["outbox"]]
+    enter = next(t for t in texts if t.startswith("🟢"))
+    assert "🟢 MULTI-AGENT CONFIRMATION — ENTER NOW · V13" in enter and "Source: V13" in enter, enter
+    assert any("MULTI-AGENT (V13) · XAUUSD BUY" in t and "TP1 U ARRIT" in t for t in texts), texts
+    # 3) Hooks, rejection reply, and source isolation (clear_v13 leaves v6 alone, clear_v6 leaves V13 alone)
+    saved_cfg, saved_j, logged = confirmation.settings, confirmation.JOURNAL, []
+    try:
+        confirmation.JOURNAL = SimpleNamespace(write=lambda event, **f: logged.append((event, f)))
+        confirmation.settings = lambda: Config(enabled=True, mode="live")
+        root = {}
+        v6.register(root, "XAUUSD", 2, 3720.0, DEMO, now)
+        confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
+        v13.register(root, "XAUUSD", 2, 3720.0, now, **DEMO_V13)
+        st1 = root["v13"]["setups"][-1]
+        rep_txt = confirmation.on_register_v13(root, "XAUUSD", st1, now)
+        assert st1.get("factory") is True and "- V13 BUY: WAITING_FOR_ZONE_TOUCH" in rep_txt, rep_txt
+        assert not root["v13"]["outbox"] and any(e == "v13_muted" for e, _ in logged), logged
+        cbox = root["confirm"]
+        assert "AGJENTËT PO NDJEKIN TREGUN · V6" in cbox["outbox"][0][1]
+        assert "AGJENTËT PO NDJEKIN TREGUN · V13" in cbox["outbox"][1][1]
+        # New V13 analysis replaces only V13, leaving v6's A and B active
+        v13.register(root, "XAUUSD", 2, 3720.0, now + MIN, **DEMO_V13)
+        confirmation.on_register_v13(root, "XAUUSD", root["v13"]["setups"][-1], now + MIN)
+        assert cbox["records"][f"V13-XAUUSD-{now}"]["state"] == "CANCELLED"
+        assert cbox["records"][f"V13-XAUUSD-{now + MIN}"]["state"] == "WAITING_FOR_ZONE_TOUCH"
+        assert all(cbox["records"][f"XAUUSD-{now}:{s}"]["state"] == "WAITING_FOR_ZONE_TOUCH" for s in "AB")
+        # clear_v13 cancels only V13, leaving v6 untouched
+        clr = confirmation.on_clear_v13(root, "XAUUSD", now + 2 * MIN)
+        assert "1 V13 setup(s) cancelled" in clr, clr
+        assert cbox["records"][f"V13-XAUUSD-{now + MIN}"]["state"] == "CANCELLED"
+        assert all(cbox["records"][f"XAUUSD-{now}:{s}"]["state"] == "WAITING_FOR_ZONE_TOUCH" for s in "AB")
+        # Re-register V13, then clear_v6 cancels only v6, leaving V13 untouched
+        v13.register(root, "XAUUSD", 2, 3720.0, now + 3 * MIN, **DEMO_V13)
+        confirmation.on_register_v13(root, "XAUUSD", root["v13"]["setups"][-1], now + 3 * MIN)
+        assert "2 setup(s) cancelled" in confirmation.on_clear(root, "XAUUSD", now + 4 * MIN)
+        assert cbox["records"][f"V13-XAUUSD-{now + 3 * MIN}"]["state"] == "WAITING_FOR_ZONE_TOUCH"
+        # Rejected V13 setup explains why in the reply
+        bad_st = {**root["v13"]["setups"][-1], "id": "XAUUSD-bad", "sl": 3712.0}
+        bad_reply = confirmation.on_register_v13(root, "XAUUSD", bad_st, now + 4 * MIN)
+        assert "REJECTED by the intake agent: rejected: BUY needs the stop loss below the zone" in bad_reply, bad_reply
+        # 4) Selective live muting: pre-merge V13 setup/trade sends to Telegram, factory-tracked V13 is muted;
+        # in simulation mode both send to Telegram
+        live_root, tg_sent = {}, []
+        # Pre-merge setup on BTCUSD (registered before factory: no st['factory'])
+        btc_zf = dict(side="SHORT", kurthi_extreme=61050, entry_zone_low=60900, entry_zone_high=61000, sl=61150,
+                      tps=[60500, 60200, 0], invalidation=61050, bsl_levels=[], ssl_levels=[])
+        v13.register(live_root, "BTCUSD", 2, 60800.0, now, **btc_zf)
+        assert not live_root["v13"]["setups"][0].get("factory") and len(live_root["v13"]["outbox"]) == 1
+        # Post-merge setup on XAUUSD (tracked by live factory: st['factory'] = True)
+        v13.register(live_root, "XAUUSD", 2, 3720.0, now, **DEMO_V13)
+        confirmation.on_register_v13(live_root, "XAUUSD", live_root["v13"]["setups"][-1], now)
+        # Pre-merge BTCUSD registration notice is still in outbox; XAUUSD's was muted
+        assert len(live_root["v13"]["outbox"]) == 1 and "BTCUSD" in live_root["v13"]["outbox"][0][1]
+
+        async def q_fn(sym):
+            return (2, 60950.0, 60955.0) if sym == "BTCUSD" else (2, 3714.0, 3714.25)  # both inside their zones
+
+        async def h_fn(sym, tf, count, bid, t):
+            px = 60800.0 if sym == "BTCUSD" else 3720.0
+            return [(now, px, px + 1, px - 1, px, 10.0)]
+
+        async def send_tg(txt):
+            tg_sent.append(txt)
+            return True
+
+        logged.clear()
+        asyncio.run(v13.step(live_root, now + 10_000, q_fn, h_fn, send_tg, lambda: None,
+                             confirmation.muted(send_tg, "v13")))
+        # Telegram received ONLY pre-merge BTCUSD's registration + HYR TANI; factory-tracked XAUUSD's HYR TANI was muted
+        assert len(tg_sent) == 2 and all("BTCUSD" in m for m in tg_sent) and "HYR TANI" in tg_sent[1], tg_sent
+        muted_msgs = [f["text"] for e, f in logged if e == "v13_muted"]
+        assert len(muted_msgs) == 1 and "XAUUSD BUY · ZONA U PREK → HYR TANI" in muted_msgs[0], muted_msgs
+        # Simulation mode: V13 keeps sending even when factory-tracked
+        confirmation.settings = lambda: Config(enabled=True, mode="simulation")
+        sim_root, sim_sent = {}, []
+
+        async def send_sim(txt):
+            sim_sent.append(txt)
+            return True
+
+        v13.register(sim_root, "XAUUSD", 2, 3720.0, now, **DEMO_V13)
+        confirmation.on_register_v13(sim_root, "XAUUSD", sim_root["v13"]["setups"][-1], now)
+        asyncio.run(v13.step(sim_root, now + 10_000, q_fn, h_fn, send_sim, lambda: None,
+                             confirmation.muted(send_sim, "v13")))
+        assert len(sim_sent) == 2 and "HYR TANI" in sim_sent[1], sim_sent
+    finally:
+        confirmation.settings, confirmation.JOURNAL = saved_cfg, saved_j
+
+
 def main():
     check_specs()
     check_intake_and_view()
@@ -960,6 +1071,7 @@ def main():
     check_facts_and_manipulation()
     check_spot_checks()
     check_phase5_discipline_and_blame()
+    check_v13_factory()
     print("confirmation checks passed")
 
 

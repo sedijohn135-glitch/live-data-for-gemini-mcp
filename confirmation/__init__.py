@@ -1,6 +1,6 @@
-"""Multi-Agent Confirmation (quality first) for MULTISNIPER07 v6.0 setups.
+"""Multi-Agent Confirmation (quality first) for MULTISNIPER07 v6.0 and V13 Zero Float setups.
 
-30 deterministic agents (confirmation/agents/) judge each Master V6 scenario on live IC Markets data every
+30 deterministic agents (confirmation/agents/) judge each Master V6 or V13 setup on live IC Markets data every
 CONFIRMATION_AGENT_INTERVAL_MS, the Final Decision Agent alone decides (ENTER NOW, WAIT, AVOID, INVALIDATED,
 CANCELLED, EXPIRED or MISSED_MOVE) and the Final Inspector checks the product before it is sent. After the decision the
 agents keep following (confirmation/after.py): the trade to TP / SL / BE with the Trade Health Manager and the First 30
@@ -9,8 +9,9 @@ Minutes Guard, the stop hunt that turns into a new setup or a dead one (Stop Hun
 to, enters manually in MT5 Mobile. The system never trades: no order, no execution, no position change, no MT5 / cTrader
 execution (there is no broker code in this package at all).
 
-main.py calls ensure_state at start, on_register after watch_v6, on_clear after clear_v6, muted() around v6's own
-Telegram, run(deps) as a background task, and status_text / health for the read-only views."""
+main.py calls ensure_state at start, on_register / on_register_v13 after watch_v6 / watch_v13, on_clear / on_clear_v13
+after clear_v6 / clear_v13, muted() around v6 and factory-tracked v13 messages, run(deps) as a background task, and
+status_text / health for the read-only views."""
 import asyncio
 import logging
 
@@ -20,7 +21,7 @@ from v6 import stamp
 from . import after, orchestrator, state
 from .agents import ALL, accountant, intake, supervisor
 from .config import settings
-from .contract import MIN
+from .contract import MIN, is_v13, source_tag
 from .market import Market
 from .orchestrator import View
 
@@ -42,6 +43,29 @@ def from_v6(symbol, watch, sc):
             "zoneLow": sc["zone"][0], "zoneHigh": sc["zone"][1], "entry": sc["entry"], "stopLoss": sc["sl"],
             "takeProfits": list(sc["tps"]), "invalidation": sc["inv"], "momentumTrigger": sc["trigger"],
             "timestamp": watch["created"], "timeframe": "H1", "digits": watch["digits"], "name": sc.get("name", "")}
+
+
+def from_v13(symbol, watch, sc=None):
+    """A V13 Zero Float setup (as v13.register stores it) -> the raw setup the Setup Intake Agent checks."""
+    st = sc or watch
+    raw_side = str(st.get("side") or st.get("direction") or "").strip().upper()
+    buy = raw_side in ("BUY", "LONG")
+    direction = "BUY" if buy else ("SELL" if raw_side in ("SELL", "SHORT") else raw_side)
+    s = 1 if buy else -1
+    lo, hi = (st["zone"][0], st["zone"][1]) if "zone" in st else (st["entry_zone_low"], st["entry_zone_high"])
+    far = min(lo * s, hi * s)
+    sl = float(st["sl"])
+    kurthi = st.get("kurthi", st.get("kurthi_extreme"))
+    raw_inv = st.get("inv", st.get("invalidation"))
+    fits = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and sl * s <= x * s <= far  # noqa: E731
+    inv = kurthi if fits(kurthi) else raw_inv if fits(raw_inv) else sl
+    sid = str(st.get("id") or watch.get("id") or f"{symbol}-{st.get('created') or watch.get('created')}")
+    setup_id = sid if sid.startswith("V13-") else f"V13-{sid}"
+    return {"setupId": setup_id, "source": "V13", "pair": symbol, "direction": direction,
+            "zoneLow": lo, "zoneHigh": hi, "entry": hi if buy else lo, "stopLoss": sl,
+            "takeProfits": [t for t in st.get("tps") or [] if t], "invalidation": inv, "momentumTrigger": None,
+            "timestamp": st.get("created", watch.get("created")), "timeframe": "M5",
+            "digits": st.get("digits", watch.get("digits", 2)), "name": st.get("name", "Zero Float")}
 
 
 def register(box, raw, now, cfg):
@@ -73,13 +97,14 @@ def announce(box, now, cfg, note=""):
         if rec["state"] not in state.TERMINAL and not rec.get("announced"):
             groups.setdefault(rec["id"].rsplit(":", 1)[0], []).append(rec)
     for recs in groups.values():
-        st = recs[0]["setup"]
-        lines = ["👁 MULTI-AGENT CONFIRMATION — AGJENTËT PO NDJEKIN TREGUN", "", f"Pair: {st['symbol']}",
+        st, src = recs[0]["setup"], source_tag(recs[0])
+        lines = [f"👁 MULTI-AGENT CONFIRMATION — AGJENTËT PO NDJEKIN TREGUN · {src}", "", f"Pair: {st['symbol']}",
                  f"Setup-i i analizës ({st['source']}) u dërgua: {stamp(st['timestamp'], day=True)}"]
         for rec in recs:
             s, d = rec["setup"], rec["setup"]["digits"]
             tps = " · ".join(f"TP{i} {t:.{d}f}" for i, t in enumerate(s["takeProfits"], 1))
-            lines.append(f"{rec['id'].rsplit(':', 1)[1]} {s['direction']} · zona {s['zoneLow']:.{d}f}–"
+            slot = rec["id"].rsplit(":", 1)[1] if ":" in rec["id"] else "V13"
+            lines.append(f"{slot} {s['direction']} · zona {s['zoneLow']:.{d}f}–"
                          f"{s['zoneHigh']:.{d}f} · SL {s['stopLoss']:.{d}f} · {tps}")
             rec["announced"] = True
         lines += [note] if note else []
@@ -93,15 +118,15 @@ def announce(box, now, cfg, note=""):
 
 
 def on_register(root, symbol, watch, now):
-    """After watch_v6: the symbol's scenarios replace its earlier ones in the confirmation, and Telegram hears that
-    the agents follow the new ones. -> text for the AI."""
+    """After watch_v6: the symbol's v6 scenarios replace its earlier v6 ones in the confirmation, and Telegram hears
+    that the agents follow the new ones. -> text for the AI."""
     cfg = settings()
     if not cfg.enabled:
         return ""
     box = ensure_state(root)
     replaced = sum(_cancel(box, rec, "replaced by a new Master V6 analysis", now)
-                   for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol])
-    unfollow(box, symbol)
+                   for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol and not is_v13(r)])
+    unfollow(box, symbol, v13=False)
     lines = [f"\nMulti-agent confirmation ({cfg.mode}): {len(ALL)} agents confirm each scenario on live data; "
              "Telegram says ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places "
              "no order)."
@@ -115,21 +140,65 @@ def on_register(root, symbol, watch, now):
     return "\n".join(lines)
 
 
+def on_register_v13(root, symbol, st, now):
+    """After watch_v13: the symbol's V13 setup replaces its earlier V13 ones in the confirmation (leaving v6 alone),
+    marks st as factory-tracked, and mutes V13's own registration message while live. -> text for the AI."""
+    cfg = settings()
+    if not cfg.enabled:
+        return ""
+    box = ensure_state(root)
+    replaced = sum(_cancel(box, rec, "replaced by a new V13 analysis", now)
+                   for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol and is_v13(r)])
+    unfollow(box, symbol, v13=True)
+    rec, rep = register(box, from_v13(symbol, st), now, cfg)
+    st["factory"] = True
+    if cfg.mode == "live":
+        outbox = (root.get("v13") or {}).get("outbox") or []
+        head = f"V13 · {st['symbol']} {st['side']} · Zero Float u regjistrua"
+        for i in range(len(outbox) - 1, -1, -1):
+            if outbox[i][0] == st.get("created") and head in outbox[i][1]:
+                _, text = outbox.pop(i)
+                log.info("v13 message kept off Telegram (multi-agent confirmation is live): %s", text.splitlines()[0])
+                JOURNAL.write("v13_muted", text=text)
+                break
+    lines = [f"\nMulti-agent confirmation ({cfg.mode}): {len(ALL)} agents confirm the V13 setup on live data; "
+             "Telegram says ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places "
+             "no order)."
+             + (" V13's own Telegram messages for this setup are off while it runs live."
+                if cfg.mode == "live" else ""),
+             f"- V13 {st['side']}: " + (f"{rec['state']} (intake {rep['summary']})" if rec
+                                        else f"REJECTED by the intake agent: {rep['summary']}")]
+    if announce(box, now, cfg, f"Zëvendëson analizën e mëparshme V13 të {symbol}." if replaced else ""):
+        lines.append("Telegram: the agents' follow notice is queued.")
+    return "\n".join(lines)
+
+
 def on_clear(root, symbol, now):
-    """After clear_v6: the symbol's setups are cancelled. -> text for the AI."""
+    """After clear_v6: only the symbol's v6 setups are cancelled (V13 stays untouched). -> text for the AI."""
     if not settings().enabled:
         return ""
     box = ensure_state(root)
     n = sum(_cancel(box, r, "cleared with clear_v6", now) for r in list(box["records"].values())
-            if r["setup"]["pair"] == symbol)
-    unfollow(box, symbol)
+            if r["setup"]["pair"] == symbol and not is_v13(r))
+    unfollow(box, symbol, v13=False)
     return f" Multi-agent confirmation: {n} setup(s) cancelled." if n else ""
 
 
-def unfollow(box, symbol):
-    """A new analysis (or clear_v6) ends the symbol's stop-hunt / outcome watches; a trade is followed to its end."""
+def on_clear_v13(root, symbol, now):
+    """After clear_v13: only the symbol's V13 setups are cancelled (v6 stays untouched). -> text for the AI."""
+    if not settings().enabled:
+        return ""
+    box = ensure_state(root)
+    n = sum(_cancel(box, r, "cleared with clear_v13", now) for r in list(box["records"].values())
+            if r["setup"]["pair"] == symbol and is_v13(r))
+    unfollow(box, symbol, v13=True)
+    return f" Multi-agent confirmation: {n} V13 setup(s) cancelled." if n else ""
+
+
+def unfollow(box, symbol, v13=False):
+    """A new analysis (or clear) ends that source's stop-hunt / outcome watches; a trade is followed to its end."""
     for r in box["records"].values():
-        if r["setup"]["pair"] == symbol and r.get("follow") and r["follow"]["mode"] != "trade":
+        if r["setup"]["pair"] == symbol and is_v13(r) == v13 and r.get("follow") and r["follow"]["mode"] != "trade":
             r["follow"] = None
 
 
@@ -152,16 +221,16 @@ def act(box, rec, actions, now, cfg):
     del box["outbox"][:-state.OUTBOX]
 
 
-def muted(send):
-    """v6's own Telegram while this system runs live: its single-rule HYR TANI would bypass the multi-agent decision
-    (no single agent may decide an entry). In simulation mode v6 keeps sending, as before."""
+def muted(send, source="v6"):
+    """A bot's own Telegram while this system runs live: its single-rule HYR TANI would bypass the multi-agent decision
+    (no single agent may decide an entry). In simulation mode the bot keeps sending, as before."""
     cfg = settings()
     if not (cfg.enabled and cfg.mode == "live"):
         return send
 
     async def off(text):
-        log.info("v6 message kept off Telegram (multi-agent confirmation is live): %s", text.splitlines()[0])
-        JOURNAL.write("v6_muted", text=text)  # kept whole, to compare v6 alone with the agents later
+        log.info("%s message kept off Telegram (multi-agent confirmation is live): %s", source, text.splitlines()[0])
+        JOURNAL.write(f"{source}_muted", text=text)  # kept whole, to compare with the agents later
         return True
     return off
 

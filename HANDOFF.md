@@ -25,31 +25,13 @@ The owner decided this on 13 Dec 2026: "Old Sniper të fshihet komplet nga boti;
 - The V13 skill now sends Turtle Soup Deferred setups to `watch_v6` (Scenario A), so the factory confirms them.
   Its zip was rebuilt.
 
-## Phase 8: V13 into the factory
-- **Converter.** Add `from_v13(symbol, watch, sc)` next to `from_v6` in `confirmation/__init__.py`. It turns a V13 setup
-  into the intake format:
-  - side, entry zone, SL, TPs;
-  - `kurthi_extreme` as the invalidation level, if it fits.
-  - See `v13.register(root, symbol, digits, bid, now, side, kurthi_extreme, entry_zone_low, entry_zone_high, sl,
-    tps, ...)`.
-- **Hooks.**
-  - `_run_watch_v13` calls the confirmation's register for V13, the way `watch_v6` calls `confirmation.on_register`.
-  - `_run_clear_v13` cancels only the V13 setups.
-- **Sources stay apart.** Key the records by source (e.g. `V13-` in the setupId).
-  - A new V13 analysis replaces only that symbol's older V13 setups.
-  - `clear_v13` never cancels the v6 setups of the same symbol, and v6 never cancels V13's.
-- **One voice.**
-  - While the factory runs live, V13's own Telegram is muted, exactly like v6: pass `confirmation.muted(telegram)` to
-    `v13.step` (around main.py line 892). Its HYR TANI at the first touch would bypass the multi-agent decision.
-  - In simulation mode V13 keeps sending.
-- **Intake.** The intake checks (RR, zone width, SL side, age) must accept V13's real setups. A rejection must say
-  why in the reply.
-- **The owner sees the source.** The factory's Telegram header names it, e.g. "V13" or "V6".
-- **Tests:**
-  - a V13 setup through the simulator (`confirmation/simulate.py` registers through v6 today: add a V13 path);
-  - `clear_v13` leaves v6 setups alone;
-  - V13 is muted in live mode.
-- **README:** the factory section says it serves master-v6 and V13.
+## Phase 8: DONE (V13 into the factory)
+- `confirmation.from_v13` converts a V13 Zero Float setup (`V13-` setupId, `kurthi_extreme` invalidation when it fits),
+  and `on_register_v13` / `on_clear_v13` keep V13 and v6 isolated per symbol.
+- Factory Telegram headers display `V13` or `V6`; `confirmation.simulate.replay_v13` (`--v13`) replays V13 setups.
+- In live mode only factory-tracked V13 setups (`st["factory"]`) have their own V13 Telegram messages muted
+  (`v13_muted`), while pre-merge V13 setups and open trades keep notifying normally; in simulation mode all V13
+  messages keep sending.
 
 ## Phase 9: finish
 Run all tests and ruff, merge, check the Railway logs, tell the owner in Albanian what changed, then delete this file.

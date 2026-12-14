@@ -5,7 +5,7 @@ when it runs again), and when the market answers against a decision he explains 
 who said no, in their own words, and the cause (MAKINË, RRETHANË)."""
 import re
 
-from ..contract import MIN, validate
+from ..contract import MIN, source_tag, validate
 
 STUCK_MS = 30_000
 SPOT_MS = 5 * MIN
@@ -223,7 +223,7 @@ def post_mortem(rec, worked, box=None, now=None):
     no = [(k, w) for k, (s, w) in why["words"].items() if s == "AGAINST"]
     wrong, right = (yes, no) if entered else (no, yes)
     said = ("thanë PO", "thanë JO") if entered else ("thanë JO", "thanë PO")
-    lines = [f"🔍 PËRGJEGJËSI · pse doli gabim · {st['symbol']} {st['direction']} · {st['setupId']}",
+    lines = [f"🔍 PËRGJEGJËSI ({source_tag(st)}) · pse doli gabim · {st['symbol']} {st['direction']} · {st['setupId']}",
              "ENTER NOW, por SL-ja erdhi e para." if entered else
              f"Pa hyrje ({rec.get('decision')}), por TP1 erdhi i pari."]
     if wrong:

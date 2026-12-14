@@ -1,6 +1,6 @@
 """Agent 13 · Telegram Reporter: the Final Decision Agent's output as a clear message for a human who decides alone
 whether to enter manually in MT5 Mobile."""
-from ..contract import NEVER, Spec, fmt, follow_mode, hm, report
+from ..contract import NEVER, Spec, fmt, follow_mode, hm, report, source_tag
 
 SPEC = Spec(
     name="TelegramReporterAgent", key="reporter",
@@ -43,8 +43,9 @@ def run(ctx):
     st, fin, r, mem = ctx["setup"], ctx["final"], ctx["reports"], ctx["memory"]
     d, dec = st["digits"], fin["finalDecision"]
     f = lambda x: fmt(x, d)  # noqa: E731
-    head = [TITLE[dec], "", f"Pair: {st['symbol']}", f"Direction: {st['direction']}", f"Setup ID: {st['setupId']}",
-            *([f"Setup: {st['name']}"] if st.get("name") else []),
+    src = source_tag(st)
+    head = [f"{TITLE[dec]} · {src}", "", f"Source: {src}", f"Pair: {st['symbol']}", f"Direction: {st['direction']}",
+            f"Setup ID: {st['setupId']}", *([f"Setup: {st['name']}"] if st.get("name") else []),
             f"Current price: Bid {f(ctx['bid'])} · Ask {f(ctx['ask'])}",
             f"Zone: {f(st['zoneLow'])} – {f(st['zoneHigh'])}"]
     plan = [f"SL: {f(st['stopLoss'])}",

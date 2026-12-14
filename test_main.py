@@ -587,6 +587,23 @@ async def check_http():
             text = (await client.call_tool("clear_v13", {"symbol": "XAUUSD"})).content[0].text
             assert text == "XAUUSD: 1 V13 setup(s) cleared." and not main.state["v13"]["setups"], text
             main.state["v13"]["outbox"].clear()
+            os.environ["CONFIRMATION_SYSTEM_ENABLED"] = "true"
+            main.confirmation.config.settings.cache_clear()
+            try:
+                await client.call_tool("watch_v6", {"symbol": "xauusd", **a})
+                reply = (await client.call_tool("watch_v13", zf)).content[0].text
+                assert "- V13 SELL: WAITING_FOR_ZONE_TOUCH" in reply and not main.state["v13"]["outbox"], reply
+                st_txt = (await client.call_tool("get_v13_status", {})).content[0].text
+                assert "V13-XAUUSD-" in st_txt and ":A BUY" in st_txt, st_txt
+                clr = (await client.call_tool("clear_v13", {"symbol": "XAUUSD"})).content[0].text
+                assert "1 V13 setup(s) cancelled" in clr, clr
+                assert any(r["state"] == "WAITING_FOR_ZONE_TOUCH" for r in main.state["confirm"]["records"].values())
+            finally:
+                os.environ.pop("CONFIRMATION_SYSTEM_ENABLED", None)
+                main.confirmation.config.settings.cache_clear()
+                main.state["v6"]["watches"].clear()
+                main.state["confirm"]["records"].clear()
+                main.state["confirm"]["outbox"].clear()
         init = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
