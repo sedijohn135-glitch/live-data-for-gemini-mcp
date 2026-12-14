@@ -173,9 +173,10 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   Agjentët janë rregulla deterministe (jo LLM), çdo pretendim me prova nga qirinjtë live. Te `SPEC` e secilit janë
   prompt-i, roli, inputet e lejuara, veprimet e ndaluara, rregullat e score-it dhe skema JSON e daljes.
 - **Vendos vetëm Final Decision Agent.** ENTER NOW kërkon që këto të vlejnë për 2 sekonda:
-  - score >= 85, ose >= 75 kur Price Action, Structure dhe Risk/RR mbështesin që të tre, invalidimi është i pastër dhe
-    konflikti LOW;
-  - 3+ nga 5 agjentët kryesorë pro, me Price Action dhe Risk/RR PASS;
+  - score >= 85, ose >= 75 kur Price Action dhe Risk/RR mbështesin bashkë me Structure (ose me CHoCH të konfirmuar +
+    Momentum / Liquidity), invalidimi është i pastër dhe konflikti LOW;
+  - 3+ nga 5 agjentët kryesorë pro, me Price Action dhe Risk/RR PASS; kundër trendit H4 kërkohet ose reclaim i
+    likuiditetit / stop hunt në favor, ose CHoCH i konfirmuar me mbështetjen e Structure, Momentum ose LTF;
   - asnjë hard block, të dhëna të mira, konflikt jo HIGH, confidence >= 70 dhe asnjë rrezik i madh (p.sh. model i
     fortë i kundërt, kurth likuiditeti, konfirmim i rremë, M15 / M5 / M1 të gjitha kundër);
   - bordi i specialistëve jo kundër (më pak se 3 kundër, ose jo më shumë kundër se pro).

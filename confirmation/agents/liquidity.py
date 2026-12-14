@@ -16,11 +16,12 @@ lows (SELL: highs) resting between the stop loss and just beyond the zone; no po
     forbidden=NEVER + ("judge candle patterns, momentum or RR", "invalidate a setup"),
     scoring="BUY terms. Pools: M5 swing lows (48 back) and M1 swing lows (60 back) before the visit, untaken until 15 "
             "min before it, between the SL and max(zone width, ATR M5) beyond the near edge; lows within "
-            "max(0.1 ATR M5, 0.05 zone) merge into equal lows. Base 60; sweep quality HIGH +25 (reclaim within 10 "
-            "M1, close back beyond the zone, M5 or equal-lows pool), MEDIUM +15 (closed back beyond the pool), LOW "
-            "0 (swept, reclaim pending or being retested); + equal lows swept 5; - fake reclaim (reclaimed, lost, "
-            "then a new low beyond the sweep) 25; - no reclaim after 5 M1 20; - an untaken pool still between the "
-            "low and the SL 10. PASS >= 75 (SUPPORT_ENTRY); FAIL (AVOID) below 55 only on a trap or a missing "
+            "max(0.1 ATR M5, 0.05 zone) merge into equal lows. Base 60; reclaims count from the visit start: sweep "
+            "quality HIGH +25 (reclaim within 10 M1, close back beyond the zone, M5 or equal-lows pool), MEDIUM +15 "
+            "(closed back beyond the pool), LOW 0 (swept, reclaim pending or being retested); + equal lows swept 5; "
+            "- fake reclaim (reclaimed after the touch, lost, then a new low beyond the sweep) 25; - no reclaim after "
+            "5 M1 of a pool at/beyond the zone (or after breaking the far edge) 20; - an untaken pool still between "
+            "the low and the SL 10. PASS >= 75 (SUPPORT_ENTRY); FAIL (AVOID) below 55 only on a trap or a missing "
             "reclaim; otherwise CAUTION: absence of a sweep is not evidence against (neutral 60). The scale is the "
             "Final Decision Agent's: 75+ supports, 85+ strongly.",
     output={"liquidityEventDetected": "bool", "sweepQuality": "HIGH | MEDIUM | LOW | NONE",
@@ -59,7 +60,7 @@ def run(ctx):
     d, cut = ctx["setup"]["digits"], t["visitStart"] - 15 * MIN
     found = pools(m1, m5, g, cut)
     pool_facts = [{"price": g.px(lv), "tf": tf, "members": n} for lv, tf, n in found]
-    i0 = since(m1, cut)
+    i0, k0 = since(m1, cut), since(m1, t["visitStart"])
     if not found:
         return report(SPEC, "CAUTION", 60, 50, summary="no clear liquidity pool near the zone",
                       evidence_against=["no swing pool between the SL and the zone to judge"],
@@ -74,15 +75,17 @@ def run(ctx):
     sweep_t = reclaim_t = sweep_ext = None
     side = "low" if g.s > 0 else "high"
     if swept:
+        quality = "LOW"
         level, tf, n = max(swept, key=lambda p: (p[1] == "M5" or p[2] > 1, -p[0]))
         j = next(j for j in range(i0, len(m1)) if m1[j][3] < level)
-        back = next((r for r in range(j, len(m1)) if m1[r][4] > level), None)
+        start_r = max(j, k0)
+        back = next((r for r in range(start_r, len(m1)) if m1[r][4] > level), None)
         sweep_t, reclaim_t = m1[j][0], (m1[back][0] if back is not None else None)
         sweep_ext = g.px(min(b[3] for b in m1[j:]))
         reclaimed = back is not None and m1[-1][4] > level
         name = f"{'equal ' + side + 's' if n > 1 else tf + ' swing ' + side} {fmt(g.px(level), d)}"
         ev_for.append(f"swept the {name} at {hm(m1[j][0])}")
-        if reclaimed and m1[-1][4] > g.near and back - j <= 10 and (tf == "M5" or n > 1):
+        if reclaimed and m1[-1][4] > g.near and back - start_r <= 10 and (tf == "M5" or n > 1):
             quality, score = "HIGH", score + 25
         elif reclaimed:
             quality, score = "MEDIUM", score + 15
@@ -93,14 +96,11 @@ def run(ctx):
                               f"{side} beyond the sweep")
             flags.append("LIQUIDITY_TRAP")
         elif back is not None:
-            quality = "LOW"
             ev_against.append(f"reclaim of {fmt(g.px(level), d)} lost again (retest, no new {side} yet)")
-        elif len(m1) - j > 5:
+        elif len(m1) - start_r > 5 and (level <= g.near or m1[-1][4] < g.far):
             score -= 20
-            ev_against.append(f"no reclaim of {fmt(g.px(level), d)} after {len(m1) - j - 1} M1 candles")
+            ev_against.append(f"no reclaim of {fmt(g.px(level), d)} after {len(m1) - start_r - 1} M1 candles")
             flags.append("SWEEP_NO_RECLAIM")
-        else:
-            quality = "LOW"
         if reclaimed:
             ev_for.append(f"reclaimed: M1 {hm(m1[back][0])} closed back beyond {fmt(g.px(level), d)}")
         if n > 1:

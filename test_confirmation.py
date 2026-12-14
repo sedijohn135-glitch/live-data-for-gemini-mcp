@@ -1048,6 +1048,144 @@ def check_v13_factory():
         confirmation.settings, confirmation.JOURNAL = saved_cfg, saved_j
 
 
+def check_v6_ote_reversal():
+    """14 Dec 2026 live regression (V6 XAUUSD Discount Deep OTE + H1 FVG Reversal, 3670.56-3682.06 -> TP1 3700.68):
+    1) an inducement pool above the zone dipped/bounced before the touch is not a LIQUIDITY_TRAP_CONFIRMED on touch;
+    2) a clean counter-H4 FVG/OTE reversal without a local pool sweep confirms ENTER NOW once CHoCH + PA + Momentum +
+       Risk/RR align (BUY and mirrored SELL), and rides to TP1;
+    3) if the initial M5-CHoCH spike is too extended for Risk/RR (3691.4), a shallow pullback holding >50% of the leg
+       above the zone (3687.8) is not blocked by FalseConfirmation / Momentum and confirms ENTER NOW;
+    4) counter-H4 without liquidity reclaim or CHoCH stays blocked by h4Trend."""
+    from confirmation.market import snapshot
+    ote_buy = dict(side="LONG", zone_low=3670.56, zone_high=3682.06, entry=3675.00, sl=3660.00,
+                   tps=[3700.68, 3732.08, 3747.70], invalidation=0, name="Discount Deep OTE + H1 FVG Reversal")
+    ote_sell = dict(side="SHORT", zone_low=7400 - 3682.06, zone_high=7400 - 3670.56, entry=7400 - 3675.00,
+                    sl=7400 - 3660.00, tps=[7400 - 3700.68, 7400 - 3732.08, 7400 - 3747.70], invalidation=0,
+                    name="Premium Deep OTE + H1 FVG Reversal")
+    t0 = DAY2(9, 0)
+    # 1) Pre-touch pool at 3686.20 above the zone, dipped to 3685.60 and bounced to 3687.40 8 min before the touch
+    pre = [(3702.0 - 0.08 * i, 3702.5 - 0.08 * i, 3701.5 - 0.08 * i, 3701.9 - 0.08 * i) for i in range(130)]
+    approach = [(3691.0, 3691.3, 3689.5, 3689.8), (3689.8, 3690.0, 3687.5, 3687.8),
+                (3687.8, 3688.0, 3686.2, 3686.6), (3686.6, 3688.4, 3686.5, 3688.2),
+                (3688.2, 3689.2, 3688.0, 3689.0)] + [(3689.0, 3689.3, 3688.5, 3688.8)] * 10 + [
+                (3688.8, 3689.0, 3685.6, 3686.0), (3686.0, 3687.6, 3685.9, 3687.4),
+                (3687.4, 3687.5, 3684.5, 3684.8), (3684.8, 3685.0, 3681.5, 3681.77)]
+    m1_touch = bars(t0, pre + approach)
+    reg_t, touch_now = m1_touch[120][0], m1_touch[-1][0] + MIN
+    box = state.ensure_state({})
+    root = {}
+    v6.register(root, "XAUUSD", 2, 3692.0, [("B", ote_buy)], reg_t)
+    w = root["v6"]["watches"]["XAUUSD"]
+    rec, _ = confirmation.register(box, confirmation.from_v6("XAUUSD", w, w["scenarios"][0]), reg_t, CFG)
+    m5_touch = [b for b in group(m1_touch, 5) if b[0] + 5 * MIN <= touch_now]
+    snap_touch = snapshot("XAUUSD", touch_now, 2, 3681.77, 3681.87, m1_touch, m5_touch, False, [], [0.10] * 30, [])
+    ev_touch = orchestrator.evaluate(rec, snap_touch, CFG, touch_now)
+    assert not ev_touch["reports"]["manipulation"]["hardBlock"], ev_touch["reports"]["manipulation"]
+    assert "LIQUIDITY_TRAP_CONFIRMED" not in ev_touch["reports"]["manipulation"]["riskFlags"]
+    assert "LIQUIDITY_TRAP" not in ev_touch["reports"]["liquidity"]["riskFlags"], ev_touch["reports"]["liquidity"]
+    assert ev_touch["final"]["finalDecision"] == "WAIT", ev_touch["final"]
+
+    # 2) Counter-H4 OTE/FVG reversal with 0 swept local pools (reclaimConfirmed=False), BUY and mirrored SELL -> TP1
+    def build_reversal(mirror=False):
+        drift = [(3710.0 - 0.14 * i, 3710.5 - 0.14 * i, 3709.5 - 0.14 * i, 3709.9 - 0.14 * i) for i in range(105)]
+        # M5 swing high at 3690.2 with two lower M5 bars (10 M1 bars) on each side, all lows > 3687
+        m5_wave = ([(3694.5 - 0.5 * i, 3694.8 - 0.5 * i, 3693.8 - 0.5 * i, 3694.0 - 0.5 * i) for i in range(10)]
+                   + [(3688.2, 3688.6, 3687.8, 3688.4)] * 10
+                   + [(3688.5, 3690.2, 3688.3, 3689.8)] * 5
+                   + [(3689.4, 3689.5, 3688.2, 3688.5)] * 10
+                   + [(3688.4, 3688.6, 3687.6, 3687.9)] * 5)
+        # 2-bar M1 swing high at 3685.60 right before entering the zone, no untaken swing lows in zone before cut
+        leg_in = [(3687.9, 3688.0, 3686.0, 3686.2), (3686.2, 3686.4, 3684.8, 3685.0),
+                  (3685.0, 3685.2, 3684.4, 3684.6), (3684.6, 3684.9, 3684.0, 3684.3),
+                  (3684.3, 3685.0, 3684.1, 3684.8), (3684.8, 3685.6, 3684.6, 3685.1),
+                  (3685.1, 3685.2, 3684.2, 3684.4), (3684.4, 3684.6, 3683.4, 3683.6)]
+        react = [(3683.6, 3683.8, 3679.2, 3681.6),  # enters 3670.56-3682.06
+                 (3681.6, 3682.2, 3678.6, 3681.9),  # rejection wick at the zone
+                 (3681.9, 3682.0, 3680.8, 3681.0),  # pause inside zone
+                 (3680.9, 3684.5, 3680.8, 3684.3),  # bullish engulfing + displacement + reclaim > 3682.06
+                 (3684.3, 3687.7, 3684.1, 3687.5),  # M1 CHoCH > 3685.60 + failure to continue lower
+                 (3687.5, 3687.9, 3687.2, 3687.6),
+                 (3687.6, 3688.0, 3687.3, 3687.8)]
+        rally = [(3687.8 + 0.55 * i, 3688.5 + 0.55 * i, 3687.6 + 0.55 * i, 3688.35 + 0.55 * i) for i in range(30)]
+        seq = bars(t0, drift + m5_wave + leg_in + react + rally)
+        if mirror:
+            seq = [(t, 7400 - o, 7400 - lo, 7400 - h, 7400 - c, v) for t, o, h, lo, c, v in seq]
+        return seq
+
+    for mirror in (False, True):
+        seq = build_reversal(mirror)
+        seen_enter = []
+
+        def spy_rev(original, ctx, seen_enter=seen_enter):
+            out = original(ctx)
+            if out["finalDecision"] == "ENTER NOW":
+                seen_enter.append((ctx["reports"]["liquidity"]["reclaimConfirmed"],
+                                   ctx["reports"]["marketStructure"]["h4Trend"], out["finalScore"]))
+            return out
+
+        with patched(final, spy_rev):
+            b_box, tl, _ = replay(seq, [("B", ote_sell if mirror else ote_buy)], seq[130][0], seq[-1][0] + MIN, 1,
+                                  trend=mirror, spread=0.11, cfg=CFG)
+        r_rec = next(iter(b_box["records"].values()))
+        assert r_rec["state"] == "CONFIRMED_ENTRY" and r_rec["enterSent"], (mirror, tl)
+        assert seen_enter and seen_enter[0][0] is False and seen_enter[0][1] == "AGAINST", seen_enter
+        msgs = [txt for _, txt in b_box["outbox"]]
+        assert any("🟢 MULTI-AGENT CONFIRMATION — ENTER NOW · V6" in m for m in msgs), msgs
+        assert any("TP1 U ARRIT" in m for m in msgs) and not any("SL U PREK" in m for m in msgs), msgs
+
+    # 3) Fast spike to 3691.4 (closes an M5 CHoCH > 3690.2, too late for Risk/RR) -> pullback to 3687.8 -> ENTER NOW
+    seq_base = build_reversal(False)[:145 + 8 + 5]  # ends at bar 157 (M5 closes at bars 159, 164)
+    t_next = seq_base[-1][0] + MIN
+    spike_and_pb = bars(t_next, [
+        (3687.5, 3689.6, 3687.4, 3689.4),
+        (3689.4, 3691.5, 3689.3, 3691.3),  # bar 159: M5 closes 3691.3 > 3690.2 (M5 CHoCH!); >0.6R beyond 3682.06
+        (3691.3, 3691.6, 3690.8, 3691.4),  # bar 160: tiny bullish candle at the peak
+        (3691.4, 3691.5, 3689.6, 3689.8),  # bar 161: M1 bearish engulfing starting the pullback
+        (3689.8, 3690.0, 3688.8, 3689.0),  # bar 162
+        (3689.0, 3689.2, 3688.2, 3688.4),  # bar 163
+        (3688.4, 3688.6, 3687.6, 3687.8),  # bar 164: shallow pullback at 3687.8 (+5.74 above zone, >50% of leg held)
+    ])
+    full_pb = seq_base + spike_and_pb
+    box_pb = state.ensure_state({})
+    root_pb = {}
+    v6.register(root_pb, "XAUUSD", 2, 3696.0, [("B", ote_buy)], full_pb[130][0])
+    w_pb = root_pb["v6"]["watches"]["XAUUSD"]
+    rec_pb, _ = confirmation.register(box_pb, confirmation.from_v6("XAUUSD", w_pb, w_pb["scenarios"][0]),
+                                      full_pb[130][0], CFG)
+    # At the 3691.4 peak: Risk/RR blocks chasing
+    at_peak = full_pb[:len(seq_base) + 3]
+    t_peak = at_peak[-1][0] + MIN
+    ev_peak = orchestrator.evaluate(
+        rec_pb, snapshot("XAUUSD", t_peak, 2, 3691.40, 3691.51, at_peak,
+                         [b for b in group(at_peak, 5) if b[0] + 5 * MIN <= t_peak], False, [], [0.11] * 30, []),
+        CFG, t_peak)
+    assert "riskReward" in ev_peak["final"]["failedKeys"], ev_peak["final"]
+    # On the pullback to 3687.8: Risk/RR passes, FalseConfirm does not hard-block, Momentum is NEUTRAL, all gates pass
+    t_pb = full_pb[-1][0] + MIN
+    ev_pb = orchestrator.evaluate(
+        rec_pb, snapshot("XAUUSD", t_pb, 2, 3687.80, 3687.91, full_pb,
+                         [b for b in group(full_pb, 5) if b[0] + 5 * MIN <= t_pb], False, [], [0.11] * 30, []),
+        CFG, t_pb)
+    assert not ev_pb["reports"]["falseConfirm"]["hardBlock"], ev_pb["reports"]["falseConfirm"]
+    assert ev_pb["reports"]["momentum"]["momentumBias"] == "NEUTRAL", ev_pb["reports"]["momentum"]
+    assert ev_pb["reports"]["riskReward"]["status"] == "PASS", ev_pb["reports"]["riskReward"]
+    assert ev_pb["final"]["gatesPassed"], (ev_pb["final"]["failedGates"], ev_pb["final"]["finalScore"])
+
+    # 4) Safety guard: counter-H4 without liquidity reclaim, manipulation IN_FAVOUR or CHoCH stays blocked by h4Trend
+    def strip_choch(original, ctx):
+        out = original(ctx)
+        return {**out, "status": "CAUTION", "recommendation": "WAIT",
+                "facts": {**(out.get("facts") or {}), "chochConfirmed": False}} if out["status"] != "NOT_APPLICABLE" \
+            else out
+
+    with patched(confirmation.agents.structure, strip_choch):
+        ev_no_ch = orchestrator.evaluate(
+            rec_pb, snapshot("XAUUSD", t_pb, 2, 3687.80, 3687.91, full_pb,
+                             [b for b in group(full_pb, 5) if b[0] + 5 * MIN <= t_pb], False, [], [0.11] * 30, []),
+            CFG, t_pb)
+    assert "h4Trend" in ev_no_ch["final"]["failedKeys"], ev_no_ch["final"]
+
+
 def main():
     check_specs()
     check_intake_and_view()
@@ -1072,6 +1210,7 @@ def main():
     check_spot_checks()
     check_phase5_discipline_and_blame()
     check_v13_factory()
+    check_v6_ote_reversal()
     print("confirmation checks passed")
 
 
