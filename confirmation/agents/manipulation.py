@@ -18,15 +18,15 @@ wicking both ways on a spike) and inducement (untaken liquidity between the zone
 15 minutes of a sweep lowers your confidence and adds a caution note. You never decide the entry.""",
     inputs=("setup", "geo", "touch", "m1", "m5", "facts"),
     forbidden=NEVER + ("judge the RR", "call a trap without the candles that prove it"),
-    scoring="BUY terms. Before entry, from 15 min before the visit: base 55; pools come from facts['liquidity']. "
-            "A pool swept and reclaimed by an M1 close within 10 candles: +25 (+10 an M5 pool or equal lows; reclaim "
-            "after 10+ candles +10). Extra proofs (when not a trap): HTF level swept +5 (facts['htf']); structure "
-            "shift (CHoCH) after the sweep +5 (facts['marketStructure']); SMT divergence +10 (facts['intermarket']). "
-            "News within +-15 min of the sweep (facts['news']): a note (NEWS_NEAR_SWEEP) and confidence -10. Reclaim "
-            "lost with a new extreme beyond the sweep, still not reclaimed: LIQUIDITY_TRAP_CONFIRMED, BLOCK (AVOID). "
-            "An M5 candle of the last 3 with both wicks >= 35% and range >= 2.5 ATR10: STOP_RUN_BOTH_SIDES -20. "
-            "Untaken pool between the far edge and the SL: INDUCEMENT_BELOW -10. PASS >= 75 (SUPPORT_ENTRY), FAIL < "
-            "40, else CAUTION.",
+    scoring="BUY terms. Before entry, from 15 min before the visit (reclaims measured from the visit start): base 55; "
+            "pools come from facts['liquidity']. A pool swept and reclaimed by an M1 close within 10 candles: +25 (+10 "
+            "an M5 pool or equal lows; reclaim after 10+ candles +10). Extra proofs (when not a trap): HTF level swept "
+            "+5 (facts['htf']); structure shift (CHoCH) after the sweep +5 (facts['marketStructure']); SMT divergence "
+            "+10 (facts['intermarket']). News within +-15 min of the sweep (facts['news']): a note (NEWS_NEAR_SWEEP) "
+            "and confidence -10. Reclaim after the touch lost with a new extreme beyond the sweep, still not "
+            "reclaimed: LIQUIDITY_TRAP_CONFIRMED, BLOCK (AVOID). An M5 candle of the last 3 with both wicks >= 35% and "
+            "range >= 2.5 ATR10: STOP_RUN_BOTH_SIDES -20. Untaken pool between the far edge and the SL: "
+            "INDUCEMENT_BELOW -10. PASS >= 75 (SUPPORT_ENTRY), FAIL < 40, else CAUTION.",
     output={"manipulation": "IN_FAVOUR | TRAP | STOP_RUN | NONE", "sweptLevel": "float or null"},
 )
 NONE = dict(manipulation="NONE", sweptLevel=None)
@@ -55,7 +55,7 @@ def run(ctx):
     if not t["touched"]:
         return not_applicable(SPEC, "zone not touched yet", facts={}, **NONE)
     d, cut = st["digits"], t["visitStart"] - 15 * MIN
-    i0 = since(m1, cut)
+    i0, k0 = since(m1, cut), since(m1, t["visitStart"])
     if i0 >= len(m1):
         return report(SPEC, "CAUTION", 55, 40, needs_more_data=True, recommendation="NO_OPINION",
                       evidence_against=["no closed M1 candle in the visit yet"], summary="measuring", facts={}, **NONE)
@@ -72,7 +72,8 @@ def run(ctx):
         swept_level = g.px(level)
         j = next(j for j in range(i0, len(m1)) if m1[j][3] < level)
         sweep_t = m1[j][0]
-        back = next((r for r in range(j, len(m1)) if m1[r][4] > level), None)
+        start_r = max(j, k0)
+        back = next((r for r in range(start_r, len(m1)) if m1[r][4] > level), None)
         name = f"{'equal ' + side + 's' if n > 1 else tf + ' swing ' + side} {fmt(g.px(level), d)}"
         if back is not None:
             low = min(b[3] for b in m1[j:back + 1])
@@ -84,14 +85,14 @@ def run(ctx):
                            f"it at {hm(m1[lost][0])} and made a new {side} beyond the sweep")
             else:
                 kind = "IN_FAVOUR"
-                fast = back - j <= RECLAIM
+                fast = back - start_r <= RECLAIM
                 score += (25 + 10 * (tf == "M5" or n > 1)) if fast else 10
                 wick = lower(m1[j]) / rng(m1[j]) if rng(m1[j]) else 0
                 pro.append(f"stop hunt in favour: swept the {name} at {hm(m1[j][0])} (wick {wick:.0%}) and closed back "
-                           f"at {hm(m1[back][0])}" + ("" if fast else f", after {back - j} candles"))
-        elif len(m1) - j > RECLAIM:
+                           f"at {hm(m1[back][0])}" + ("" if fast else f", after {back - start_r} candles"))
+        elif len(m1) - start_r > RECLAIM and (level <= g.near or m1[-1][4] < g.far):
             score -= 10
-            con.append(f"swept the {name} at {hm(m1[j][0])}, no close back after {len(m1) - j - 1} candles")
+            con.append(f"swept the {name} at {hm(m1[j][0])}, no close back after {len(m1) - start_r - 1} candles")
     if kind != "TRAP":
         htf_hit = _htf_swept(facts.get("htf") or {}, g, m1, i0, k)
         if htf_hit and (kind == "IN_FAVOUR" or m1[-1][4] > htf_hit[0]):

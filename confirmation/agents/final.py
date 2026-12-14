@@ -25,9 +25,10 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "touch; price action PASS; structure not against; liquidity PASS / CAUTION; momentum acceptable, not "
             "against; Risk/RR PASS; 3+ of the 5 core agents supporting; conflict within "
             "CONFIRMATION_MAX_CONFLICT_LEVEL and never HIGH; confidence >= CONFIRMATION_MIN_CONFIDENCE; no major "
-            "risk; against the H4 trend only with a confirmed liquidity reclaim; no weak evidence; score >= "
-            "CONFIRMATION_ENTER_SCORE, or >= ENTER - 10 when the critical agents (price action, structure, "
-            "risk/RR) all support, invalidation is clean and conflict LOW (not from AVOID); the specialist board "
+            "risk; against the H4 trend only with a confirmed liquidity reclaim, manipulation in favour or confirmed "
+            "CHoCH backed by structure / momentum / LTF; no weak evidence; score >= CONFIRMATION_ENTER_SCORE, or >= "
+            "ENTER - 10 when price action and risk/RR support together with structure (or confirmed CHoCH + "
+            "momentum / liquidity), invalidation is clean and conflict LOW (not from AVOID); the specialist board "
             "(patterns, HTF, LTF, volatility, manipulation, false confirmation, historian) not against: fewer than 3 "
             "of them opposing with data, or no more opposing than supporting; the gates must hold 2 s on 2+ "
             "evaluations; the Final Inspector approves the product (else WAIT with its defects); once per setup. "
@@ -84,11 +85,21 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None):
     """The ENTER NOW gates that fail, as (key, text) (empty = all pass)."""
     zt, pa, ms, lq, mo, rk = (r[k] for k in ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum",
                                              "riskReward"))
+    st_f = ms.get("facts") or {}
     core_s = [k for k in CORE if r[k]["recommendation"] == "SUPPORT_ENTRY"]
     blocks = [k for k, x in r.items() if x["hardBlock"] and k != "invalidation"]
     allowed = ("LOW",) if cfg.max_conflict == "LOW" else ("LOW", "MEDIUM")
-    near = score >= cfg.enter_score - 10 and all(r[k]["recommendation"] == "SUPPORT_ENTRY" for k in CRITICAL) \
-        and r["invalidation"]["status"] == "PASS" and cons["conflictLevel"] == "LOW" and mem["state"] != "AVOID"
+    crit_ok = (all(r[k]["recommendation"] == "SUPPORT_ENTRY" for k in CRITICAL)
+               or (pa["recommendation"] == "SUPPORT_ENTRY" and rk["recommendation"] == "SUPPORT_ENTRY"
+                   and st_f.get("chochConfirmed") and ms["status"] == "CAUTION"
+                   and (mo["recommendation"] == "SUPPORT_ENTRY" or lq["recommendation"] == "SUPPORT_ENTRY")))
+    near = (score >= cfg.enter_score - 10 and crit_ok
+            and r["invalidation"]["status"] == "PASS" and cons["conflictLevel"] == "LOW" and mem["state"] != "AVOID")
+    h4_ok = (ms["h4Trend"] != "AGAINST" or lq["reclaimConfirmed"]
+             or r.get("manipulation", {}).get("manipulation") == "IN_FAVOUR"
+             or (st_f.get("chochConfirmed") and (
+                 ms["recommendation"] == "SUPPORT_ENTRY" or mo["recommendation"] == "SUPPORT_ENTRY"
+                 or r.get("ltf", {}).get("recommendation") == "SUPPORT_ENTRY")))
     weak = [i for i in qc["issues"] if "weak_evidence" in i and i.split(":")[0] in core_s]
     b_o = [k for k in BOARD if k in r and stance(r[k]) == "AGAINST" and not r[k]["needsMoreData"]]
     b_s = [k for k in BOARD if k in r and stance(r[k]) == "SUPPORT"]
@@ -111,9 +122,9 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None):
         (cons["conflictLevel"] in allowed, f"conflict {cons['conflictLevel']} between the agents"),
         (conf >= cfg.min_confidence, f"confidence {conf} below {cfg.min_confidence}"),
         (not cons["majorRisks"], "major risks: " + ", ".join(cons["majorRisks"])),
-        (ms["h4Trend"] != "AGAINST" or lq["reclaimConfirmed"], "against the H4 trend without a liquidity reclaim"),
+        (h4_ok, "against the H4 trend without a liquidity reclaim or confirmed CHoCH"),
         (score >= cfg.enter_score or near, f"score {score} below {cfg.enter_score}"
-         + (f" (from {cfg.enter_score - 10} only when price action, structure and risk/RR all support, "
+         + (f" (from {cfg.enter_score - 10} only when price action, risk/RR and structure or CHoCH+momentum support, "
             "invalidation is clean and conflict LOW)"
             if score >= cfg.enter_score - 10 else "")),
         (not weak, "weak evidence behind: " + ", ".join(i.split(":")[0] for i in weak)),

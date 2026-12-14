@@ -17,15 +17,16 @@ close below the push. One proof is a warning; three points of proof with a major
 the entry. Post-entry monitoring belongs to the First 30 Minutes Agent. You never decide the entry.""",
     inputs=("setup", "geo", "touch", "m1", "m5"),
     forbidden=NEVER + ("judge the HTF context or the RR", "invent a proof the candles do not show"),
-    scoring="BUY terms, closed candles since the deepest point of the visit. Major proofs (2 points): PUSH_ERASED (a "
-            "close below the midpoint of the last push candle - bullish, body >= 60% of its range, range >= ATR14 - "
-            "within 3 candles), OPPOSITE_ENGULFING (an opposite candle engulfing the previous push body, on one of the "
-            "last 3 M1 or the last M5), BACK_INTO_ZONE (the last M5 closed back inside the zone after an M5 close "
-            "beyond it). Minor (1 point): UPPER_WICK_REJECTION (the last M5, >= 0.8 ATR, wick against >= 55%), "
+    scoring="BUY terms, closed candles since the deepest point of the visit. Major proofs (2 points; 1 point on M1 "
+            "while price holds outside the zone with >= 50% of the rally): PUSH_ERASED (a close below the midpoint of "
+            "the last push candle - bullish, body >= 60% of its range, range >= ATR14 - within 3 candles), "
+            "OPPOSITE_ENGULFING (an opposite candle engulfing the previous push body, on the last M5 or on one of the "
+            "last 3 M1), BACK_INTO_ZONE (the last M5 closed back inside the zone after an M5 close beyond it, always "
+            "2 points). Minor (1 point): UPPER_WICK_REJECTION (the last M5, >= 0.8 ATR, wick against >= 55%), "
             "WEAK_BOUNCE (10+ M1 after the low, the bounce < 25% of the drop into the zone), LOWER_HIGH_AFTER_PUSH "
             "(3+ candles after the push high and a close below the push candle's open). Score 85 - 15 per point. "
-            "3+ points with a major one: FALSE_CONFIRMATION, BLOCK (AVOID); 1-2 points: CAUTION (WAIT); none with a "
-            "push to judge: PASS (SUPPORT_ENTRY); no push yet: CAUTION.",
+            "3+ points with a major one: FALSE_CONFIRMATION, BLOCK (AVOID); 1-2 points (or minor-only): CAUTION "
+            "(WAIT); none with a push to judge: PASS (SUPPORT_ENTRY); no push yet: CAUTION.",
     output={"proofs": "[str]", "points": "int", "falseConfirmation": "bool"},
 )
 
@@ -46,6 +47,8 @@ def run(ctx):
                       evidence_against=["fewer than 3 closed M1 candles in the visit"], summary="measuring", **base)
     px = lambda x: fmt(g.px(x), d)  # noqa: E731
     k = min(range(k0, len(m1)), key=lambda j: m1[j][3])
+    peak = max(b[2] for b in m1[k:])
+    held_move = m1[-1][4] > g.near and peak > m1[k][3] and m1[-1][4] - m1[k][3] >= 0.5 * (peak - m1[k][3])
     pushes = [j for j in range(k + 1, len(m1)) if j >= 3 and up(m1[j]) and body(m1[j]) >= 0.6 * rng(m1[j])
               and rng(m1[j]) >= atr(m1, 14, j)]
     proofs = []
@@ -54,15 +57,17 @@ def run(ctx):
         mid = (m1[j][1] + m1[j][4]) / 2
         x = next((x for x in range(j + 1, min(j + 4, len(m1))) if m1[x][4] < mid), None)
         if x is not None:
-            proofs.append((2, "PUSH_ERASED", f"the push M1 {hm(m1[j][0])} was erased: M1 {hm(m1[x][0])} closed "
-                                             f"{px(m1[x][4])} below its midpoint {px(mid)}"))
+            proofs.append((1 if held_move else 2, "PUSH_ERASED",
+                           f"the push M1 {hm(m1[j][0])} was erased: M1 {hm(m1[x][0])} closed {px(m1[x][4])} below its "
+                           f"midpoint {px(mid)}"))
     x = next((x for x in range(max(k + 1, len(m1) - 3), len(m1)) if engulfs(m1[x - 1], m1[x])
               and body(m1[x]) >= 0.5 * atr(m1, 14, x)), None)
     j0 = since(m5, t["visitStart"] // (5 * MIN) * (5 * MIN))
-    if x is not None:
-        proofs.append((2, "OPPOSITE_ENGULFING", f"M1 {hm(m1[x][0])} engulfed the push candle before it"))
-    elif len(m5) >= 2 and len(m5) - 1 > j0 and engulfs(m5[-2], m5[-1]):
+    if len(m5) >= 2 and len(m5) - 1 > j0 and engulfs(m5[-2], m5[-1]):
         proofs.append((2, "OPPOSITE_ENGULFING", f"M5 {hm(m5[-1][0])} engulfed the push candle before it"))
+    elif x is not None:
+        proofs.append((1 if held_move else 2, "OPPOSITE_ENGULFING",
+                       f"M1 {hm(m1[x][0])} engulfed the push candle before it"))
     if j0 < len(m5) - 1 and any(b[4] > g.near for b in m5[j0:-1]) and m5[-1][4] <= g.near:
         proofs.append((2, "BACK_INTO_ZONE", f"M5 {hm(m5[-1][0])} closed {px(m5[-1][4])} back inside the zone after "
                                             "closing beyond it"))
