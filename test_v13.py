@@ -168,12 +168,14 @@ def check_register_and_state():
     text = v13.register(state, "XAUUSD", 2, 4190.0, REG + MIN, **dict(SHORT, bsl_levels=[]))
     assert "WARNING" not in text and "replaces 1 earlier XAUUSD V13 setup" in text, text
     box = state["v13"]
-    assert len(box["setups"]) == 1 and "✓ PRE-CHECK: asnjë BSL e listuar mbi hyrjen 4200.00" in box["outbox"][1][1]
+    assert len(box["setups"]) == 1 and len(box["outbox"]) == 1 \
+        and "✓ PRE-CHECK: asnjë BSL e listuar mbi hyrjen 4200.00" in box["outbox"][0][1]
+    assert all("4209.50, 4215.00" not in item[1] for item in box["outbox"]), box["outbox"]
     # the JSON state survives a restart; junk is dropped
     root = json.loads(json.dumps(state))
     root["v13"]["junk"], root["v13"]["setups"][0:0] = 1, [{"status": "won"}]
     box = v13.old.ensure_state(root, "v13")
-    assert list(box) == ["setups", "outbox"] and len(box["setups"]) == 1 and len(box["outbox"]) == 2
+    assert list(box) == ["setups", "outbox"] and len(box["setups"]) == 1 and len(box["outbox"]) == 1
 
 
 async def check_shared_helpers():

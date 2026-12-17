@@ -570,16 +570,19 @@ def check_hooks():
                      "Ndiqen deri: 04.12 20:11 Tiranë / 14:11 NY", "bot-i nuk hap trade"):
             assert line in note, (line, note)
         assert not confirmation.announce(box, now, Config())  # once per setup
+        old_id = next(iter(box["records"]))
+        box["outbox"].append([now, f"🟡 MULTI-AGENT CONFIRMATION — WAIT\nSetup ID: {old_id}"])
         v6.register(root, "XAUUSD", 2, 3720.0, DEMO, now + MIN)  # a new analysis replaces the earlier setups
         confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now + MIN)
         assert sorted(r["state"] for r in box["records"].values()) == ["CANCELLED"] * 2 + ["WAITING_FOR_ZONE_TOUCH"] * 2
-        # the new notice says it replaces the old one; cancelling setups never touched sends nothing more
-        assert len(box["outbox"]) == 2 and "Zëvendëson analizën e mëparshme të XAUUSD." in box["outbox"][1][1]
-        # a setup registered before the notice existed gets it at the next start
+        # Old queued alerts and their cancellation messages are discarded; only the new analysis notice remains.
+        assert len(box["outbox"]) == 1 and "Zëvendëson analizën e mëparshme të XAUUSD." in box["outbox"][0][1]
+        assert old_id not in box["outbox"][0][1]
+        # A setup registered before the notice existed gets the new analysis notice at the next start.
         for r in box["records"].values():
             r.pop("announced", None)
-        assert confirmation.announce(box, now + 2 * MIN, Config()) and len(box["outbox"]) == 3
-        assert "Zëvendëson" not in box["outbox"][2][1] and "Pair: XAUUSD" in box["outbox"][2][1]
+        assert confirmation.announce(box, now + 2 * MIN, Config()) and len(box["outbox"]) == 2
+        assert "Zëvendëson" not in box["outbox"][1][1] and "Pair: XAUUSD" in box["outbox"][1][1]
         box["outbox"].clear()
         assert "2 setup(s) cancelled" in confirmation.on_clear(root, "XAUUSD", now + 2 * MIN)
         assert "XAUUSD-" in confirmation.status_text(root) and confirmation.health(root)["finished"] == 4

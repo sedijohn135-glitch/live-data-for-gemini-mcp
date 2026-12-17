@@ -190,14 +190,13 @@ def queue(box, rec, text, now, terminal=False, key=None):
         rec.update(lastKey=key, lastSent=now, pending=None)
 
 
-def cancel(box, rec, reason, now, fin, text):
-    """The operator cancelled the setup (clear_v6, or a new analysis replaced it): CANCELLED, and a message only if
-    the human already heard about this setup."""
+def cancel(box, rec, reason, now, fin, text, notify=True):
+    """The operator cancelled the setup: optionally notify unless a replacement analysis makes that notice obsolete."""
     if rec["state"] in TERMINAL:
         return False
     move(rec, "CANCELLED", "Operator", now, reason)
     rec.update(decision=fin["finalDecision"], score=0)
-    if rec["sent"]:
+    if notify and rec["sent"]:
         queue(box, rec, text, now, terminal=True)
     return True
 

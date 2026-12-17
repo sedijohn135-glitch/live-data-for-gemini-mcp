@@ -61,6 +61,16 @@ def register(root, symbol, digits, bid, now, side, kurthi_extreme, entry_zone_lo
                          "setup from the candles")
     box = old.ensure_state(root, "v13")
     gone = [x for x in box["setups"] if x["symbol"] == symbol and x["status"] != "open"]
+    old_headers = {f"V13 · {x['symbol']} {x['side']}" for x in gone}
+
+    def obsolete_notice(item):
+        msg = str(item[1])
+        if not any(header in msg for header in old_headers):
+            return False
+        # Superseded pending setups can only have registration, first-touch, or expiry notices queued.
+        return any(term in msg for term in ("Zero Float u regjistrua", "ZONA U PREK → HYR TANI", "ANULUA"))
+
+    box["outbox"][:] = [item for item in box["outbox"] if not obsolete_notice(item)]
     box["setups"] = [x for x in box["setups"] if x not in gone]
     pool = ssl_levels if s > 0 else bsl_levels  # the liquidity on the SL side: where a Stage 2 sweep goes
     st = {"id": f"{symbol}-{now}", "symbol": symbol, "digits": digits, "side": side,
@@ -207,12 +217,16 @@ async def step(root, now, quote_fn, history_fn, send_fn, save_fn, muted_fn=None)
     box = old.ensure_state(root, "v13")
     mute = muted_fn if muted_fn and muted_fn is not send_fn else None
     changed = False
-    for st in box["setups"]:
+    for st in list(box["setups"]):
+        if not any(current is st for current in box["setups"]):
+            continue  # a fresh analysis removed this waiting setup during another network fetch
         before = json.dumps(st, sort_keys=True)
         try:
             events = await advance(st, now, quote_fn, history_fn)
         except Exception as e:  # one setup's failure (a timeout, a symbol gone) must not hold the others' messages
             log.warning("v13 %s: %s", st["id"], e)
+            continue
+        if not any(current is st for current in box["setups"]):
             continue
         msgs = [text(st, ev, at) for ev, at in events]
         if mute and st.get("factory"):

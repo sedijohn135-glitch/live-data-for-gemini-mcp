@@ -279,12 +279,16 @@ async def step(root, now, quote_fn, history_fn, trend_fn, send_fn, save_fn):
         if w is None:
             continue
         _, bid, _ = await quote_fn(symbol)
+        if box["watches"].get(symbol) is not w:
+            continue  # a fresh analysis replaced this watch while live data was being fetched
         m1 = m5 = []
         if now // MIN > w["checked"] // MIN:
             m1 = [b for b in await history_fn(symbol, "M1", min(300, (now - w["checked"]) // MIN + 3), bid, now)
                   if b[0] > w["checked"] - MIN and b[0] + MIN <= now]
             m5 = [b for b in await history_fn(symbol, "M5", min(100, (now - w["checked"]) // (5 * MIN) + 3), bid, now)
                   if b[0] > w["checked"] - 5 * MIN and b[0] + 5 * MIN <= now]
+        if box["watches"].get(symbol) is not w:
+            continue
         out = []
         for sc in w["scenarios"]:
             if sc["status"] not in ACTIVE:
@@ -292,17 +296,25 @@ async def step(root, now, quote_fn, history_fn, trend_fn, send_fn, save_fn):
             ev = advance(sc, m1, m5, bid, now, w["created"], w["until"])
             if ev == "entered":
                 sc["trend"] = await trend_fn(symbol, sc["side"], bid, now)
+                if box["watches"].get(symbol) is not w:
+                    break
                 if sc["trend"] is False:
                     sc["status"] = ev = "against_trend"
             if ev:
                 out.append((f"{w['id']}:{sc['slot']}:{ev}", text(symbol, sc, ev, w["digits"], now)))
+        if box["watches"].get(symbol) is not w:
+            continue
         if m1 or m5:
             w["checked"] = now
-        if not any(sc["status"] in ACTIVE for sc in w["scenarios"]):
-            del box["watches"][symbol]
+        finished = not any(sc["status"] in ACTIVE for sc in w["scenarios"])
         if out or m1 or m5:
             save_fn()
         for key, msg in out:
+            if box["watches"].get(symbol) is not w:
+                break
             if key not in box["sent"] and await send_fn(msg):
                 box["sent"] = (box["sent"] + [key])[-500:]
                 save_fn()
+        if finished and box["watches"].get(symbol) is w:
+            del box["watches"][symbol]
+            save_fn()
