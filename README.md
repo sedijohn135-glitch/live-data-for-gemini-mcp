@@ -157,6 +157,10 @@ pandryshuar. Në krye ka katër shtesa: të dhënat live, dy skenarë te çdo NO
 
 Në të njëjtin chat privat të konfiguruar me `TELEGRAM_CHAT_ID` mund të shkruash:
 
+- `/watch` (ose `/ndjekja`) — watch-et V6/V13, planet ILOS dhe alarmet V11 të regjistruara si aktive,
+  plus konfirmimet multi-agent në pritje dhe ndjekjet pas vendimit; tregon ID, drejtim dhe gjendje kur ekzistojnë.
+  Burimet tregohen veçmas dhe një setup mund të shfaqet në më shumë se një seksion. Gjendja e ruajtur nuk garanton
+  që feed-i është i lidhur dhe nuk është sinjal hyrjeje; kur multi-agent është OFF, rekordet e tij nuk vlerësohen.
 - `/setupet` — ID-të e setup-eve multi-agent të fundit, përfshirë ato vetëm në arkiv.
 - `/anulo V6 XAUUSD` ose `/anulo V13 XAUUSD` — ndalon watch-et **e atij burimi dhe simboli**, jo vetëm
   një skenar. `V6` dhe `V13` janë të ndara. Komanda nuk prek pozicionet në MT5/cTrader. `clear_v13` ndalon

@@ -10,6 +10,9 @@ import re
 import urllib.request
 from datetime import datetime, timezone
 
+from confirmation.config import settings
+from confirmation.state import TERMINAL
+
 log = logging.getLogger("prices")
 MAX_SETUPS = 100
 MAX_MESSAGES = 80
@@ -76,6 +79,66 @@ def setup_list(root):
     return "\n".join(lines)
 
 
+def watch_parts(root, cfg):
+    """Read-only registered watches and follow-ups, not an assertion of feed health or an entry signal."""
+    sections = []
+    def add(title, rows):
+        if rows:
+            sections.extend([title, *rows, ""])
+
+    v6_rows = []
+    for symbol, watch in ((root.get("v6") or {}).get("watches") or {}).items():
+        for sc in watch.get("scenarios", []):
+            if sc.get("status") not in ("waiting", "touched"):
+                continue
+            sid = f"{watch.get('id', symbol)}:{sc.get('slot', '?')}"
+            zone = sc.get("zone") or ["?", "?"]
+            v6_rows.append(f"• {symbol} {sc.get('side', '?')} · {sc.get('status')} · zona {zone[0]}–{zone[1]}\n  ID: {sid}")
+    add("V6 — skenarë aktivë:", v6_rows)
+
+    v13_rows = []
+    for st in (root.get("v13") or {}).get("setups") or []:
+        if st.get("status") not in ("waiting", "open"):
+            continue
+        sid = str(st.get("id", "?"))
+        if not sid.startswith("V13-"):
+            sid = "V13-" + sid
+        zone = st.get("zone") or ["?", "?"]
+        factory = " · sinjalet kalojnë nga multi-agent" if st.get("factory") and cfg.enabled and cfg.mode == "live" else ""
+        v13_rows.append(f"• {st.get('symbol', '?')} {st.get('side', '?')} · {st.get('status')} · zona {zone[0]}–{zone[1]}{factory}\n  ID: {sid}")
+    add("V13 — setup-e aktive / ndjekje trade-i:", v13_rows)
+
+    ilos_rows = []
+    for symbol, st in (root.get("setups") or {}).items():
+        zone = (f" · zona {st['zone_low']}–{st['zone_high']}" if "zone_low" in st and "zone_high" in st else "")
+        ilos_rows.append(f"• {symbol} {str(st.get('side', '?')).upper()} · {st.get('stage', 'plan në pritje')}{zone}")
+    add("ILOS — plane aktive:", ilos_rows)
+    v11_rows = [f"• {symbol} · {len(book.get('plans') or [])} plan(e)" for symbol, book in
+                (root.get("v11_alarms") or {}).items() if book.get("plans")]
+    add("V11 — alarme aktive:", v11_rows)
+
+    pending, followed = [], []
+    for sid, rec in ((root.get("confirm") or {}).get("records") or {}).items():
+        st, follow = rec.get("setup") or {}, rec.get("follow") or {}
+        desc = (f"• {st.get('symbol', st.get('pair', '?'))} {st.get('direction', '?')} · "
+                f"{rec.get('state', '?')}" + (f" · vendimi {rec['decision']}" if rec.get("decision") else "")
+                + f"\n  ID: {sid}")
+        if rec.get("state") not in TERMINAL:
+            pending.append(desc)
+        if follow:
+            mode = {"trade": "trade pas ENTER NOW", "hunt": "stop-hunt", "outcome": "rezultati TP/SL"}.get(
+                follow.get("mode"), follow.get("mode", "ndjekje"))
+            followed.append(desc + f"\n  Ndjekja: {mode}")
+    status = f"ON ({cfg.mode})" if cfg.enabled else "OFF — të ruajtura, nuk po vlerësohen"
+    add(f"Multi-agent — konfirmime në pritje [{status}]:", pending)
+    add(f"Multi-agent — ndjekje pas vendimit [{status}]:", followed)
+    text = "WATCH — gjendja e regjistruar tani (nuk është sinjal hyrjeje):\n\n"
+    text += "\n".join(sections) if sections else "Asnjë watch ose ndjekje aktive e regjistruar."
+    text += "\nGjendja nuk garanton që feed-i live është i lidhur. /setupet tregon edhe historikun për eksport."
+    chunks = [text[i:i + 1600] for i in range(0, len(text), 1600)]
+    return [f"WATCH · {i + 1}/{len(chunks)}\n{chunk}" for i, chunk in enumerate(chunks)]
+
+
 async def handle(update, chat_id, root, clear_v6, clear_v13, send):
     if not authorized(update, chat_id):
         return
@@ -85,9 +148,13 @@ async def handle(update, chat_id, root, clear_v6, clear_v13, send):
         return
     cmd = words[0].split("@", 1)[0].lower()
     if cmd in ("/start", "/ndihme"):
-        await send("Komandat private:\n/setupet — lista e ID-ve\n/anulo V6 XAUUSD ose /anulo V13 XAUUSD — "
+        await send("Komandat private:\n/watch — watch-et aktive\n/setupet — lista e ID-ve\n/anulo V6 XAUUSD ose /anulo V13 XAUUSD — "
                    "ndalon watch-et e atij burimi dhe simboli\n/eksporto SETUP_ID — mesazhet e arkivuara.\n"
                    "Anulimi nuk hap, ndryshon apo mbyll pozicione në MT5.")
+    elif cmd in ("/watch", "/ndjekja"):
+        for part in watch_parts(root, settings()):
+            if not await send(part):
+                break
     elif cmd == "/setupet":
         await send(setup_list(root))
     elif cmd == "/anulo":
