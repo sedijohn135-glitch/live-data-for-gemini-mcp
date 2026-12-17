@@ -21,7 +21,7 @@ from confirmation.orchestrator import View
 from confirmation.simulate import DEMO, DEMO_CSV, load, replay
 
 PKG = Path(__file__).parent / "confirmation"
-CFG = Config(enabled=True, mode="simulation")
+CFG = Config(enabled=True, mode="simulation", live_acceptance=False, require_new_m1=False, hold_ms=2000)
 DAY4 = lambda h, m: calendar.timegm((2026, 12, 4, h, m, 0)) * 1000  # noqa: E731  the recorded day (a Friday)
 DAY2 = lambda h, m: calendar.timegm((2026, 12, 2, h, m, 0)) * 1000  # noqa: E731  the made-up day (a Wednesday)
 BUY = dict(side="LONG", zone_low=2000, zone_high=2004, entry=2002, sl=1992, tps=[2025, 2045], invalidation=0, name="")
@@ -221,6 +221,75 @@ def check_textbook():
         assert "not a guarantee" in sent[1] and "News calendar unavailable" in sent[1], sent[1]
         heads = [t.splitlines()[0].split(" · ")[-1] for t in texts if t not in sent]  # the agents follow the trade
         assert "TP1 U ARRIT" in heads and "SL U PREK" not in heads, heads
+
+
+def check_live_acceptance_and_new_m1():
+    """Live acceptance is directional; all gates must remain true until a later closed M1 and the hold."""
+    from dataclasses import replace
+    g_buy = geo({**RAW, "symbol": "XAUUSD"})
+    sell = {**RAW, "symbol": "XAUUSD", "direction": "SELL", "zoneLow": 1996, "zoneHigh": 2000,
+            "entry": 1998, "stopLoss": 2008, "invalidation": 2008, "takeProfits": [1975, 1955]}
+    g_sell = geo(sell)
+    m5 = bars(DAY2(12, 0), [(2000, 2002, 1998, 2001)] * 15, 5 * MIN)
+    for setup, g, bid, ask in (({**RAW, "symbol": "XAUUSD"}, g_buy, 2004, 2004.1),
+                               (sell, g_sell, 1995.9, 1996)):
+        assert final.live_acceptance(setup, g, bid, ask, m5)
+        assert not final.live_acceptance(setup, g, setup["entry"], setup["entry"] + 0.1, m5)
+        assert not final.live_acceptance(setup, g, bid, None, m5)
+        assert not final.live_acceptance(setup, g, bid, ask, [])
+        assert not final.live_acceptance(setup, replace(g, inv=g.entry), bid, ask, m5)
+
+    cfg = Config(enabled=True, mode="simulation")
+    for mirror in (False, True):
+        calls = []
+        def spy(original, ctx):
+            out = original(ctx)
+            calls.append((ctx["now"], dict(ctx["memory"]), ctx["m1"][-1][0], out["finalDecision"], out["gatesPassed"]))
+            # Acceptance must be an additional gate, never a new standalone entry.
+            if out["gatesPassed"]:
+                no_move = dict(ctx)
+                no_move["bid"] = no_move["ask"] = ctx["setup"]["entry"]
+                blocked = original(no_move)
+                assert blocked["finalDecision"] == "WAIT" and "liveAcceptance" in blocked["failedKeys"]
+            # Even after the time hold, a repeated M1 cannot satisfy the new-bar requirement.
+            if out["gatesPassed"] and ctx["memory"].get("gateBar") is not None and out["finalDecision"] == "WAIT":
+                frozen = dict(ctx)
+                frozen["now"] = ctx["memory"]["gateSince"] + cfg.hold_ms + MIN
+                frozen["m1"] = [b for b in ctx["m1"] if b[0] <= ctx["memory"]["gateBar"]]
+                assert original(frozen)["finalDecision"] == "WAIT"
+            return out
+        data = textbook(mirror)
+        with patched(final, spy):
+            box, _, _ = replay(data, [("A", SELL if mirror else BUY)], DAY2(14, 45), data[-1][0] + MIN,
+                               10, not mirror, 0.25, cfg=cfg)
+        entries = [c for c in calls if c[3] == "ENTER NOW"]
+        assert len(entries) == 1 and next(iter(box["records"].values()))["enterSent"]
+        t, memory, last_bar, _, _ = entries[0]
+        assert t - memory["gateSince"] >= cfg.hold_ms and last_bar > memory["gateBar"]
+
+    # A failed condition resets both the timer and the candle marker, including for persisted records.
+    box = state.ensure_state({})
+    rec, _ = confirmation.register(box, {**RAW, "timestamp": DAY2(14, 45)}, DAY2(14, 45), cfg)
+    t = DAY2(14, 46)
+    zt = {"touched": False, "agentName": "ZoneTouchAgent"}
+    inv = {"invalidated": False}
+    def event(passed, bar):
+        return {"final": {"agentName": final.SPEC.name, "finalDecision": "WAIT", "gatesPassed": passed,
+                          "finalScore": 0, "finalConfidence": 0, "board": {}, "mainReasons": [],
+                          "shouldNotifyTelegram": False},
+                "reports": {"zoneTouch": zt, "invalidation": inv}, "latestClosedM1": bar, "message": ""}
+    state.apply(box, rec, event(True, t - MIN), t, cfg)
+    assert (rec["gateSince"], rec["gateBar"]) == (t, t - MIN)
+    state.apply(box, rec, event(False, t), t + 1000, cfg)
+    assert rec["gateSince"] is None and rec["gateBar"] is None
+    state.apply(box, rec, event(True, t), t + 2000, cfg)
+    assert (rec["gateSince"], rec["gateBar"]) == (t + 2000, t)
+    e = event(True, t + MIN)
+    e["holdReset"] = True  # an observation gap requires a fresh timer and candle
+    state.apply(box, rec, e, t + MIN, cfg)
+    assert (rec["gateSince"], rec["gateBar"]) == (t + MIN, t + MIN)
+    confirmation.step(box, {}, cfg, t + MIN + 1000)  # missing snapshot resets immediately
+    assert rec["gateSince"] is None and rec["gateBar"] is None and rec["gateLast"] is None
 
 
 def check_quality_rules():
@@ -1196,6 +1265,7 @@ def main():
     check_no_execution()
     check_real_day()
     check_textbook()
+    check_live_acceptance_and_new_m1()
     check_quality_rules()
     check_inspector()
     check_board_agents()

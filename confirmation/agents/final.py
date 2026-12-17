@@ -1,5 +1,7 @@
 """Agent 12 · Final Decision: the chief quality controller and the only agent that sets finalDecision."""
-from ..contract import CORE, NEVER, SEVERE, Spec, clamp, fmt, report
+from core import atr
+
+from ..contract import CORE, MIN, NEVER, SEVERE, Spec, clamp, fmt, report
 from .consensus import WEIGHTS
 
 SPEC = Spec(
@@ -16,7 +18,7 @@ You may allow ENTER NOW only when: the zone was touched properly; price action s
 supports or at least does not oppose; liquidity supports or is neutral; momentum is acceptable; RR is valid; there
 is no hard invalidation; the score is above the threshold; confidence is acceptable; risk notes are included.
 If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved too far, MISSED_MOVE.""",
-    inputs=("setup", "geo", "reports", "qc", "consensus", "memory", "cfg", "now", "inspection", "staff"),
+    inputs=("setup", "geo", "reports", "qc", "consensus", "memory", "cfg", "now", "inspection", "staff", "bid", "ask", "m1", "m5"),
     forbidden=NEVER[:2] + NEVER[3:] + ("ignore a hard invalidation", "confirm from a single agent",
                                        "give ENTER NOW twice for one setup"),
     scoring="In order: invalidated (confidence >= 80) -> INVALIDATED / EXPIRED; TP1 traded after the touch -> "
@@ -30,8 +32,9 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "ENTER - 10 when price action and risk/RR support together with structure (or confirmed CHoCH + "
             "momentum / liquidity), invalidation is clean and conflict LOW (not from AVOID); the specialist board "
             "(patterns, HTF, LTF, volatility, manipulation, false confirmation, historian) not against: fewer than 3 "
-            "of them opposing with data, or no more opposing than supporting; the gates must hold 2 s on 2+ "
-            "evaluations; the Final Inspector approves the product (else WAIT with its defects); once per setup. "
+            "of them opposing with data, or no more opposing than supporting; the gates must hold on 2+ "
+            "evaluations, live acceptance and a new closed M1 when enabled, with a configurable hold (default 60 s); "
+            "the Final Inspector approves the product (else WAIT with its defects); once per setup. "
             "The board's best proofs join the reasons and its warnings the risk notes. Otherwise: a temporary block "
             "(news, "
             "spread, stale data, volatility) or poor data -> WAIT; another block -> AVOID; core agents still "
@@ -153,6 +156,22 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None):
     return [(key, text) for key, (ok, text) in zip(GATE_KEYS, checks, strict=True) if not ok]
 
 
+def live_acceptance(setup, g, bid, ask, m5):
+    """Watch-monitor acceptance, mirrored into BUY geometry. Missing inputs fail closed."""
+    if bid is None or ask is None or bid <= 0 or ask < bid or len(m5) < 2:
+        return False
+    a = atr(m5)
+    risk = abs(g.entry - g.inv)
+    if a <= 0 or risk <= 0:
+        return False
+    mid = (bid + ask) / 2
+    tolerance = {"XAUUSD": 0.1, "XAGUSD": 0.02}.get(setup["symbol"], max(mid * 0.0001, 0.00001))
+    buffer = min(max(tolerance, 0.5 * a), 0.35 * risk)
+    margin = max(tolerance, min(0.25 * a, 0.2 * risk))
+    protective = bid if g.s > 0 else ask
+    return g.s * mid - g.entry >= buffer and g.s * protective - g.inv >= margin
+
+
 def run(ctx):
     r, qc, cons, mem, cfg, now = (ctx[k] for k in ("reports", "qc", "consensus", "memory", "cfg", "now"))
     zt, inv, rk = r["zoneTouch"], r["invalidation"], r["riskReward"]
@@ -175,9 +194,15 @@ def run(ctx):
     if zt["touchQuality"] == "ZONE_CONSUMED":
         return decide(ctx, "AVOID", score, conf, zt["evidenceAgainst"][:1])
     found = gates(r, qc, cons, mem, cfg, conf, score, ctx.get("staff"), ctx["setup"], now)
+    if cfg.live_acceptance and not live_acceptance(setup, ctx["geo"], ctx["bid"], ctx["ask"], ctx["m5"]):
+        found.append(("liveAcceptance", "waiting for live acceptance beyond entry and a safe risk margin"))
     failed, keys = [t for _, t in found], [k for k, _ in found]
     if not failed:
-        held = mem["gateSince"] is not None and now - mem["gateSince"] >= HOLD_MS
+        closed = [b[0] for b in ctx["m1"] if b[0] + MIN <= now]
+        latest = closed[-1] if closed else None
+        bar_ok = (not cfg.require_new_m1 or (latest is not None and mem.get("gateBar") is not None
+                                             and latest > mem["gateBar"]))
+        held = mem["gateSince"] is not None and now - mem["gateSince"] >= cfg.hold_ms and bar_ok
         insp = ctx.get("inspection")
         if held and insp and not insp["approved"]:  # the controller found a defect: repaired as WAIT
             return decide(ctx, "WAIT", score, conf, [f"the Final Inspector sent ENTER NOW back: {x}"
@@ -190,7 +215,9 @@ def run(ctx):
                      and r[k]["evidenceFor"]][:2]
             return decide(ctx, "ENTER NOW", score, conf, [r[k]["evidenceFor"][0] for k in supporters
                                                           if r[k]["evidenceFor"]][:4] + board, passed=True)
-        return decide(ctx, "WAIT", score, conf, ["every confirmation is met: it must hold 2 s before ENTER NOW"],
+        return decide(ctx, "WAIT", score, conf, ["confirmations must hold " + str(cfg.hold_ms // 1000) + " s"
+                                               + (" and a new closed M1 candle" if cfg.require_new_m1 else "")
+                                               + " before ENTER NOW"],
                       passed=True)
     blocks = [k for k, x in r.items() if x["hardBlock"] and k != "invalidation"]
     core_o = [k for k in CORE if r[k]["recommendation"] == "AVOID" or r[k]["status"] in ("FAIL", "BLOCK")]

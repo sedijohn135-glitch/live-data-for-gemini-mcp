@@ -106,8 +106,11 @@ def evaluate(rec, snap, cfg, now, staff=None):
         "h1": bool(data["h1"]), "h4": bool(data["h4"]), "d1": bool(data["d1"]), "facts": True})
     data["qc"] = call(quality, data)
     data["consensus"] = call(consensus, data)
-    data["memory"] = {"state": rec["state"], "gateSince": rec.get("gateSince"),
-                      "enterSent": rec.get("enterSent", False), "touchedBefore": rec.get("touch") is not None}
+    # A gap in observations cannot prove persistence, even if the process later recovers.
+    last = rec.get("gateLast")
+    hold_reset = rec.get("gateSince") is not None and (last is None or now < last or now - last > max(15_000, 3 * cfg.interval_ms))
+    data["memory"] = {"state": rec["state"], "gateSince": None if hold_reset else rec.get("gateSince"),
+                      "gateBar": None if hold_reset else rec.get("gateBar"), "enterSent": rec.get("enterSent", False), "touchedBefore": rec.get("touch") is not None}
     data["cfg"] = cfg
     data["final"] = call(final, data)
     data["message"] = msg = call(reporter, data)["text"]
@@ -116,7 +119,9 @@ def evaluate(rec, snap, cfg, now, staff=None):
         data["final"] = call(final, data)
         msg = call(reporter, data)["text"]
     return {"reports": reports, "facts": facts, "qc": data["qc"], "consensus": data["consensus"],
-            "final": data["final"], "message": msg, "inspection": insp}
+            "final": data["final"], "message": msg, "inspection": insp,
+            "latestClosedM1": max((b[0] for b in data["m1"] if b[0] + MIN <= now), default=None),
+            "holdReset": hold_reset}
 
 
 def cancel_message(rec, reason, bid=None, ask=None):

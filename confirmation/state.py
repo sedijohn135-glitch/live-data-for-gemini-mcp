@@ -71,7 +71,7 @@ def new_record(intake_report, now):
     it never reaches live confirmation)."""
     st = intake_report["setup"]
     rec = {"id": st["setupId"], "setup": st, "state": "REGISTERED", "created": now, "updated": now, "touch": None,
-           "decision": None, "score": None, "confidence": None, "gateSince": None, "enterSent": False,
+           "decision": None, "score": None, "confidence": None, "gateSince": None, "gateBar": None, "gateLast": None, "enterSent": False,
            "lastKey": None, "pending": None, "lastSent": 0, "sent": 0, "history": [],
            "intake": {k: intake_report[k] for k in ("status", "warnings", "summary")}}
     move(rec, "WAITING_FOR_ZONE_TOUCH", "SetupIntakeAgent", now, intake_report["summary"])
@@ -162,7 +162,14 @@ def apply(box, rec, ev, now, cfg):
     if rec["state"] != rest:
         rec["updated"] = now
         rec["history"] = (rec["history"] + [[now, to, fin["agentName"], "; ".join(fin["mainReasons"][:2])[:160]]])[-40:]
-    rec["gateSince"] = (rec["gateSince"] or now) if fin["gatesPassed"] else None
+    if fin["gatesPassed"]:
+        # Old persisted records may have a timer but no candle identity. Restart safely.
+        if ev.get("holdReset") or rec.get("gateSince") is None or (cfg.require_new_m1 and rec.get("gateBar") is None):
+            rec["gateSince"] = now
+            rec["gateBar"] = ev.get("latestClosedM1")
+        rec["gateLast"] = now
+    else:
+        rec["gateSince"], rec["gateBar"], rec["gateLast"] = None, None, None
     rec.update(decision=fin["finalDecision"], score=fin["finalScore"], confidence=fin["finalConfidence"])
     if rec["touch"] is not None and fin["finalDecision"] in ("ENTER NOW", "WAIT", "AVOID"):
         rec["board"] = fin["board"]  # the stances the agents are paid on once the market answers

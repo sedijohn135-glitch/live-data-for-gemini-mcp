@@ -177,7 +177,15 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
 
   Agjentët janë rregulla deterministe (jo LLM), çdo pretendim me prova nga qirinjtë live. Te `SPEC` e secilit janë
   prompt-i, roli, inputet e lejuara, veprimet e ndaluara, rregullat e score-it dhe skema JSON e daljes.
-- **Vendos vetëm Final Decision Agent.** ENTER NOW kërkon që këto të vlejnë për 2 sekonda:
+- **Vendos vetëm Final Decision Agent.** ENTER NOW kërkon që kushtet më poshtë, përfshirë pranimin live,
+  të mbeten të vlefshme për **60 sekonda** dhe të jetë mbyllur një M1 i ri pasi nis pritja. Nëse ndonjë kusht
+  dështon ose ndërpriten vlerësimet/feed-i, pritja fillon nga e para. Pa çmim Bid/Ask, ATR M5 ose identitet të qirit M1, pritet; asnjë hyrje nuk
+  nxirret nga vetëm pranimi. Kjo vlen për multi-agent V6 dhe V13, jo për rrugët e tjera të `watch_setup` / V13.
+  V13 zero-float mund të humbasë hyrjen gjatë pritjes; rezultatet nuk janë vërtetuar me backtest.
+  Pranimi: mid-i ka lëvizur në favor nga entry me `min(max(toleranca, 0.5 × ATR M5), 0.35 × risku)` dhe
+  Bid (BUY) / Ask (SELL) ruan distancën `max(toleranca, min(0.25 × ATR, 0.2 × risku))` nga invalidimi.
+  Risku matet nga entry te invalidimi; toleranca është 0.1 për XAUUSD, 0.02 për XAGUSD dhe 0.01% e mid-it
+  (minimumi 0.00001) për simbolet e tjera. Kushtet e tjera janë:
   - score >= 75, ose >= 65 kur Price Action dhe Risk/RR mbështesin bashkë me Structure (ose me CHoCH të konfirmuar +
     Momentum / Liquidity), invalidimi është i pastër dhe konflikti LOW;
   - çdo kusht eksplicit i skenarit V6 (dritarja kohore, sweep/reclaim, MSS + displacement dhe kufiri i IFVG-së) duhet
@@ -240,6 +248,9 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   | `CONFIRMATION_MIN_CONFIDENCE` | `60` | confidence minimale për ENTER NOW |
   | `CONFIRMATION_MIN_CORE_SUPPORTERS` | `2` | minimumi i weighted core votes pro (2–5); Price Action dhe Risk/RR përsëri kërkohen PASS |
   | `CONFIRMATION_MAX_CONFLICT_LEVEL` | `MEDIUM` | `LOW` ose `MEDIUM`; HIGH nuk lejon kurrë ENTER NOW |
+  | `CONFIRMATION_LIVE_ACCEPTANCE` | `true` | `false` çaktivizon vetëm portën e pranimit live |
+  | `CONFIRMATION_REQUIRE_NEW_M1` | `true` | `false` heq kërkesën për një M1 të ri të mbyllur |
+  | `CONFIRMATION_HOLD_MS` | `60000` | kohëzgjatja e kushteve të pandërprera (2000–600000 ms) |
   | `CONFIRMATION_AGENT_INTERVAL_MS` | `1000` | sa shpesh gjykojnë agjentët (250–60000) |
   | `CONFIRMATION_MAX_SETUP_AGE_MINUTES` | `240` | pas kaq minutash pa hyrje: EXPIRED (5–1440) |
 
