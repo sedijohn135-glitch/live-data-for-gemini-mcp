@@ -126,7 +126,7 @@ def announce(box, now, cfg, note=""):
             tps = " · ".join(f"TP{i} {t:.{d}f}" for i, t in enumerate(s["takeProfits"], 1))
             slot = rec["id"].rsplit(":", 1)[1] if ":" in rec["id"] else "V13"
             lines.append(f"{slot} {s['direction']} · zona {s['zoneLow']:.{d}f}–"
-                         f"{s['zoneHigh']:.{d}f} · SL {s['stopLoss']:.{d}f} · {tps}")
+                         f"{s['zoneHigh']:.{d}f} · SL {s['stopLoss']:.{d}f} · {tps} · Setup ID: {rec['id']}")
             rec["announced"] = True
         lines += [note] if note else []
         lines += [f"Ndiqen deri: {stamp(st['timestamp'] + cfg.max_age_min * MIN, day=True)}", "",
@@ -211,8 +211,10 @@ def on_clear(root, symbol, now):
     if not settings().enabled:
         return ""
     box = ensure_state(root)
-    n = sum(_cancel(box, r, "cleared with clear_v6", now) for r in list(box["records"].values())
-            if r["setup"]["pair"] == symbol and not is_v13(r))
+    pending = [r for r in box["records"].values() if r["setup"]["pair"] == symbol and not is_v13(r)
+               and r["state"] not in state.TERMINAL]
+    _drop_pending_for(box, pending)
+    n = sum(_cancel(box, r, "cleared with clear_v6", now) for r in pending)
     unfollow(box, symbol, v13=False)
     return f" Multi-agent confirmation: {n} setup(s) cancelled." if n else ""
 
@@ -222,8 +224,10 @@ def on_clear_v13(root, symbol, now):
     if not settings().enabled:
         return ""
     box = ensure_state(root)
-    n = sum(_cancel(box, r, "cleared with clear_v13", now) for r in list(box["records"].values())
-            if r["setup"]["pair"] == symbol and is_v13(r))
+    pending = [r for r in box["records"].values() if r["setup"]["pair"] == symbol and is_v13(r)
+               and r["state"] not in state.TERMINAL]
+    _drop_pending_for(box, pending)
+    n = sum(_cancel(box, r, "cleared with clear_v13", now) for r in pending)
     unfollow(box, symbol, v13=True)
     return f" Multi-agent confirmation: {n} V13 setup(s) cancelled." if n else ""
 

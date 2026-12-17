@@ -153,6 +153,32 @@ pandryshuar. Në krye ka katër shtesa: të dhënat live, dy skenarë te çdo NO
     arriti TP-në 59.5% (2020–2023) dhe 59.8% (2024–2026), me RR rreth 0.8; kundër trendit 52% / 50%.
   - Pra boti nuk "vërteton institucionet"; jep një hyrje të vonë që kap TP-në më shpesh, sipas zgjedhjes tënde.
 
+## Komandat private në Telegram
+
+Në të njëjtin chat privat të konfiguruar me `TELEGRAM_CHAT_ID` mund të shkruash:
+
+- `/setupet` — ID-të e setup-eve multi-agent të fundit, përfshirë ato vetëm në arkiv.
+- `/anulo V6 XAUUSD` ose `/anulo V13 XAUUSD` — ndalon watch-et **e atij burimi dhe simboli**, jo vetëm
+  një skenar. `V6` dhe `V13` janë të ndara. Komanda nuk prek pozicionet në MT5/cTrader. `clear_v13` ndalon
+  ndjekjen V13 për simbolin, përfshirë një trade të hapur; ndjekja multi-agent e një trade-i tashmë të konfirmuar
+  mund të vazhdojë. Kontrollo përgjigjen e botit për rezultatin.
+- `/eksporto XAUUSD-123456789:A` — dërgon në pjesë tekstin e mesazheve të dorëzuara për **atë Setup ID**;
+  zëvendëso shembullin me ID-në nga `/setupet` ose nga njoftimi. Mund t'i kopjosh dhe t'i dërgosh për analizë.
+- `/ndihme` — përmbledhja e komandave.
+
+Eksporti është një arkiv lokal i mesazheve multi-agent të dorëzuara që mbajnë Setup ID: nuk lexon historikun e
+Telegram-it dhe nuk rikuperon mesazhe para instalimit. Regjistrimi i analizës tani përfshin ID-të; mesazhet pa ID,
+mesazhet e padërguara dhe rrugët e tjera të njoftimit nuk përfshihen. Ruhen deri në 80 mesazhe për secilin nga
+100 setup-et më të fundit; kur mbushet kufiri, më të vjetrat hiqen. Eksporti mund të jetë i paplotë, jo provë e
+plotë e tregut apo e ekzekutimit real. Arkivi ruhet në `DATA_DIR/state.json` si tekst i zakonshëm, prandaj
+mbro qasjen te skedari; për mbijetesë pas redeploy duhet storage/volume **persistent** në Railway.
+
+Komandat pranohen vetëm kur `TELEGRAM_CHAT_ID` është ID numerike pozitive e një **chat-i privat** dhe ID e
+përdoruesit dërgues përputhet me të; nuk pranohen nga grupe. Marrja e komandave përdor Telegram `getUpdates`:
+mos përdor një webhook ose një proces tjetër polling për të njëjtin bot njëkohësisht. Komandat e vjetra në radhë
+injorohen kur funksioni niset për herë të parë; pas kësaj ruhet offset-i. Botit i duhen `TELEGRAM_BOT_TOKEN` dhe
+`TELEGRAM_CHAT_ID` dhe lidhje dalëse me Telegram. Eksportet ndahen vetëm me chat-in e autorizuar.
+
 ## Multi-Agent Confirmation (30 agjentë) mbi skenarët v6 dhe setup-et V13
 `confirmation/` shton një konfirmim të dedikuar te cilësia mbi skenarët e `watch_v6` (`master-v6`) dhe setup-et e
 `watch_v13` (`v13-zero-float-sniper`). **Nuk është bot trading-u:**
