@@ -112,6 +112,11 @@ Si ta përdorësh:
 2. **Gemini:** vendos tekstin e skill-it te udhëzimet e Gem-it. Si konektor përdor lidhjen raw, jo `/mcp/`. Shkruaj
    `xau` ose `btc`.
 
+## Gemini Gem `alpha-hunter` (Alpha Hunter v3)
+`skill/alpha-hunter/SKILL.md` është versioni i përshtatur për Gemini i prompt-it të bashkëngjitur Alpha Hunter v3; `source-prompt.txt` ruan tekstin origjinal, ndërsa `skill/alpha-hunter.zip` është paketa. Prompt-i përshtatet nga screenshots/GPT-4 Vision te qirinjtë live të IC Markets (`get_market_data`) dhe kërkon prova nga qirinj të mbyllur, çmime të mbështetura nga të dhënat, dhe vetëm JSON të vlefshëm. Kur nuk ka setup të vlefshëm kthen `[{"no_setup":true,"reason":"..."}]`. Nuk dërgon alarme dhe nuk vendos urdhra.
+
+Në Gemini krijo një Gem dhe kopjo përmbajtjen e `skill/alpha-hunter/SKILL.md` te **Instructions**. Lidhe Gem-in me **IC Markets Raw Data** nëpërmjet MCP raw endpoint-it ekzistues. Nxitja: `alpha xau` ose `alpha btc`. Kjo skill është veçmas nga `sniper-json`, V11 dhe `master-v6`.
+
 ## Skill-i `sniper-json` (SMC/ICT, dalje JSON)
 `skill/sniper-json` është prompt-i yt "ultra-high-probability sniper setup", me tekstin origjinal të pandryshuar.
 Në krye ka vetëm një bllok të shkurtër që i zëvendëson screenshot-et me të dhënat live:
@@ -173,11 +178,13 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   Agjentët janë rregulla deterministe (jo LLM), çdo pretendim me prova nga qirinjtë live. Te `SPEC` e secilit janë
   prompt-i, roli, inputet e lejuara, veprimet e ndaluara, rregullat e score-it dhe skema JSON e daljes.
 - **Vendos vetëm Final Decision Agent.** ENTER NOW kërkon që këto të vlejnë për 2 sekonda:
-  - score >= 85, ose >= 75 kur Price Action dhe Risk/RR mbështesin bashkë me Structure (ose me CHoCH të konfirmuar +
+  - score >= 75, ose >= 65 kur Price Action dhe Risk/RR mbështesin bashkë me Structure (ose me CHoCH të konfirmuar +
     Momentum / Liquidity), invalidimi është i pastër dhe konflikti LOW;
-  - 3+ nga 5 agjentët kryesorë pro, me Price Action dhe Risk/RR PASS; kundër trendit H4 kërkohet ose reclaim i
+  - çdo kusht eksplicit i skenarit V6 (dritarja kohore, sweep/reclaim, MSS + displacement dhe kufiri i IFVG-së) duhet
+    të provohet nga qirinjtë e mbyllur; FAIL i LTF-së është veto, jo votë që mund të anulohet nga score-i;
+  - të paktën 2 nga 5 agjentët kryesorë pro, me Price Action dhe Risk/RR PASS; kundër trendit H4 kërkohet ose reclaim i
     likuiditetit / stop hunt në favor, ose CHoCH i konfirmuar me mbështetjen e Structure, Momentum ose LTF;
-  - asnjë hard block, të dhëna të mira, konflikt jo HIGH, confidence >= 70 dhe asnjë rrezik i madh (p.sh. model i
+  - asnjë hard block, të dhëna të mira, konflikt jo HIGH, confidence >= 60 dhe asnjë rrezik i madh (p.sh. model i
     fortë i kundërt, kurth likuiditeti, konfirmim i rremë, M15 / M5 / M1 të gjitha kundër);
   - bordi i specialistëve jo kundër (më pak se 3 kundër, ose jo më shumë kundër se pro).
 
@@ -215,7 +222,8 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
     - sa ENTER NOW arritën TP1 para SL-së (win rate) dhe sa R dhanë trade-et e mbyllura;
     - për setup-et e prekura pa hyrje, sa do kishin fituar (të humbura) dhe sa do kishin humbur (të shmangura).
     Regjistri `confirmation.jsonl` rrotullohet pas 50 MB, që një muaj vendimesh të mbetet i plotë.
-- **Ndezja (Railway → Variables):** `CONFIRMATION_SYSTEM_ENABLED=true`. Pa të nuk ndryshon asgjë: v6 dhe V13 dërgojnë
+- **Pse deri tani mund të mos ketë ardhur asgjë:** multi-agent confirmation është e fikur si parazgjedhje (`CONFIRMATION_SYSTEM_ENABLED=false`). Gjithashtu, kjo nuk është detektor autonom që hap sinjale nga tregu: Gemini duhet të analizojë dhe të thërrasë `watch_v6` ose `watch_v13` që setup-i të regjistrohet; më pas sistemi pret prekjen e zonës, kalimin e kontrolleve dhe një vendim përpara mesazhit. `get_confirmation_status` dhe `/health` tregojnë nëse sistemi është ndezur, Telegram-i dhe cTrader-i janë gati, dhe sa setup-e po ndiqen. Nëse statusi thotë OFF, nuk do të ketë konfirmime.
+- **Ndezja (Railway → Variables):** vendos `CONFIRMATION_SYSTEM_ENABLED=true` dhe `CONFIRMATION_MODE=live`, sigurohu që `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` dhe `CTRADER_*` janë plotësuar saktë, pastaj bëj **redeploy/restart** dhe verifiko `get_confirmation_status`. Këto janë ndryshime në Railway Dashboard; repo-ja nuk mund t'i aplikojë vetë. Pa ndezjen, v6 dhe V13 dërgojnë
   mesazhet e veta si më parë. Me `CONFIRMATION_MODE=live`, mesazhet e v6-ës dhe të setup-eve V13 që ndjek fabrika
   heshtin, sepse HYR TANI me një rregull të vetëm do ta anashkalonte vendimin e agjentëve (setup-et dhe trade-t e V13
   që ekzistonin para se t'i marrë fabrika vazhdojnë të njoftojnë normalisht). Me `simulation`, sistemi analizon njësoj,
@@ -225,9 +233,10 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   |---|---|---|
   | `CONFIRMATION_SYSTEM_ENABLED` | `false` | `true` e ndez |
   | `CONFIRMATION_MODE` | `live` | `live` = Telegram, `simulation` = vetëm log |
-  | `CONFIRMATION_ENTER_SCORE` | `85` | score minimal për ENTER NOW (50–100) |
+  | `CONFIRMATION_ENTER_SCORE` | `75` | score minimal për ENTER NOW; me konfluencë kritike mund të jetë 10 pikë më poshtë (50–100) |
   | `CONFIRMATION_WAIT_SCORE` | `60` | nën të, me 2+ agjentë kryesorë kundër: AVOID |
-  | `CONFIRMATION_MIN_CONFIDENCE` | `70` | confidence minimale për ENTER NOW |
+  | `CONFIRMATION_MIN_CONFIDENCE` | `60` | confidence minimale për ENTER NOW |
+  | `CONFIRMATION_MIN_CORE_SUPPORTERS` | `2` | minimumi i weighted core votes pro (2–5); Price Action dhe Risk/RR përsëri kërkohen PASS |
   | `CONFIRMATION_MAX_CONFLICT_LEVEL` | `MEDIUM` | `LOW` ose `MEDIUM`; HIGH nuk lejon kurrë ENTER NOW |
   | `CONFIRMATION_AGENT_INTERVAL_MS` | `1000` | sa shpesh gjykojnë agjentët (250–60000) |
   | `CONFIRMATION_MAX_SETUP_AGE_MINUTES` | `240` | pas kaq minutash pa hyrje: EXPIRED (5–1440) |

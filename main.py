@@ -392,7 +392,8 @@ mcp = MCPServer(
                  "lows, equal highs/lows, open FVGs, session ranges, PDH/PDL, PWH/PWL, sweeps and breaks). They are the "
                  "same candles as the user's IC Markets MT5 charts, so when a skill asks for chart screenshots of these "
                  "two symbols, call get_market_data instead. Use watch_setup and log_no_trade only when the active skill "
-                 "says so (ILOS), and watch_v6 / clear_v6 / get_v6_status only for MULTISNIPER07 v6.0 (master-v6).",
+                 "says so (ILOS), and watch_v6 / clear_v6 / get_v6_status only for MULTISNIPER07 v6.0 (master-v6). "
+                 "get_confirmation_status is read-only diagnostics for the confirmation service.",
 )
 # The same data with no method in it, for an AI that analyses on its own (/raw/<MCP_SECRET>): quotes and candles,
 # no LEVELS, no ICT words, no ILOS tools.
@@ -404,7 +405,8 @@ raw = MCPServer(
                  "the analysis' Scenario A / B and sends Telegram (zone touched, HYR TANI on momentum); watch_v13 / "
                  "clear_v13 / get_v13_status for the V13 Zero Float Sniper: the server fires HYR TANI at the first "
                  "touch of the zone and follows the trade on Telegram (BSL / SSL pre-check, STAGE 2 SWEEP, "
-                 "INVALIDATION, TP / SL). Never places orders.",
+                 "INVALIDATION, TP / SL). get_confirmation_status reports enablement, feed/Telegram readiness and "
+                 "registered setup counts. Never places orders.",
 )
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -1229,12 +1231,23 @@ async def _run_watch_v6(
     b_tp3: Annotated[float, Field(ge=0)] = 0.0,
     b_invalidation: Annotated[float, Field(ge=0)] = 0.0,
     b_name: Annotated[str, Field(max_length=80)] = "",
+    a_not_before: Annotated[str, Field(max_length=40, description="Optional earliest valid entry time, ISO-8601 with NY UTC offset, e.g. 2026-12-17T07:00:00-05:00")]= "",
+    a_not_after: Annotated[str, Field(max_length=40, description="Optional latest valid entry time, ISO-8601 with NY UTC offset")]= "",
+    a_require_mss: Annotated[bool, Field(description="Require closed M1/M5 MSS plus a displacement candle before ENTER NOW")]= False,
+    a_required_sweep: Annotated[float, Field(ge=0, description="Optional exact liquidity level that must be swept and reclaimed after zone touch; 0 disables")]= 0.0,
+    a_required_ifvg_level: Annotated[float, Field(ge=0, description="Optional exact IFVG boundary that must be body-closed beyond after zone touch; 0 disables")]= 0.0,
+    b_not_before: Annotated[str, Field(max_length=40, description="Optional earliest valid entry time, ISO-8601 with NY UTC offset")]= "",
+    b_not_after: Annotated[str, Field(max_length=40, description="Optional latest valid entry time, ISO-8601 with NY UTC offset")]= "",
+    b_require_mss: Annotated[bool, Field(description="Require closed M1/M5 MSS plus a displacement candle before ENTER NOW")]= False,
+    b_required_sweep: Annotated[float, Field(ge=0, description="Optional exact liquidity level that must be swept and reclaimed after zone touch; 0 disables")]= 0.0,
+    b_required_ifvg_level: Annotated[float, Field(ge=0, description="Optional exact IFVG boundary that must be body-closed beyond after zone touch; 0 disables")]= 0.0,
 ) -> str:
     """Only for MULTISNIPER07 v6.0 (master-v6), after a NO TRADE with its Scenario A and B (or a Zero Float entry as
     Scenario A). Exact levels from the analysis, Bid prices; the server never changes them and never places orders.
     It follows price and sends Telegram: ZONA U PREK at the first touch; HYR TANI when, after the touch, an M1 candle
     closes 0.5R beyond the zone (R = entry - SL) within 3 h, before the SL / TP1, with the H4 trend on the trade's
-    side; a notice when the momentum comes against the H4 trend; ANULUA when an M5 candle closes beyond the
+    side; explicit entry windows, required sweep/reclaim levels, MSS/displacement and IFVG close boundaries are
+    enforced when supplied; a notice when the momentum comes against the H4 trend; ANULUA when an M5 candle closes beyond the
     invalidation; and a notice whenever a scenario ends without an entry. Replaces the symbol's scenarios; they wait
     24 h for their touch."""
     name = await resolve_symbol(symbol)
@@ -1242,10 +1255,14 @@ async def _run_watch_v6(
     if not (bid and ask):
         raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
     raw_sc = [("A", dict(side=a_side, zone_low=a_zone_low, zone_high=a_zone_high, entry=a_entry, sl=a_sl,
-                         tps=[a_tp1, a_tp2, a_tp3], invalidation=a_invalidation, name=a_name))]
+                         tps=[a_tp1, a_tp2, a_tp3], invalidation=a_invalidation, name=a_name,
+                         not_before=a_not_before, not_after=a_not_after, require_mss=a_require_mss,
+                         required_sweep=a_required_sweep, required_ifvg_level=a_required_ifvg_level))]
     if b_side:
         raw_sc.append(("B", dict(side=b_side, zone_low=b_zone_low, zone_high=b_zone_high, entry=b_entry, sl=b_sl,
-                                 tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name)))
+                                 tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name,
+                                 not_before=b_not_before, not_after=b_not_after, require_mss=b_require_mss,
+                                 required_sweep=b_required_sweep, required_ifvg_level=b_required_ifvg_level)))
     now = now_ms()
     out = v6.register(state, name, digits, bid, raw_sc, now)
     out += confirmation.on_register(state, name, v6.ensure_state(state)["watches"][name], now)
@@ -1271,10 +1288,41 @@ async def _run_v6_status() -> str:
     return out + ("\n\n" + extra if extra else "")
 
 
+async def _run_confirmation_status() -> str:
+    """Read-only diagnostics: whether live confirmations can run, their Telegram readiness and tracked setup count."""
+    cfg = confirmation.settings()
+    box = confirmation.ensure_state(state)
+    active = sum(r["state"] not in confirmation.state.TERMINAL for r in box["records"].values())
+    feed_ready = ct.ready.is_set()
+    telegram_ready = bool(env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID"))
+    if not cfg.enabled:
+        next_step = "enable CONFIRMATION_SYSTEM_ENABLED=true and CONFIRMATION_MODE=live, then redeploy"
+    elif cfg.mode != "live":
+        next_step = "set CONFIRMATION_MODE=live to deliver messages to Telegram"
+    elif not telegram_ready:
+        next_step = "configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+    elif not feed_ready:
+        next_step = "restore the cTrader connection; confirmations require live market data"
+    elif not active:
+        next_step = "ask Gemini to call watch_v6 or watch_v13 with a valid setup"
+    else:
+        next_step = "setups are being evaluated; check the status tool for verdicts"
+    return "\n".join([
+        f"Confirmation enabled: {cfg.enabled}",
+        f"Mode: {cfg.mode} (live sends Telegram; simulation only logs)",
+        f"cTrader market feed connected: {feed_ready}",
+        f"Telegram credentials configured: {telegram_ready}",
+        f"Active setups registered: {active}",
+        f"Next step: {next_step}",
+        confirmation.status_text(state),
+    ])
+
+
 for _server in (raw, mcp):
     tool(_run_watch_v6, annotations=ALARM, on=_server, name="watch_v6")
     tool(_run_clear_v6, annotations=ALARM, on=_server, name="clear_v6")
     tool(_run_v6_status, annotations=READ, on=_server, name="get_v6_status")
+    tool(_run_confirmation_status, annotations=READ, on=_server, name="get_confirmation_status")
 
 
 LEVELS = list[Annotated[float, Field(gt=0)]]
@@ -1472,13 +1520,27 @@ def build_app(secret):
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request):
+    confirm_health = confirmation.health(state)
+    cfg = confirmation.settings()
+    telegram_ready = bool(env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID"))
+    confirm_health.update(ctrader_connected=ct.ready.is_set(), telegram_configured=telegram_ready)
+    if not cfg.enabled:
+        confirm_health["next_step"] = "set CONFIRMATION_SYSTEM_ENABLED=true and CONFIRMATION_MODE=live, then redeploy"
+    elif not ct.ready.is_set():
+        confirm_health["next_step"] = "restore the cTrader connection; confirmations need live market data"
+    elif cfg.mode == "live" and not telegram_ready:
+        confirm_health["next_step"] = "configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, then redeploy"
+    elif not confirm_health["active"]:
+        confirm_health["next_step"] = "call watch_v6 or watch_v13 to register a setup"
+    else:
+        confirm_health["next_step"] = "evaluating registered setups"
     return JSONResponse({
         "status": "ok",
         "ctrader": "connected" if ct.ready.is_set() else "disconnected",
         "trading": False,
         "v6_watches": len(v6.ensure_state(state)["watches"]),
         "v13_setups": len(old.ensure_state(state, "v13")["setups"]),
-        "confirmation": confirmation.health(state),
+        "confirmation": confirm_health,
     })
 
 

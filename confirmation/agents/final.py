@@ -23,7 +23,7 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "MISSED_MOVE; not touched -> WAIT; price >= 2R beyond the zone live and > 1R on the last close -> "
             "MISSED_MOVE; zone consumed -> AVOID. ENTER NOW needs every gate: data quality OK; no hard block; a proper "
             "touch; price action PASS; structure not against; liquidity PASS / CAUTION; momentum acceptable, not "
-            "against; Risk/RR PASS; 3+ of the 5 core agents supporting; conflict within "
+            "against; Risk/RR PASS; CONFIRMATION_MIN_CORE_SUPPORTERS (default 2) of the 5 core agents supporting; conflict within "
             "CONFIRMATION_MAX_CONFLICT_LEVEL and never HIGH; confidence >= CONFIRMATION_MIN_CONFIDENCE; no major "
             "risk; against the H4 trend only with a confirmed liquidity reclaim, manipulation in favour or confirmed "
             "CHoCH backed by structure / momentum / LTF; no weak evidence; score >= CONFIRMATION_ENTER_SCORE, or >= "
@@ -76,12 +76,13 @@ def confidence(r, qc, cons):
                  - {"LOW": 0, "MEDIUM": 5, "HIGH": 15}[cons["conflictLevel"]])
 
 
-GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "priceAction", "structure", "liquidity", "momentum", "riskReward",
-             "core3of5", "conflict", "confidence", "majorRisks", "h4Trend", "score", "weakEvidence", "board",
-             "alreadySent")
+GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
+             "priceAction", "ltf", "structure", "liquidity", "momentum", "riskReward", "coreSupporters", "conflict", "confidence",
+             "majorRisks",
+             "h4Trend", "score", "weakEvidence", "board", "alreadySent")
 
 
-def gates(r, qc, cons, mem, cfg, conf, score, staff=None):
+def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None):
     """The ENTER NOW gates that fail, as (key, text) (empty = all pass)."""
     zt, pa, ms, lq, mo, rk = (r[k] for k in ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum",
                                              "riskReward"))
@@ -95,34 +96,52 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None):
                    and (mo["recommendation"] == "SUPPORT_ENTRY" or lq["recommendation"] == "SUPPORT_ENTRY")))
     near = (score >= cfg.enter_score - 10 and crit_ok
             and r["invalidation"]["status"] == "PASS" and cons["conflictLevel"] == "LOW" and mem["state"] != "AVOID")
-    h4_ok = (ms["h4Trend"] != "AGAINST" or lq["reclaimConfirmed"]
+    h4_ok = (ms["h4Trend"] != "UNKNOWN" and (
+             ms["h4Trend"] != "AGAINST" or lq["reclaimConfirmed"]
              or r.get("manipulation", {}).get("manipulation") == "IN_FAVOUR"
              or (st_f.get("chochConfirmed") and (
                  ms["recommendation"] == "SUPPORT_ENTRY" or mo["recommendation"] == "SUPPORT_ENTRY"
-                 or r.get("ltf", {}).get("recommendation") == "SUPPORT_ENTRY")))
+                 or r.get("ltf", {}).get("recommendation") == "SUPPORT_ENTRY"))))
     weak = [i for i in qc["issues"] if "weak_evidence" in i and i.split(":")[0] in core_s]
     b_o = [k for k in BOARD if k in r and stance(r[k]) == "AGAINST" and not r[k]["needsMoreData"]]
     b_s = [k for k in BOARD if k in r and stance(r[k]) == "SUPPORT"]
     vote = lambda k: (staff or {}).get(k, {}).get("vote", 1)  # noqa: E731  the sheet: probation 0.5, benched 0
     core_v, bo, bs = (sum(vote(k) for k in x) for x in (core_s, b_o, b_s))
+    st = setup or {}
+    window_ok = ((st.get("notBefore") is None or (now is not None and now >= st["notBefore"]))
+                 and (st.get("notAfter") is None or (now is not None and now <= st["notAfter"])))
+    sweep_ok = (st.get("requiredSweep") is None
+                or bool((lq.get("facts") or {}).get("requiredSweepConfirmed")))
+    mss_ok = (not st.get("requireMss") or (
+        bool(st_f.get("chochConfirmed")) and "displacement" in (r["priceAction"].get("signals") or [])))
+    ifvg_ok = (st.get("requiredIfvgLevel") is None
+               or bool((pa.get("facts") or {}).get("requiredFvgInversionConfirmed")))
     checks = (
         (qc["qualityOk"], f"data quality not OK ({qc['overallDataQuality']}/100"
                           + (f"; {qc['issues'][0]}" if qc["issues"] else "") + ")"),
         (not blocks, "blocked by " + ", ".join(f"{k} ({', '.join(r[k]['riskFlags']) or r[k]['summary']})"
                                               for k in blocks)),
         (zt["touchQuality"] in OK_TOUCH and zt["status"] != "FAIL", f"zone interaction: {zt['summary']}"),
+        (window_ok, "outside the setup's explicit entry time window"),
+        (sweep_ok, "setup's required liquidity level has not been swept and reclaimed after the zone touch"),
+        (mss_ok, "setup requires closed M1/M5 MSS plus a displacement candle; both are not confirmed"),
+        (ifvg_ok, "setup's opposing FVG has not been body-closed beyond its required IFVG boundary"),
         (pa["status"] == "PASS", f"price action not confirmed ({pa['status']} {pa['score']}: {pa['summary']})"),
+        (r.get("ltf", {}).get("status") != "FAIL",
+         f"LTF alignment failed ({r.get('ltf', {}).get('summary', 'not available')})"),
         (ms["structureBias"] != "AGAINST_SETUP" and ms["status"] not in ("FAIL", "BLOCK"),
          f"market structure against the setup ({ms['summary']})"),
         (lq["status"] in ("PASS", "CAUTION"), f"liquidity against the setup ({lq['summary']})"),
         (mo["status"] in ("PASS", "CAUTION") and mo["momentumBias"] != "AGAINST_SETUP",
          f"momentum not acceptable ({mo['summary']})"),
         (rk["status"] == "PASS", f"risk/RR not acceptable ({rk['summary']})"),
-        (core_v >= 3, f"only {core_v:g} of {len(CORE)} core agents support ({', '.join(core_s) or 'none'})"),
+        (core_v >= cfg.min_core_supporters,
+         f"only {core_v:g} of {len(CORE)} weighted core votes support; need {cfg.min_core_supporters} "
+         f"({', '.join(core_s) or 'none'})"),
         (cons["conflictLevel"] in allowed, f"conflict {cons['conflictLevel']} between the agents"),
         (conf >= cfg.min_confidence, f"confidence {conf} below {cfg.min_confidence}"),
         (not cons["majorRisks"], "major risks: " + ", ".join(cons["majorRisks"])),
-        (h4_ok, "against the H4 trend without a liquidity reclaim or confirmed CHoCH"),
+        (h4_ok, "H4 trend is unknown or against the setup without a liquidity reclaim or confirmed CHoCH"),
         (score >= cfg.enter_score or near, f"score {score} below {cfg.enter_score}"
          + (f" (from {cfg.enter_score - 10} only when price action, risk/RR and structure or CHoCH+momentum support, "
             "invalidation is clean and conflict LOW)"
@@ -138,6 +157,9 @@ def run(ctx):
     r, qc, cons, mem, cfg, now = (ctx[k] for k in ("reports", "qc", "consensus", "memory", "cfg", "now"))
     zt, inv, rk = r["zoneTouch"], r["invalidation"], r["riskReward"]
     score, conf = cons["confidenceAdjustedScore"], confidence(r, qc, cons)
+    setup = ctx["setup"]
+    if setup.get("notAfter") is not None and now > setup["notAfter"]:
+        return decide(ctx, "EXPIRED", 0, conf, ["the setup's explicit entry time window ended"])
     if inv["invalidated"] and inv["confidence"] >= 80:
         return decide(ctx, "EXPIRED" if inv["invalidationType"] == "EXPIRED" else "INVALIDATED", 0, conf,
                       [inv["reason"]])
@@ -152,7 +174,7 @@ def run(ctx):
         return decide(ctx, "WAIT", score, conf, [f"possible invalidation, not confirmed: {inv['reason']}"])
     if zt["touchQuality"] == "ZONE_CONSUMED":
         return decide(ctx, "AVOID", score, conf, zt["evidenceAgainst"][:1])
-    found = gates(r, qc, cons, mem, cfg, conf, score, ctx.get("staff"))
+    found = gates(r, qc, cons, mem, cfg, conf, score, ctx.get("staff"), ctx["setup"], now)
     failed, keys = [t for _, t in found], [k for k, _ in found]
     if not failed:
         held = mem["gateSince"] is not None and now - mem["gateSince"] >= HOLD_MS

@@ -44,14 +44,22 @@ def impulse(bars, j, bull=True):
 def run(ctx):
     t, g, m1, m5 = ctx["touch"], ctx["geo"], ctx["m1"], ctx["m5"]
     if not t["touched"]:
-        return not_applicable(SPEC, "zone not touched yet", signals=[])
+        return not_applicable(SPEC, "zone not touched yet", signals=[], facts={"requiredFvgInversionConfirmed": False})
     d = ctx["setup"]["digits"]
+    required_ifvg = ctx["setup"].get("requiredIfvgLevel")
+    ifvg_confirmed = False
+    if required_ifvg is not None:
+        start1 = since(m1, t["visitStart"])
+        start5 = since(m5, t["visitStart"] // (5 * MIN) * (5 * MIN))
+        closes = [b[4] for b in m1[start1:]] + [b[4] for b in m5[start5:]]
+        ifvg_confirmed = any((c > float(required_ifvg) if g.s > 0 else c < float(required_ifvg)) for c in closes)
     k0, j0 = since(m1, t["visitStart"]), since(m5, t["visitStart"] // (5 * MIN) * (5 * MIN))
     post, post5 = range(k0, len(m1)), range(j0, len(m5))
     if not post:
         return report(SPEC, "CAUTION", 45, 40, needs_more_data=True, recommendation="WAIT",
                       evidence_against=["no closed M1 candle since the touch yet"],
-                      summary="waiting for the first closed candle after the touch", signals=[])
+                      summary="waiting for the first closed candle after the touch", signals=[],
+                      facts={"requiredFvgInversionConfirmed": ifvg_confirmed})
     pos, neg, signals = {}, [], []
 
     def best(name, points, text):
@@ -113,4 +121,4 @@ def run(ctx):
                   summary=(", ".join(signals) or "no reaction yet") + f" ({len(post)} M1 since the touch)"
                   + (f"; against: {', '.join(f for f, _ in neg)}" if neg else ""),
                   recommendation="SUPPORT_ENTRY" if status == "PASS" else "WAIT" if score >= 35 else "AVOID",
-                  signals=signals)
+                  signals=signals, facts={"requiredFvgInversionConfirmed": ifvg_confirmed})

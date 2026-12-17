@@ -34,8 +34,11 @@ DANGER = ("STRUCTURE_BREAK", "DISPLACEMENT_AGAINST", "PROFIT_FADING", "ZONE_LOST
 
 
 def run(ctx):
-    g, tr, m5, st = ctx["geo"], ctx["trade"], ctx["m5"], ctx["setup"]
+    g, tr, raw_m5, st = ctx["geo"], ctx["trade"], ctx["m5"], ctx["setup"]
     d, s = st["digits"], g.s
+    # Mirror OHLC into BUY terms once; structure, candle direction and zone checks then share one consistent scale.
+    m5 = [(b[0], b[1] * s, (b[2] if s > 0 else b[3]) * s, (b[3] if s > 0 else b[2]) * s,
+           b[4] * s, *b[5:]) for b in raw_m5]
     px = lambda x: fmt(g.px(x), d)  # noqa: E731
     e, stop, hit = tr["entry"]["px"] * s, tr["stop"] * s, tr["hit"]
     risk = abs(tr["entry"]["px"] - tr["entry"]["sl"])
@@ -50,15 +53,17 @@ def run(ctx):
     progress = round(100 * (best - leg0) / (nxt - leg0)) if nxt is not None and nxt > leg0 else 100
     sig, ok = [], []
     if len(post) >= 5:
-        lows = [i for i in swings(post)[1]]
+        _, lows = swings(post)
+        swing_name, break_word = ("higher low", "below") if s > 0 else ("lower high", "above")
         if lows:
-            hl = post[lows[-1]][3]
-            x = next((b for b in post[lows[-1] + 3:] if b[4] < hl), None)
-            if x:
-                sig.append(("STRUCTURE_BREAK", f"M5 {hm(x[0])} closed {px(x[4])} below the last higher low {px(hl)} "
-                                               "(structure turned against the trade)"))
+            pivot = post[lows[-1]]
+            level = pivot[3]
+            broken = next((b for b in post[lows[-1] + 3:] if b[4] < level), None)
+            if broken:
+                sig.append(("STRUCTURE_BREAK", f"M5 {hm(broken[0])} closed {break_word} {px(level)} "
+                                               f"(the last {swing_name}; structure turned against the trade)"))
             else:
-                ok.append(f"higher low {px(hl)} holds")
+                ok.append(f"{swing_name} {px(level)} holds")
     j0 = len(m5) - len(post)
     for j in range(max(j0, len(m5) - 3, 10), len(m5)):
         b = m5[j]

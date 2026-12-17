@@ -12,9 +12,10 @@ log = logging.getLogger("confirmation")
 class Config:
     enabled: bool = False
     mode: str = "live"            # live: Telegram · simulation: the same analysis, messages only logged
-    enter_score: int = 85
+    enter_score: int = 75
     wait_score: int = 60
-    min_confidence: int = 70
+    min_confidence: int = 60
+    min_core_supporters: int = 2
     max_conflict: str = "MEDIUM"  # LOW | MEDIUM: the most conflict an ENTER NOW tolerates (HIGH never)
     interval_ms: int = 1000
     max_age_min: int = 240
@@ -69,7 +70,7 @@ def settings():
     if mode not in ("live", "simulation"):
         log.warning("CONFIRMATION_MODE=%r unknown: using simulation (no Telegram)", mode)
         mode = "simulation"
-    enter = _int("CONFIRMATION_ENTER_SCORE", 85, 50, 100)
+    enter = _int("CONFIRMATION_ENTER_SCORE", 75, 50, 100)
     wait = _int("CONFIRMATION_WAIT_SCORE", 60, 0, 100)
     if wait >= enter:
         log.warning("CONFIRMATION_WAIT_SCORE %s >= ENTER %s: using %s", wait, enter, enter - 10)
@@ -79,7 +80,8 @@ def settings():
         log.warning("CONFIRMATION_MAX_CONFLICT_LEVEL=%r: HIGH conflict never allows ENTER NOW, using MEDIUM", conflict)
         conflict = "MEDIUM"
     return Config(enabled=_get("CONFIRMATION_SYSTEM_ENABLED").lower() in ("1", "true", "yes", "on"), mode=mode,
-                  enter_score=enter, wait_score=wait, min_confidence=_int("CONFIRMATION_MIN_CONFIDENCE", 70, 0, 100),
+                  enter_score=enter, wait_score=wait, min_confidence=_int("CONFIRMATION_MIN_CONFIDENCE", 60, 0, 100),
+                  min_core_supporters=_int("CONFIRMATION_MIN_CORE_SUPPORTERS", 2, 2, 5),
                   max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
                   max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),
                   money_per_r=_float("CONFIRMATION_MONEY_PER_R"), monthly_costs=_float("CONFIRMATION_MONTHLY_COSTS"),

@@ -14,11 +14,12 @@ decision agrees with every agent's report (no hard block, no severe risk flag, e
 the live quote still allows the entry right now (the SL not touched, TP1 not reached, price not run away from the
 zone, the data fresh). A defect sends the product back for repair with the reason; when nothing needs repair you
 approve it and it is sent. You never decide the entry and you never write the message yourself.""",
-    inputs=("setup", "final", "message", "reports", "bid", "ask", "dataAgeMs"),
+    inputs=("setup", "final", "message", "reports", "bid", "ask", "dataAgeMs", "cfg", "now"),
     forbidden=NEVER + ("write or change the message", "approve a product with a defect"),
     scoring="ENTER NOW is approved only when all hold: the message has 'Final score', 'Why confirmed', a ✅ reason, "
             "'Risks', a ⚠️ note, 'SL: ', 'TP: ' and 'MANUAL MT5 ENTRY ONLY'; final score > 0 with reasons and risk "
-            "notes; no report with a hard block (but intake) or a severe flag; 3+ core agents support; the live price "
+            "notes; no report with a hard block (but intake) or a severe flag; at least CONFIRMATION_MIN_CORE_SUPPORTERS "
+            "core agents support; the live price "
             "beyond the SL, before TP1 and within 1R of the zone's near edge; closed M1 data under 3 min old. Any "
             "other decision: its message must name the setup and end with 'Final status:'. A defect: FAIL (WAIT), the "
             "Final Decision Agent repairs it; none: PASS (approved).",
@@ -30,6 +31,7 @@ LINES = ("Final score: ", "Why confirmed:", "✅ ", "Risks:", "⚠️ ", "SL: ",
 
 def run(ctx):
     st, fin, msg, r = ctx["setup"], ctx["final"], ctx["message"], ctx["reports"]
+    cfg = ctx["cfg"]
     dec, d, defects = fin["finalDecision"], st["digits"], []
     checks = [("Setup ID: " + st["setupId"]) in msg, "Final status: " in msg]
     defects += [x for ok, x in zip(checks, ("the message does not name the setup", "the message has no final status"))
@@ -45,8 +47,22 @@ def run(ctx):
         if blocks or severe:
             defects.append("the decision disagrees with the reports: " + ", ".join(blocks + severe))
         support = [k for k in CORE if r[k]["recommendation"] == "SUPPORT_ENTRY"]
-        if len(support) < 3:
-            defects.append(f"only {len(support)} core agents support")
+        if len(support) < cfg.min_core_supporters:
+            defects.append(f"only {len(support)} core agents support; need {cfg.min_core_supporters}")
+        if r.get("ltf", {}).get("status") == "FAIL":
+            defects.append("LTF alignment failed: the specialist timing veto is not satisfied")
+        if st.get("notBefore") is not None and ctx["now"] < st["notBefore"]:
+            defects.append("the setup's earliest entry time has not arrived")
+        if st.get("notAfter") is not None and ctx["now"] > st["notAfter"]:
+            defects.append("the setup's entry time window ended")
+        if st.get("requiredSweep") is not None and not (r.get("liquidity", {}).get("facts") or {}).get("requiredSweepConfirmed"):
+            defects.append("the setup's required liquidity sweep and reclaim are not confirmed")
+        if st.get("requireMss") and not ((r.get("marketStructure", {}).get("facts") or {}).get("chochConfirmed")
+                and "displacement" in (r.get("priceAction", {}).get("signals") or [])):
+            defects.append("the setup requires closed M1/M5 MSS plus displacement")
+        if st.get("requiredIfvgLevel") is not None and not (r.get("priceAction", {}).get("facts") or {}).get(
+                "requiredFvgInversionConfirmed"):
+            defects.append("the setup's opposing FVG has not been body-closed beyond the required IFVG boundary")
         if bid is None:
             defects.append("no live quote to check the entry against")
         else:

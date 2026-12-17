@@ -477,12 +477,20 @@ async def check_http():
     while not server.started:
         await asyncio.sleep(0.05)
     try:
+        def read_health():
+            with urllib.request.urlopen("http://127.0.0.1:8765/health", timeout=5) as response:
+                return json.loads(response.read())
+
+        health = await asyncio.to_thread(read_health)
+        assert health["trading"] is False
+        assert {"enabled", "mode", "ctrader_connected", "telegram_configured", "next_step"} <= \
+            health["confirmation"].keys(), health
         async with Client(f"http://127.0.0.1:8765{path}") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == {"get_prices", "get_market_data", "watch_setup", "log_no_trade", "watch_v6", "clear_v6",
-                                  "get_v6_status"}
+                                  "get_v6_status", "get_confirmation_status"}
             assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data",
-                                                                                   "get_v6_status"}
+                                                                                   "get_v6_status", "get_confirmation_status"}
             assert tools["get_market_data"].input_schema["properties"]["symbol"]["enum"] == ["XAUUSD", "BTCUSD"]
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
             assert "## M15 — 3 candles" in result.content[0].text
@@ -498,9 +506,10 @@ async def check_http():
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == {"get_prices", "get_market_data", "get_v11_data", "set_alarms", "watch_v6", "clear_v6",
-                                  "get_v6_status", "watch_v13", "clear_v13", "get_v13_status"}
+                                  "get_v6_status", "get_confirmation_status", "watch_v13", "clear_v13", "get_v13_status"}
             assert all(tools[n].annotations.read_only_hint for n in ("get_prices", "get_market_data", "get_v11_data",
-                                                                     "get_v6_status", "get_v13_status"))
+                                                                     "get_v6_status", "get_confirmation_status",
+                                                                     "get_v13_status"))
             assert tools["watch_v13"].annotations.read_only_hint is False
             v13_args = tools["watch_v13"].input_schema["properties"]  # Zero Float only: no model_type
             assert v13_args["side"]["enum"] == ["LONG", "SHORT"] and "model_type" not in v13_args, v13_args
@@ -555,7 +564,7 @@ async def check_http():
             assert "XAUUSD" not in main.state["v11_alarms"]
             # v6: the analysis' Scenario A / B, followed by the server (Bid 2650.12)
             a = {"a_side": "LONG", "a_zone_low": 2630, "a_zone_high": 2640, "a_entry": 2635, "a_sl": 2620,
-                 "a_tp1": 2670, "a_tp2": 2700}
+                 "a_tp1": 2670, "a_tp2": 2700, "a_required_ifvg_level": 2645}
             b = {"b_side": "SHORT", "b_zone_low": 2660, "b_zone_high": 2668, "b_entry": 2664, "b_sl": 2675,
                  "b_tp1": 2640}
             bad = await client.call_tool("watch_v6", {"symbol": "XAUUSD", **a, "a_sl": 2636})
@@ -565,9 +574,23 @@ async def check_http():
             text = (await client.call_tool("watch_v6", {"symbol": "xauusd", **a, **b})).content[0].text
             assert text.startswith("XAUUSD: 2 scenario(s) watched until ") and \
                 "- A LONG zone 2630.00-2640.00: waiting; HYR TANI on an M1 close above 2647.50" in text and \
-                "- B SHORT zone 2660.00-2668.00: waiting; HYR TANI on an M1 close below 2654.50" in text, text
+                "- B SHORT zone 2660.00-2668.00: waiting; HYR TANI on an M1 close below 2654.50" in text and \
+                "IFVG close beyond 2645.00 required" in text, text
             status = (await client.call_tool("get_v6_status", {})).content[0].text
             assert "A LONG zone 2630.00-2640.00" in status, status
+            old_confirmation_flag = os.environ.get("CONFIRMATION_SYSTEM_ENABLED")
+            os.environ["CONFIRMATION_SYSTEM_ENABLED"] = "false"
+            main.confirmation.config.settings.cache_clear()
+            try:
+                diagnostic = (await client.call_tool("get_confirmation_status", {})).content[0].text
+                assert "Confirmation enabled: False" in diagnostic and "Active setups registered: 0" in diagnostic
+                assert "CONFIRMATION_SYSTEM_ENABLED=true" in diagnostic and "Telegram credentials configured:" in diagnostic
+            finally:
+                if old_confirmation_flag is None:
+                    os.environ.pop("CONFIRMATION_SYSTEM_ENABLED", None)
+                else:
+                    os.environ["CONFIRMATION_SYSTEM_ENABLED"] = old_confirmation_flag
+                main.confirmation.config.settings.cache_clear()
             text = (await client.call_tool("clear_v6", {"symbol": "XAUUSD"})).content[0].text
             assert text == "XAUUSD: v6 scenarios cleared." and not main.state["v6"]["watches"], text
             # V13 Zero Float: the analysis' levels, fired at the first touch of the zone (Bid 2650.12)

@@ -11,10 +11,12 @@ changes them and never places an order. It only follows price:
   a notice, not HYR TANI. Candle patterns (engulfing, big wicks, SMT, QM, MSS) added nothing beyond the price move.
 - ANULUA: a closed M5 candle beyond the invalidation, or the SL, before the entry.
 - An end notice whenever a scenario ends without an entry: TP1 first, no momentum within 3 h, or expired.
-No trading hours anywhere.
+No default trading-hours filter: if the V6 scenario explicitly supplies a time window, it is enforced.
 """
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+
+from core import atr, displacement, swings
 
 MIN = 60_000
 HOUR = 3_600_000
@@ -43,7 +45,20 @@ def stamp(ms, day=False):
     return f"{d}{t.astimezone(TIRANA):%H:%M} Tiranë / {t.astimezone(NY):%H:%M} NY"
 
 
-def scenario(slot, side, zone_low, zone_high, entry, sl, tps, invalidation, name, bid, digits):
+def _window_ms(value, slot, label):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"Scenario {slot}: {label} must be ISO-8601 with a UTC offset, e.g. 2026-12-17T07:00:00-05:00") from e
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"Scenario {slot}: {label} must include a UTC offset")
+    return int(parsed.timestamp() * 1000)
+
+
+def scenario(slot, side, zone_low, zone_high, entry, sl, tps, invalidation, name, bid, digits,
+             not_before="", not_after="", require_mss=False, required_sweep=0.0, required_ifvg_level=0.0):
     """A checked scenario, or ValueError saying what to correct."""
     side = side.upper()
     if side not in ("LONG", "SHORT"):
@@ -65,11 +80,57 @@ def scenario(slot, side, zone_low, zone_high, entry, sl, tps, invalidation, name
         raise ValueError(f"Scenario {slot}: the invalidation must be on the SL side of the entry")
     if bid and (bid - inv) * s <= 0:
         raise ValueError(f"Scenario {slot}: Bid {bid:.{digits}f} is already beyond the invalidation {inv:.{digits}f}")
+    before_ms, after_ms = _window_ms(not_before, slot, "not_before"), _window_ms(not_after, slot, "not_after")
+    if required_sweep and required_sweep <= 0:
+        raise ValueError(f"Scenario {slot}: required_sweep must be a positive price or 0")
+    if required_ifvg_level and required_ifvg_level <= 0:
+        raise ValueError(f"Scenario {slot}: required_ifvg_level must be a positive price or 0")
+    if before_ms is not None and after_ms is not None and before_ms >= after_ms:
+        raise ValueError(f"Scenario {slot}: not_after must be later than not_before")
     edge = zone_high if s > 0 else zone_low
     return {"slot": slot, "side": side, "name": (name or "").strip()[:80], "zone": [zone_low, zone_high],
-            "entry": entry, "sl": sl, "tps": tps, "inv": inv,
+            "entry": entry, "sl": sl, "tps": tps, "inv": inv, "not_before": before_ms, "not_after": after_ms,
+            "require_mss": bool(require_mss), "required_sweep": required_sweep or None,
+            "required_ifvg_level": required_ifvg_level or None, "ifvg_confirmed": False,
+            "sweep_breached": False, "sweep_confirmed": False, "mss_confirmed": False,
+            "confirm_m1": [], "confirm_m5": [],
             "trigger": round(edge + s * MOMENTUM_R * abs(entry - sl), digits),
             "status": "waiting", "touch_t": None, "touch_px": None, "trend": None}
+
+
+def _append_closed(history, new, limit):
+    seen = {b[0] for b in history}
+    history.extend(b for b in new if b[0] not in seen)
+    history.sort(key=lambda b: b[0])
+    del history[:-limit]
+
+
+def _mss_displacement(sc, m1, m5):
+    """A post-touch, closed swing break in the setup direction plus a directional displacement candle."""
+    s = 1 if sc["side"] == "LONG" else -1
+    mss = False
+    for bars in (m1, m5):
+        highs, lows = swings(bars, 2)
+        pivots = highs if s > 0 else lows
+        for i in pivots:
+            level = bars[i][2] if s > 0 else bars[i][3]
+            if any((b[4] - level) * s > 0 for b in bars[i + 3:]):
+                mss = True
+                break
+        if mss:
+            break
+    displaced = False
+    for bars in (m1, m5):
+        for j in range(10, len(bars)):
+            b = bars[j]
+            span = b[2] - b[3]
+            if span > 0 and (b[4] - b[1]) * s > 0 and abs(b[4] - b[1]) >= 0.6 * span \
+                    and displacement(bars, j) >= 1.8:
+                displaced = True
+                break
+        if displaced:
+            break
+    return mss and displaced
 
 
 def advance(sc, m1, m5, bid, now, created, until):
@@ -82,12 +143,16 @@ def advance(sc, m1, m5, bid, now, created, until):
         if b[0] >= created and (b[4] - sc["inv"]) * s < 0:
             sc["status"], sc["end_px"] = "cancelled", b[4]
             return "cancelled"
+    if sc["status"] in ACTIVE and sc.get("not_after") is not None and now > sc["not_after"]:
+        sc["status"] = "expired"
+        return "expired"
+    eligible_from = max(created, sc.get("not_before") or created)
     out = None
     if sc["status"] == "waiting":
-        hit = next((b for b in m1 if b[0] >= created and ((b[3] if s > 0 else b[2]) - near) * s <= 0), None)
+        hit = next((b for b in m1 if b[0] >= eligible_from and ((b[3] if s > 0 else b[2]) - near) * s <= 0), None)
         if hit:
             sc["touch_t"], sc["touch_px"] = hit[0], hit[3] if s > 0 else hit[2]
-        elif bid and (bid - near) * s <= 0:
+        elif now >= eligible_from and bid and (bid - near) * s <= 0:
             sc["touch_t"], sc["touch_px"] = now // MIN * MIN, bid
         elif now >= until:
             sc["status"] = "expired"
@@ -95,8 +160,28 @@ def advance(sc, m1, m5, bid, now, created, until):
         else:
             return None
         sc["status"], out = "touched", "touched"
+    if sc["status"] == "touched":
+        confirm_m1 = [b for b in m1 if b[0] >= max(sc["touch_t"], eligible_from)]
+        confirm_m5 = [b for b in m5 if b[0] >= max(sc["touch_t"], eligible_from)]
+        _append_closed(sc["confirm_m1"], confirm_m1, MOMENTUM_WINDOW // MIN + 5)
+        _append_closed(sc["confirm_m5"], confirm_m5, MOMENTUM_WINDOW // (5 * MIN) + 5)
+        if sc.get("required_sweep") is not None and not sc.get("sweep_confirmed"):
+            breached = False
+            for candle in sc["confirm_m1"]:
+                if not breached:
+                    breached = candle[3] < sc["required_sweep"] if s > 0 else candle[2] > sc["required_sweep"]
+                elif candle[4] > sc["required_sweep"] if s > 0 else candle[4] < sc["required_sweep"]:
+                    sc["sweep_confirmed"] = True
+                    break
+            sc["sweep_breached"] = breached
+        if sc.get("require_mss") and not sc.get("mss_confirmed"):
+            sc["mss_confirmed"] = _mss_displacement(sc, sc["confirm_m1"], sc["confirm_m5"])
+        if sc.get("required_ifvg_level") is not None and not sc.get("ifvg_confirmed"):
+            post_bars = sc["confirm_m1"] + sc["confirm_m5"]
+            sc["ifvg_confirmed"] = any((b[4] > sc["required_ifvg_level"] if s > 0
+                                         else b[4] < sc["required_ifvg_level"]) for b in post_bars)
     for b in m1:                                         # after the touch, oldest first
-        if b[0] < sc["touch_t"]:
+        if b[0] < max(sc["touch_t"], eligible_from):
             continue
         if b[0] - sc["touch_t"] >= MOMENTUM_WINDOW:
             break
@@ -106,7 +191,10 @@ def advance(sc, m1, m5, bid, now, created, until):
         if ((b[2] if s > 0 else b[3]) - sc["tps"][0]) * s >= 0:
             sc["status"] = "tp1_first"
             return "tp1_first"
-        if (b[4] - sc["trigger"]) * s >= 0:
+        constraints_ok = ((sc.get("required_sweep") is None or sc.get("sweep_confirmed"))
+                          and (not sc.get("require_mss") or sc.get("mss_confirmed"))
+                          and (sc.get("required_ifvg_level") is None or sc.get("ifvg_confirmed")))
+        if (b[4] - sc["trigger"]) * s >= 0 and constraints_ok:
             sc["status"], sc["entry_px"], sc["entry_t"] = "entered", b[4], b[0] + MIN
             return "entered"
     if sc["status"] == "touched" and now - sc["touch_t"] >= MOMENTUM_WINDOW + MIN:
@@ -123,9 +211,17 @@ def text(symbol, sc, event, digits, now):
            " · ".join(f"TP{i} {f(t)}" for i, t in enumerate(sc["tps"], 1))
     if event == "touched":
         word = "mbi" if sc["side"] == "LONG" else "nën"
+        gates = []
+        if sc.get("required_sweep") is not None:
+            gates.append(f"sweep + reclaim i mbyllur i {f(sc['required_sweep'])}")
+        if sc.get("require_mss"):
+            gates.append("MSS M1/M5 i mbyllur + displacement")
+        if sc.get("required_ifvg_level") is not None:
+            gates.append(f"close përtej IFVG {f(sc['required_ifvg_level'])}")
+        extra = f"; kërkohet edhe {' dhe '.join(gates)}" if gates else ""
         return "\n".join([f"🟡 {head}", f"ZONA U PREK {f(lo)}–{f(hi)} (te {f(sc['touch_px'])}) · {stamp(sc['touch_t'])}",
                           f"Pritet momentumi: HYR TANI vjen kur një qiri M1 mbyllet {word} {f(sc['trigger'])} "
-                          "(+0.5R jashtë zonës) brenda 3 orëve, në drejtim të trendit H4.", plan])
+                          f"(+0.5R jashtë zonës) brenda 3 orëve, në drejtim të trendit H4{extra}.", plan])
     if event in ("entered", "against_trend"):
         px, sl = sc["entry_px"], sc["sl"]
         rr = " · ".join(f"TP{i} {f(t)} (RR 1:{abs(t - px) / abs(px - sl):.1f})" for i, t in enumerate(sc["tps"], 1))
@@ -160,9 +256,16 @@ def summary(symbol, w):
     lines = [f"{symbol}: {len(w['scenarios'])} scenario(s) watched until {stamp(w['until'], day=True)}:"]
     for sc in w["scenarios"]:
         word = "above" if sc["side"] == "LONG" else "below"
+        window = ((f"; entry window {stamp(sc['not_before'])}" if sc.get("not_before") else "")
+                  + (f" to {stamp(sc['not_after'])}" if sc.get("not_after") else ""))
+        requirements = "; closed M1/M5 MSS + displacement required" if sc.get("require_mss") else ""
+        if sc.get("required_sweep") is not None:
+            requirements += f"; sweep + reclaim {f(sc['required_sweep'])} required"
+        if sc.get("required_ifvg_level") is not None:
+            requirements += f"; IFVG close beyond {f(sc['required_ifvg_level'])} required"
         lines.append(f"- {sc['slot']} {sc['side']} zone {f(sc['zone'][0])}-{f(sc['zone'][1])}: {sc['status']}"
                      + (f" (touched {stamp(sc['touch_t'])})" if sc["touch_t"] else "")
-                     + f"; HYR TANI on an M1 close {word} {f(sc['trigger'])} with the H4 trend; "
+                     + f"; HYR TANI on an M1 close {word} {f(sc['trigger'])} with the H4 trend{window}{requirements}; "
                        f"SL {f(sc['sl'])}, TP1 {f(sc['tps'][0])}")
     return "\n".join(lines)
 
