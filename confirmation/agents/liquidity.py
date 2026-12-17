@@ -52,12 +52,30 @@ def pools(m1, m5, g, cut):
     return out
 
 
+def required_sweep_confirmed(m1, start, target, direction):
+    """A closed candle wicks through the exact level after the touch; a later close reclaims it."""
+    swept = next((j for j in range(start, len(m1))
+                  if (m1[j][3] < target if direction == "BUY" else m1[j][2] > target)), None)
+    if swept is None:
+        return False
+    return any((b[4] > target if direction == "BUY" else b[4] < target) for b in m1[swept + 1:])
+
+
 def run(ctx):
-    t, g, m1, m5 = ctx["touch"], ctx["geo"], ctx["m1"], ctx["m5"]
+    t, g, m1, m5, setup = ctx["touch"], ctx["geo"], ctx["m1"], ctx["m5"], ctx["setup"]
     if not t["touched"]:
         return not_applicable(SPEC, "zone not touched yet", liquidityEventDetected=False, sweepQuality="NONE",
-                              reclaimConfirmed=False, sweptLevel=None, pools=0, facts={})
-    d, cut = ctx["setup"]["digits"], t["visitStart"] - 15 * MIN
+                              reclaimConfirmed=False, sweptLevel=None, pools=0,
+                              facts={"requiredSweepConfirmed": False})
+    d, cut = setup["digits"], t["visitStart"] - 15 * MIN
+    required = setup.get("requiredSweep")
+    required_ok = False
+    if required is not None:
+        # Exact price means a wick through the named level, then a later closed M1 candle reclaiming it.
+        # Mirror the conditions for SELL; never infer a short-side sweep from lows below a negative transformed price.
+        target = float(required)
+        start = since(m1, t["visitStart"])
+        required_ok = required_sweep_confirmed(m1, start, target, "BUY" if g.s > 0 else "SELL")
     found = pools(m1, m5, g, cut)
     pool_facts = [{"price": g.px(lv), "tf": tf, "members": n} for lv, tf, n in found]
     i0, k0 = since(m1, cut), since(m1, t["visitStart"])
@@ -67,7 +85,8 @@ def run(ctx):
                       recommendation="NO_OPINION", liquidityEventDetected=False, sweepQuality="NONE",
                       reclaimConfirmed=False, sweptLevel=None, pools=0,
                       facts={"pools": [], "swept": False, "sweptLevel": None, "sweepTime": None, "sweepExtreme": None,
-                             "reclaimed": False, "reclaimTime": None, "sweepQuality": "NONE"})
+                             "reclaimed": False, "reclaimTime": None, "sweepQuality": "NONE",
+                             "requiredSweepConfirmed": required_ok})
     low = min((b[3] for b in m1[i0:]), default=None)
     swept = [p for p in found if low is not None and low < p[0]]
     rest = [p for p in found if low is None or low >= p[0]]
@@ -124,4 +143,4 @@ def run(ctx):
                   sweptLevel=g.px(level), pools=len(found),
                   facts={"pools": pool_facts, "swept": bool(swept), "sweptLevel": g.px(level), "sweepTime": sweep_t,
                          "sweepExtreme": sweep_ext, "reclaimed": reclaimed, "reclaimTime": reclaim_t,
-                         "sweepQuality": quality})
+                         "sweepQuality": quality, "requiredSweepConfirmed": required_ok})

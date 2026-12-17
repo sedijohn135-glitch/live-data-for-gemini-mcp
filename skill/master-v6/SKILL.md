@@ -124,6 +124,7 @@ Before printing a Format B card (NO TRADE), call `watch_v6` once on the connecto
 - Scenario 🅰️: `a_side`, `a_zone_low` and `a_zone_high` (the Zona Reale), `a_entry`, `a_sl`, `a_tp1`, `a_tp2`, `a_tp3`
   (0 when there is none), `a_invalidation` (the Invalid level; 0 = the SL), `a_name`.
 - Scenario 🅱️: the same with `b_`; `b_side = ""` only when that side has no valid zone.
+- **Preserve explicit trigger constraints from each scenario card.** If the plan specifies a valid time window, pass both `a_not_before` / `a_not_after` (and `b_...` for B) in ISO-8601 with the New York UTC offset, e.g. `2026-12-17T07:00:00-05:00` and `2026-12-17T10:10:00-05:00`. If it explicitly requires M1/M5 MSS with displacement, set `a_require_mss=true`. If it explicitly requires a liquidity sweep and reclaim of a named price, pass that exact level as `a_required_sweep` (the analogous `b_` parameters apply to B). If it identifies an opposing FVG that must invert, pass the exact body-close boundary as `a_required_ifvg_level`: above the boundary for LONG, below it for SHORT. Do not invent a time window, sweep level, FVG boundary, or trigger. The server will wait until the time window, and will not confirm before the required sweep/reclaim, closed MSS+displacement, or IFVG boundary close.
 - Before printing a Format A card (TRADE), call `clear_v6(symbol)`: there is nothing left to wait for.
 - If `watch_v6` returns an error, correct the level it names from the candles and call it again.
 - Never mention these calls in the card (rule 11).

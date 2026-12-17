@@ -104,6 +104,9 @@ def run(ctx):
     setup = {"setupId": str(raw["setupId"]), "source": raw.get("source") or "MASTER_V6", "pair": str(raw["pair"]),
              "symbol": symbol, "direction": side, "zoneLow": lo, "zoneHigh": hi, "entry": entry, "stopLoss": sl,
              "takeProfits": tps, "invalidation": inv, "momentumTrigger": num.get("momentumTrigger"),
+             "notBefore": raw.get("notBefore"), "notAfter": raw.get("notAfter"),
+             "requireMss": bool(raw.get("requireMss", False)), "requiredSweep": raw.get("requiredSweep"),
+             "requiredIfvgLevel": raw.get("requiredIfvgLevel"),
              "timestamp": int(raw["timestamp"]), "timeframe": raw.get("timeframe") or "", "name": raw.get("name") or "",
              "digits": int(raw.get("digits") or 2)}
     return report(SPEC, "CAUTION" if warnings else "PASS", 100 - 10 * len(warnings), 100,

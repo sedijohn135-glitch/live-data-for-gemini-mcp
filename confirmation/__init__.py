@@ -42,6 +42,8 @@ def from_v6(symbol, watch, sc):
     return {"setupId": f"{watch['id']}:{sc['slot']}", "source": "MASTER_V6", "pair": symbol, "direction": sc["side"],
             "zoneLow": sc["zone"][0], "zoneHigh": sc["zone"][1], "entry": sc["entry"], "stopLoss": sc["sl"],
             "takeProfits": list(sc["tps"]), "invalidation": sc["inv"], "momentumTrigger": sc["trigger"],
+            "notBefore": sc.get("not_before"), "notAfter": sc.get("not_after"), "requireMss": sc.get("require_mss", False),
+            "requiredSweep": sc.get("required_sweep"), "requiredIfvgLevel": sc.get("required_ifvg_level"),
             "timestamp": watch["created"], "timeframe": "H1", "digits": watch["digits"], "name": sc.get("name", "")}
 
 
@@ -122,7 +124,9 @@ def on_register(root, symbol, watch, now):
     that the agents follow the new ones. -> text for the AI."""
     cfg = settings()
     if not cfg.enabled:
-        return ""
+        return ("\nMulti-agent confirmation is OFF; no confirmation alerts will be generated. "
+                "Enable CONFIRMATION_SYSTEM_ENABLED=true in Railway Variables, set CONFIRMATION_MODE=live, "
+                "and redeploy. The analysis tool must then call watch_v6 again to register scenarios.")
     box = ensure_state(root)
     replaced = sum(_cancel(box, rec, "replaced by a new Master V6 analysis", now)
                    for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol and not is_v13(r)])
@@ -145,7 +149,9 @@ def on_register_v13(root, symbol, st, now):
     marks st as factory-tracked, and mutes V13's own registration message while live. -> text for the AI."""
     cfg = settings()
     if not cfg.enabled:
-        return ""
+        return ("\nMulti-agent confirmation is OFF; no confirmation alerts will be generated. "
+                "Enable CONFIRMATION_SYSTEM_ENABLED=true in Railway Variables, set CONFIRMATION_MODE=live, "
+                "and redeploy. The analysis tool must then call watch_v13 again to register setups.")
     box = ensure_state(root)
     replaced = sum(_cancel(box, rec, "replaced by a new V13 analysis", now)
                    for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol and is_v13(r)])
@@ -324,9 +330,9 @@ async def run(deps):
     JOURNAL = state.Journal(deps.log_path)
     box = ensure_state(deps.state)
     market = Market(deps, cfg.max_age_min, cfg.smt_pairs)
-    log.info("multi-agent confirmation on: %s mode, ENTER >= %d, WAIT >= %d, confidence >= %d, conflict <= %s, "
-             "every %d ms, setups expire after %d min", cfg.mode, cfg.enter_score, cfg.wait_score,
-             cfg.min_confidence, cfg.max_conflict, cfg.interval_ms, cfg.max_age_min)
+    log.info("multi-agent confirmation on: %s mode, ENTER >= %d, WAIT >= %d, confidence >= %d, core >= %d/5, "
+             "conflict <= %s, every %d ms, setups expire after %d min", cfg.mode, cfg.enter_score, cfg.wait_score,
+             cfg.min_confidence, cfg.min_core_supporters, cfg.max_conflict, cfg.interval_ms, cfg.max_age_min)
     if announce(box, deps.now(), cfg):
         deps.save()
     sender = asyncio.create_task(send_loop(deps, cfg, box))
@@ -352,10 +358,13 @@ def status_text(root):
     """Read-only: every setup, its state and decision, and each agent's verdict now."""
     cfg = settings()
     if not cfg.enabled:
-        return ""
+        return ("Multi-agent confirmation is OFF. No setups are being evaluated and no confirmation alerts can be sent. "
+                "Set CONFIRMATION_SYSTEM_ENABLED=true and CONFIRMATION_MODE=live in Railway, redeploy, then call "
+                "watch_v6 or watch_v13 again.")
     box = ensure_state(root)
-    lines = [f"Multi-agent confirmation ({cfg.mode}; ENTER >= {cfg.enter_score}, WAIT >= {cfg.wait_score}, "
-             f"confidence >= {cfg.min_confidence}):"]
+    lines = [f"Multi-agent confirmation ({cfg.mode}; ENTER >= {cfg.enter_score} or >= {cfg.enter_score - 10} with "
+             f"critical confluence + LOW conflict, WAIT >= {cfg.wait_score}, confidence >= {cfg.min_confidence}, "
+             f"core support >= {cfg.min_core_supporters}/5):"]
     for rec in box["records"].values():
         st, d = rec["setup"], rec["setup"]["digits"]
         line = f"- {rec['id']} {st['direction']} zone {st['zoneLow']:.{d}f}-{st['zoneHigh']:.{d}f}: {rec['state']}"

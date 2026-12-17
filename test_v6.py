@@ -79,6 +79,36 @@ async def check_real_day():
     assert not any("HYR TANI (momentum)" in x for x in sent)
 
 
+async def check_time_windows():
+    t0 = UTC(0, 0)
+    not_before = "2026-12-03T19:05:00-05:00"
+    not_after = "2026-12-03T19:12:00-05:00"
+    # Price is already inside the zone at registration, but the explicit session gate prevents an early touch/entry.
+    m1 = flat(t0, 20, 3712)
+    constrained = ("A", dict(A[1], not_before=not_before, not_after=not_after, require_mss=True,
+                              required_sweep=3700.0))
+    state, sent = await run(m1, [constrained], t0 + MIN, t0 + 4 * MIN, every=30_000)
+    assert not sent and state["v6"]["watches"]["XAUUSD"]["scenarios"][0]["status"] == "waiting", sent
+    state, sent = await run(m1, [constrained], t0 + MIN, t0 + 13 * MIN, every=30_000)
+    assert sent[0].startswith("🟡") and "19:05 NY" in sent[0]
+    assert sent[-1].endswith("19:12 NY"), sent[-1]
+    # A generic +0.5R M1 close must not trigger the V6 alert when the plan requires sweep/reclaim and MSS.
+    touch_and_trigger = flat(t0, 10, 3740) + flat(t0 + 10 * MIN, 1, 3712) + [
+        (t0 + 11 * MIN, 3722, 3726, 3721, 3725, 100)] + flat(t0 + 12 * MIN, 2, 3725)
+    state, sent = await run(touch_and_trigger,
+                            [("A", dict(A[1], require_mss=True, required_sweep=3700.0, required_ifvg_level=3730.0))],
+                            t0 + 2 * MIN, t0 + 14 * MIN)
+    assert len(sent) == 1 and "ZONA U PREK" in sent[0] and "sweep + reclaim" in sent[0] and "IFVG" in sent[0], sent
+    sc = state["v6"]["watches"]["XAUUSD"]["scenarios"][0]
+    assert sc["status"] == "touched" and not sc["sweep_confirmed"] and not sc["mss_confirmed"] \
+        and not sc["ifvg_confirmed"], sc
+    try:
+        v6.register({}, "XAUUSD", 2, 3712, [("A", dict(A[1], not_before="2026-12-04T07:00:00"))], t0)
+        raise AssertionError("timezone-free entry window was accepted")
+    except ValueError as e:
+        assert "UTC offset" in str(e)
+
+
 async def check_endings():
     t0 = UTC(0, 0)
     # never touched -> expired after 24 h
@@ -148,6 +178,7 @@ async def check_rules_and_state():
 
 async def main():
     await check_real_day()
+    await check_time_windows()
     await check_endings()
     await check_rules_and_state()
     print("v6 checks passed")
