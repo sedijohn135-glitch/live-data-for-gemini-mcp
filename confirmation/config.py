@@ -17,6 +17,9 @@ class Config:
     min_confidence: int = 60
     min_core_supporters: int = 2
     max_conflict: str = "MEDIUM"  # LOW | MEDIUM: the most conflict an ENTER NOW tolerates (HIGH never)
+    live_acceptance: bool = True
+    require_new_m1: bool = True
+    hold_ms: int = 60_000
     interval_ms: int = 1000
     max_age_min: int = 240
     money_per_r: float = 0.0      # CONFIRMATION_MONEY_PER_R: money per 1R, for the monthly report (0: R only)
@@ -27,6 +30,18 @@ class Config:
 
 def _get(key):
     return os.environ.get(key, "").strip().strip("\"'").strip()
+
+
+def _bool(key, default=True):
+    raw = _get(key).lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    log.warning("%s=%r invalid: using %s", key, raw, default)
+    return default
 
 
 def _int(key, default, lo, hi):
@@ -82,6 +97,9 @@ def settings():
     return Config(enabled=_get("CONFIRMATION_SYSTEM_ENABLED").lower() in ("1", "true", "yes", "on"), mode=mode,
                   enter_score=enter, wait_score=wait, min_confidence=_int("CONFIRMATION_MIN_CONFIDENCE", 60, 0, 100),
                   min_core_supporters=_int("CONFIRMATION_MIN_CORE_SUPPORTERS", 2, 2, 5),
+                  live_acceptance=_bool("CONFIRMATION_LIVE_ACCEPTANCE"),
+                  require_new_m1=_bool("CONFIRMATION_REQUIRE_NEW_M1"),
+                  hold_ms=_int("CONFIRMATION_HOLD_MS", 60_000, 2_000, 600_000),
                   max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
                   max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),
                   money_per_r=_float("CONFIRMATION_MONEY_PER_R"), monthly_costs=_float("CONFIRMATION_MONTHLY_COSTS"),

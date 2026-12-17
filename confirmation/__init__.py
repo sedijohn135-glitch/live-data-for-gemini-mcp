@@ -285,6 +285,9 @@ def step(box, snaps, cfg, now):
     for rec in [r for r in box["records"].values() if r["state"] not in state.TERMINAL]:
         snap = snaps.get(rec["setup"]["pair"])
         if snap is None:
+            if rec.get("gateSince") is not None:
+                rec.update(gateSince=None, gateBar=None, gateLast=None)
+                changed = True
             continue
         try:
             ev = orchestrator.evaluate(rec, snap, cfg, now, staff)
@@ -297,6 +300,9 @@ def step(box, snaps, cfg, now):
             if out and rec["state"] in state.TERMINAL:  # the decision ended the setup: what the agents follow now
                 act(box, rec, after.begin(box, rec, ev, snap, now), now, cfg)
         except Exception:
+            if rec.get("gateSince") is not None:
+                rec.update(gateSince=None, gateBar=None, gateLast=None)
+                changed = True
             log.exception("confirmation %s", rec["id"])
             stuck[rec["id"]] = "vlerësimi u rrëzua (shih log-un)"
             continue
