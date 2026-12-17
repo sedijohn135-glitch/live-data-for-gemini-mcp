@@ -38,6 +38,7 @@ import old
 import v11
 import v13
 import v6
+import telegram_commands
 from core import aggregate, bucket, ny_ms, server_time
 from ctrader import PERIOD_MIN, CTrader, CTraderError
 
@@ -111,7 +112,7 @@ def load_state():
 
 
 STATE_KEYS = ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads",
-              "hybrid_report", "v11_alarms", "v6", "v13", "confirm")  # an old "old" (Old Sniper) box is dropped
+              "hybrid_report", "v11_alarms", "v6", "v13", "confirm", "telegram_archive", "telegram_update_offset")  # an old "old" (Old Sniper) box is dropped
 state = {k: v for k, v in load_state().items() if k in STATE_KEYS}
 state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
 state.setdefault("journal", [])  # every ILOS plan, entry and NO TRADE, for the Sunday-evening report
@@ -147,8 +148,8 @@ ct = CTrader(env("CTRADER_CLIENT_ID"), env("CTRADER_CLIENT_SECRET"), ctrader_tok
              env("CTRADER_ACCOUNT_ID") or env("CTRADER_ACCOUNT"), store_tokens)
 
 
-async def telegram(text):
-    """-> True when Telegram took the message."""
+async def _telegram_send(text, archive=True):
+    """Send text; archive only delivered, setup-identified messages, never command responses."""
     log.info("telegram: %s", text.splitlines()[0][:200])
     token, chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
     if not (token and chat):
@@ -160,12 +161,26 @@ async def telegram(text):
     for attempt in range(3):  # an entry alert must not be lost to one network hiccup
         try:
             await asyncio.to_thread(lambda: urllib.request.urlopen(req, timeout=20).close())
+            if archive:
+                try:
+                    if telegram_commands.archive_sent(state, text[:4000], now_ms()):
+                        save()
+                except Exception:
+                    log.exception("Could not archive delivered Telegram message")
             return True
         except Exception as e:
             safe_msg = str(e).replace(token, "[REDACTED]")
             log.error("telegram attempt %d failed: %s", attempt + 1, safe_msg)
             await asyncio.sleep(5)
     return False
+
+
+async def telegram(text):
+    return await _telegram_send(text)
+
+
+async def telegram_reply(text):
+    return await _telegram_send(text, archive=False)
 
 
 def telegram_note():
@@ -1583,7 +1598,10 @@ async def main():
     port = int(env("PORT") or env("SERVER_PORT") or "8080")   # SERVER_PORT: the port a panel such as Wispbyte assigns
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, access_log=False))
     tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(HYBRID),
-                                              confirmation.run(CONFIRM), tunnel(port))]
+                                              confirmation.run(CONFIRM), tunnel(port),
+                                              telegram_commands.poll(state, lambda: env("TELEGRAM_BOT_TOKEN"),
+                                                                     lambda: env("TELEGRAM_CHAT_ID"), save,
+                                                                     _run_clear_v6, _run_clear_v13, telegram_reply))]
     try:
         await server.serve()
     finally:
