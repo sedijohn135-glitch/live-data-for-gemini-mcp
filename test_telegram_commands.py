@@ -1,6 +1,7 @@
 """Offline tests for private Telegram watch commands and the delivered-message archive."""
 import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import telegram_commands as commands
@@ -72,6 +73,44 @@ class TelegramCommands(unittest.IsolatedAsyncioTestCase):
         for i in range(100):
             commands.archive_sent(self.root, f'Setup ID: {parent} {i}', i + 4000)
         assert len(self.root['telegram_archive'][parent]) == commands.MAX_MESSAGES
+
+    async def test_watch_lists_only_active_and_separates_followups(self):
+        self.root.update({
+            'v6': {'watches': {'XAUUSD': {'id': 'XAUUSD-123', 'scenarios': [
+                {'slot': 'A', 'side': 'LONG', 'status': 'touched', 'zone': [2000, 2004]},
+                {'slot': 'B', 'side': 'SHORT', 'status': 'invalidated', 'zone': [2010, 2014]}]}}},
+            'v13': {'setups': [{'id': 'BTCUSD-456', 'symbol': 'BTCUSD', 'side': 'SELL', 'status': 'waiting',
+                               'zone': [100, 102], 'factory': True},
+                              {'id': 'EURUSD-789', 'symbol': 'EURUSD', 'side': 'BUY', 'status': 'expired'}]},
+            'setups': {'XAGUSD': {'side': 'buy', 'zone_low': 10, 'zone_high': 11}},
+            'v11_alarms': {'US30': {'plans': [{'side': 'BUY'}]}},
+        })
+        records = self.root['confirm']['records']
+        records['XAUUSD-123:A']['decision'] = 'WAIT'
+        records['XAUUSD-123:A-SH']['follow'] = {'mode': 'trade'}
+        records['CANCELLED'] = {'state': 'CANCELLED', 'setup': {}}
+        cfg = SimpleNamespace(enabled=True, mode='live')
+        with patch.object(commands, 'settings', return_value=cfg):
+            await self.call(self.update('/watch', chat=999))
+            assert not self.sent
+            await self.call(self.update('/watch'))
+        text = ''.join(self.sent)
+        assert all(x in text for x in ('XAUUSD-123:A', 'touched', 'V13-BTCUSD-456', 'BTCUSD',
+                                       'XAGUSD', 'US30', 'WAIT', 'trade pas ENTER NOW',
+                                       'sinjal hyrjeje'))
+        assert 'CANCELLED' not in text and 'XAUUSD-123:B' not in text and 'EURUSD' not in text
+        assert not self.cleared
+        self.sent.clear()
+        with patch.object(commands, 'settings', return_value=SimpleNamespace(enabled=False, mode='live')):
+            await self.call(self.update('/ndjekja'))
+        assert 'OFF — të ruajtura, nuk po vlerësohen' in ''.join(self.sent)
+        empty = ''.join(commands.watch_parts({}, cfg))
+        assert 'Asnjë watch' in empty
+        many = {'v6': {'watches': {f'ASSET{i}': {'id': f'ASSET{i}-1', 'scenarios': [
+            {'slot': 'A', 'status': 'waiting', 'side': 'BUY', 'zone': [1, 2]}]} for i in range(100)}}}
+        parts = commands.watch_parts(many, cfg)
+        assert len(parts) > 1 and all(len(p.encode('utf-16-le')) // 2 < 4096 for p in parts)
+        assert 'ASSET99-1:A' in ''.join(parts)
 
     async def test_poll_ignores_old_updates_and_saves_offset(self):
         calls, saved = [], []
