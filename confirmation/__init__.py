@@ -83,9 +83,28 @@ def register(box, raw, now, cfg):
     return rec, rep
 
 
-def _cancel(box, rec, reason, now):
+def _drop_pending_for(box, records):
+    """Discard unsent confirmation alerts belonging to analyses replaced by a fresh one; retain other symbols/sources."""
+    records = list(records)
+    ids = {str(value) for rec in records for value in (rec.get("id"), rec.get("setup", {}).get("setupId")) if value}
+    announcements = {(rec["setup"]["symbol"], source_tag(rec)) for rec in records}
+
+    def obsolete(item):
+        text = str(item[1])
+        if any(identifier in text for identifier in ids):
+            return True
+        first = text.splitlines()[0] if text else ""
+        return any(f"Pair: {symbol}" in text and first.startswith("👁 MULTI-AGENT CONFIRMATION")
+                   and f"· {source}" in first for symbol, source in announcements)
+
+    before = len(box["outbox"])
+    box["outbox"][:] = [item for item in box["outbox"] if not obsolete(item)]
+    return before - len(box["outbox"])
+
+
+def _cancel(box, rec, reason, now, notify=True):
     fin, text = orchestrator.cancel_message(rec, reason)
-    if state.cancel(box, rec, reason, now, fin, text):
+    if state.cancel(box, rec, reason, now, fin, text, notify=notify):
         JOURNAL.write("cancelled", setupId=rec["id"], reason=reason)
         return True
     return False
@@ -123,14 +142,18 @@ def on_register(root, symbol, watch, now):
     """After watch_v6: the symbol's v6 scenarios replace its earlier v6 ones in the confirmation, and Telegram hears
     that the agents follow the new ones. -> text for the AI."""
     cfg = settings()
+    box = ensure_state(root)
+    old_records = [r for r in box["records"].values() if r["setup"]["pair"] == symbol and not is_v13(r)
+                   and (r["state"] not in state.TERMINAL or
+                        (r.get("follow") and r["follow"].get("mode") != "trade"))]
+    _drop_pending_for(box, old_records)
+    replaced = sum(_cancel(box, rec, "replaced by a new Master V6 analysis", now, notify=False)
+                   for rec in old_records if rec["state"] not in state.TERMINAL)
+    unfollow(box, symbol, v13=False)
     if not cfg.enabled:
         return ("\nMulti-agent confirmation is OFF; no confirmation alerts will be generated. "
                 "Enable CONFIRMATION_SYSTEM_ENABLED=true in Railway Variables, set CONFIRMATION_MODE=live, "
                 "and redeploy. The analysis tool must then call watch_v6 again to register scenarios.")
-    box = ensure_state(root)
-    replaced = sum(_cancel(box, rec, "replaced by a new Master V6 analysis", now)
-                   for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol and not is_v13(r)])
-    unfollow(box, symbol, v13=False)
     lines = [f"\nMulti-agent confirmation ({cfg.mode}): {len(ALL)} agents confirm each scenario on live data; "
              "Telegram says ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places "
              "no order)."
@@ -148,14 +171,18 @@ def on_register_v13(root, symbol, st, now):
     """After watch_v13: the symbol's V13 setup replaces its earlier V13 ones in the confirmation (leaving v6 alone),
     marks st as factory-tracked, and mutes V13's own registration message while live. -> text for the AI."""
     cfg = settings()
+    box = ensure_state(root)
+    old_records = [r for r in box["records"].values() if r["setup"]["pair"] == symbol and is_v13(r)
+                   and (r["state"] not in state.TERMINAL or
+                        (r.get("follow") and r["follow"].get("mode") != "trade"))]
+    _drop_pending_for(box, old_records)
+    replaced = sum(_cancel(box, rec, "replaced by a new V13 analysis", now, notify=False)
+                   for rec in old_records if rec["state"] not in state.TERMINAL)
+    unfollow(box, symbol, v13=True)
     if not cfg.enabled:
         return ("\nMulti-agent confirmation is OFF; no confirmation alerts will be generated. "
                 "Enable CONFIRMATION_SYSTEM_ENABLED=true in Railway Variables, set CONFIRMATION_MODE=live, "
                 "and redeploy. The analysis tool must then call watch_v13 again to register setups.")
-    box = ensure_state(root)
-    replaced = sum(_cancel(box, rec, "replaced by a new V13 analysis", now)
-                   for rec in [r for r in box["records"].values() if r["setup"]["pair"] == symbol and is_v13(r)])
-    unfollow(box, symbol, v13=True)
     rec, rep = register(box, from_v13(symbol, st), now, cfg)
     st["factory"] = True
     if cfg.mode == "live":

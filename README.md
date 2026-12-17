@@ -204,8 +204,10 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   "MANUAL MT5 ENTRY ONLY"), 🟡 WAIT, 🟠 AVOID, 🔴 INVALIDATED, ⚪ MISSED MOVE / EXPIRED / CANCELLED. Sapo AI thërret
   `watch_v6` ose `watch_v13`, vjen 👁 AGJENTËT PO NDJEKIN TREGUN: simboli, burimi, ora kur u dërgua analiza, zonat, SL,
   TP dhe deri kur ndiqen. Pastaj dërgohen vetëm kur ndryshon diçka: prekja e zonës,
-  gjendja, vendimi, invalidimi, skadimi, ENTER NOW i parë. WAIT / AVOID kanë 60 s debounce, 10 min pushim dhe deri 8
-  për setup; prekja, ENTER NOW dhe mbyllja shkojnë gjithmonë.
+  gjendja, vendimi, invalidimi, skadimi, ENTER NOW i parë. Kur vjen analizë e re për të njëjtin simbol dhe burim,
+  setup-et e vjetra në pritje anulohen pa njoftim dhe njoftimet e tyre ende në radhë hiqen; mesazhet e dërguara më parë
+  në Telegram nuk fshihen. WAIT / AVOID kanë 60 s debounce, 10 min pushim dhe deri 8 për setup; prekja, ENTER NOW
+  dhe mbyllja shkojnë gjithmonë.
 - **Pas vendimit agjentët nuk ndalen (mesazhet shqip):**
   - **Pas ENTER NOW** ndjekin trade-in deri në 7 ditë: 📈 gjysma e rrugës drejt TP-së, ✅ TP1 (mbyll 1/2, SL në BE),
     🏆 TP2, 🛑 SL, ⚖️ BE. Trade Health Manager paralajmëron me prova: 🔴 RREZIK (strukturë e thyer, displacement
