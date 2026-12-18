@@ -22,7 +22,8 @@ approve it and it is sent. You never decide the entry and you never write the me
             "notes; no report with a hard block (but intake) or a severe flag; at least CONFIRMATION_MIN_CORE_SUPPORTERS "
             "core agents support; the reaction is not chop (an impulse or a pullback); no major "
             "false-confirmation proof; no HTF obstacle closer than CONFIRMATION_MIN_OBSTACLE_R before TP1; the entry at the "
-            "live price still gives CONFIRMATION_MIN_LIVE_RR to the last TP; the live "
+            "live price still gives CONFIRMATION_MIN_LIVE_RR to the last TP; the institution's footprints weigh "
+            "CONFIRMATION_MIN_FOOTPRINTS; the live "
             "price "
             "beyond the SL, before TP1 and within 1R of the zone's near edge; closed M1 data under 3 min old. Any "
             "other decision: its message must name the setup and end with 'Final status:'. A defect: FAIL (WAIT), the "
@@ -30,7 +31,7 @@ approve it and it is sent. You never decide the entry and you never write the me
     output={"approved": "bool", "defects": "[str]", "checked": "int"},
     recommendations=("NO_OPINION", "WAIT"),
 )
-LINES = ("⚡ ", " — MARKET ORDER", "Kontroll para se të hysh:", "Final score: ", "Why confirmed:", "✅ ",
+LINES = ("⚡ ", " — MARKET ORDER", "🐋 ", "Kontroll para se të hysh:", "Final score: ", "Why confirmed:", "✅ ",
          "Risks:", "⚠️ ", "SL: ", "TP: ", "MANUAL MT5 ENTRY ONLY")
 
 
@@ -80,6 +81,9 @@ def run(ctx):
         if cfg.min_live_rr > 0 and live_last is not None and live_last < cfg.min_live_rr:
             defects.append(f"an entry at this price gives only {live_last:.2f}R to the last TP "
                            f"(need {cfg.min_live_rr:g}R)")
+        inst_w = (r.get("institution") or {}).get("weight")
+        if cfg.min_footprints > 0 and (inst_w is None or inst_w < cfg.min_footprints):
+            defects.append(f"no institutional footprint at the level (weight {inst_w} of {cfg.min_footprints})")
         near_ob = (r.get("htf") or {}).get("nearestObstacleR")
         if cfg.min_obstacle_r > 0 and near_ob is not None and near_ob < cfg.min_obstacle_r:
             defects.append(f"a HTF obstacle stands only {near_ob:.2f}R before TP1")

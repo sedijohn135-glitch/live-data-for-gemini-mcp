@@ -13,8 +13,8 @@ import confirmation
 import v6
 from confirmation import after, config, orchestrator, state
 from confirmation.agents import (ALL, SPECS, accountant, consensus, false_confirm, feed, final, first30, historian,
-                                 htf, hunter, inspector, intake, invalidation, liquidity, ltf, manager, momentum, news,
-                                 patterns, price_action, risk, session, spread)
+                                 htf, hunter, inspector, institution, intake, invalidation, liquidity, ltf, manager,
+                                 momentum, news, patterns, price_action, risk, session, spread)
 from confirmation.config import Config
 from confirmation.contract import CORE, DERIVED, MIN, NEVER, NY, geo, group, report, validate
 from confirmation.orchestrator import View
@@ -32,7 +32,8 @@ ENTER_LINES = ("🟢 REAL CONFIRMATION — ENTER NOW", "Pair: XAUUSD", "Directio
                "⚡ HYR TANI: ", " — MARKET ORDER", "SL: ", "(1R = ", "TP: TP1 ", "(1.0R)", "Çmimi tani: Bid ",
                "⏱ Konfirmimi: ", "Mos hyr ", "Zone: ", "Final score: ", "Final confidence: ",
                "Kontroll para se të hysh:", "Agent summary:", "Price Action: ", "Market Structure: ", "Liquidity: ",
-               "Momentum: ", "Risk/RR: ", "Invalidation: ", "Why confirmed:", "✅ ", "Risks:", "⚠️ ",
+               "Momentum: ", "Risk/RR: ", "Invalidation: ", "Why confirmed:", "✅ ",
+               "🐋 Shenjat e institucionit (pesha ", "Risks:", "⚠️ ",
                "Final status: REAL CONFIRMATION — ENTER NOW · MANUAL MT5 ENTRY ONLY")
 
 
@@ -89,7 +90,7 @@ def entered(box, timeline):
 
 
 def check_specs():
-    assert len(ALL) == 30 == len(SPECS) == len({m.SPEC.name for m in ALL})
+    assert len(ALL) == 31 == len(SPECS) == len({m.SPEC.name for m in ALL})
     for m in ALL:
         s = m.SPEC
         assert s.name and s.role and len(s.prompt) > 150 and s.inputs and s.scoring and s.output, s.name
@@ -294,6 +295,57 @@ def check_live_acceptance_and_new_m1():
     assert (rec["gateSince"], rec["gateBar"]) == (t + MIN, t + MIN)
     confirmation.step(box, {}, cfg, t + MIN + 1000)  # missing snapshot resets immediately
     assert rec["gateSince"] is None and rec["gateBar"] is None and rec["gateLast"] is None
+
+
+def check_institution():
+    """The footprint reader: the institution's signs are named and weighed from closed candles, and without one the
+    entry does not print. Absorption and a defended level count 2 each, distribution counts -2, quiet nothing."""
+    st = intake.run({"raw": dict(RAW, timestamp=DAY2(15, 0)), "now": DAY2(15, 1), "maxAgeMin": 240})["setup"]
+    g, t0 = geo(st), DAY2(15, 0)
+
+    def read(rows):
+        m1 = bars(t0, rows)
+        return institution.run({"setup": st, "geo": g, "m1": m1, "m5": m1,
+                                "touch": {"touched": True, "visitStart": t0, "touchTime": t0, "touchPrice": 2003.0}})
+
+    def names(r):
+        return [x.split(":")[0] for x in r["footprints"]]
+
+    gap = read([(2003.0, 2004.0, 2002.0, 2003.4), (2003.4, 2006.0, 2003.3, 2005.8),
+                (2005.8, 2008.0, 2005.6, 2007.9), (2007.9, 2009.0, 2007.6, 2008.5)])
+    assert names(gap) == ["IMBALANCE"] and gap["weight"] == 2 and gap["status"] == "PASS", gap["footprints"]
+    fight = read([(2006.0, 2006.3, 2003.0, 2006.1), (2006.1, 2006.4, 2002.9, 2006.2), (2006.2, 2006.5, 2003.1, 2005.8),
+                  (2005.8, 2006.0, 2003.2, 2005.9)])
+    assert "ABSORPTION" in names(fight) and "DEFENDED_LEVEL" in names(fight) and fight["weight"] == 4, fight["footprints"]
+    sold = read([(2002.0, 2005.0, 2001.8, 2001.9), (2001.9, 2005.2, 2001.7, 2001.8), (2001.8, 2005.1, 2001.5, 2002.0),
+                 (2002.0, 2005.0, 2001.9, 2001.7)])
+    assert names(sold) == ["DISTRIBUTION"] and sold["weight"] == -2 and sold["status"] == "FAIL", sold["footprints"]
+    quiet = read([(2004.5, 2004.7, 2004.3, 2004.6)] * 5)  # a quiet line is not a fight at the level
+    assert quiet["weight"] == 0 and not quiet["footprints"] and "no institutional footprint" in quiet["summary"], quiet
+
+    def silent(original, ctx):
+        out = original(ctx)
+        return out if out["status"] == "NOT_APPLICABLE" else {**out, "weight": 0, "major": 0, "minor": 0, "against": 0,
+                                                            "footprints": [], "status": "FAIL",
+                                                            "facts": {**(out.get("facts") or {}), "weight": 0}}
+
+    calls = []
+
+    def spy(original, ctx):
+        out = original(ctx)
+        calls.append(out)
+        return out
+
+    with patched(institution, silent), patched(final, spy):
+        box, timeline, _ = textbook_run(step=10)
+    assert not entered(box, timeline), timeline  # retail drift is not an entry
+    assert any("institution" in c["failedKeys"] for c in calls), calls[-1]["failedKeys"]
+
+    box, timeline, _ = textbook_run(step=10)  # the clean setup does leave a footprint, and the message names it
+    text = [t for _, t in box["outbox"] if t.startswith("🟢")][-1]
+    section = text.split("🐋 Shenjat e institucionit", 1)[1].split("\n\n", 1)[0]
+    assert any(n in section for n in ("ABSORPTION", "DISPLACEMENT", "IMBALANCE", "STOP_RUN_RECLAIM",
+                                      "DEFENDED_LEVEL")), section
 
 
 def check_quality_rules():
@@ -522,8 +574,11 @@ def check_inspector():
     """The controller after production: a defective ENTER NOW is sent back and repaired as WAIT, never sent."""
     st = intake.run({"raw": dict(RAW, timestamp=DAY2(15, 0)), "now": DAY2(15, 1), "maxAgeMin": 240})["setup"]
     reps = {k: {"hardBlock": False, "status": "PASS", "riskFlags": [], "recommendation": "SUPPORT_ENTRY"} for k in CORE}
+    reps["institution"] = {"hardBlock": False, "status": "PASS", "riskFlags": [], "recommendation": "SUPPORT_ENTRY",
+                           "weight": 2, "footprints": ["IMBALANCE: M1 x left an unfilled imbalance"]}
     fin = {"finalDecision": "ENTER NOW", "finalScore": 80, "mainReasons": ["x"], "riskNotes": ["y"]}
     msg = "Setup ID: X:H\n⚡ HYR TANI: BUY XAUUSD — MARKET ORDER\nSL: 1992\nTP: 2025\n" \
+          "🐋 Shenjat e institucionit (pesha 2):\n• IMBALANCE: x\n" \
           "Kontroll para se të hysh:\n• x\nFinal score: 80\nWhy confirmed:\n✅ x\nRisks:\n⚠️ y\n" \
           "Final status: REAL CONFIRMATION — ENTER NOW · MANUAL MT5 ENTRY ONLY"
     ok = inspector.run({"setup": st, "final": fin, "message": msg, "reports": reps, "bid": 2003.0, "ask": 2003.25,
@@ -775,7 +830,7 @@ def check_config():
     keys = ("CONFIRMATION_SYSTEM_ENABLED", "CONFIRMATION_MODE", "CONFIRMATION_ENTER_SCORE", "CONFIRMATION_WAIT_SCORE",
             "CONFIRMATION_MIN_CONFIDENCE", "CONFIRMATION_MIN_CORE_SUPPORTERS", "CONFIRMATION_MAX_CONFLICT_LEVEL",
             "CONFIRMATION_AGENT_INTERVAL_MS", "CONFIRMATION_NO_CHOP_ENTRY", "CONFIRMATION_MIN_OBSTACLE_R",
-            "CONFIRMATION_MIN_LIVE_RR",
+            "CONFIRMATION_MIN_LIVE_RR", "CONFIRMATION_MIN_FOOTPRINTS",
             "CONFIRMATION_MIN_HIST_EDGE", "CONFIRMATION_COOL_DOWN_AFTER",
             "CONFIRMATION_MAX_SETUP_AGE_MINUTES")
     saved = {k: os.environ.pop(k, None) for k in keys}
@@ -786,7 +841,7 @@ def check_config():
                           CONFIRMATION_WAIT_SCORE="75", CONFIRMATION_MIN_CORE_SUPPORTERS="4",
                           CONFIRMATION_MAX_CONFLICT_LEVEL="HIGH", CONFIRMATION_AGENT_INTERVAL_MS="5",
                           CONFIRMATION_NO_CHOP_ENTRY="false", CONFIRMATION_MIN_OBSTACLE_R="0.4",
-                          CONFIRMATION_MIN_LIVE_RR="2.0",
+                          CONFIRMATION_MIN_LIVE_RR="2.0", CONFIRMATION_MIN_FOOTPRINTS="4",
                           CONFIRMATION_MIN_HIST_EDGE="0.1", CONFIRMATION_COOL_DOWN_AFTER="3",
                           CONFIRMATION_MAX_SETUP_AGE_MINUTES="abc")
         config.settings.cache_clear()
@@ -795,6 +850,7 @@ def check_config():
                 c.max_age_min) == (True, "simulation", 70, 60, 4, "MEDIUM", 250, 240), c
         assert (c.no_chop_entry, c.min_obstacle_r, c.min_live_rr, c.min_hist_edge, c.cool_down_after) == \
             (False, 0.4, 2.0, 0.1, 3), c
+        assert c.min_footprints == 4, c
     finally:
         for k, v in saved.items():
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
@@ -811,7 +867,7 @@ def check_hooks():
         confirmation.settings = lambda: Config(enabled=True, mode="live")
         text = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
         box = root["confirm"]
-        assert "30 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
+        assert "31 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
         assert [r["state"] for r in box["records"].values()] == ["WAITING_FOR_ZONE_TOUCH"] * 2
         # Telegram hears at once that the agents follow the analysis, with the time it was sent
         assert len(box["outbox"]) == 1, box["outbox"]
@@ -1011,7 +1067,7 @@ def check_supervisor():
     supervisor.gate_costs(box, dict(rec, enterSent=True), True)  # an entry is not held back by a gate
     assert box["gates"] == {"score": [1, 1], "coreSupporters": [1, 1]}, box
     assert "score 1 fitues / 1 humbës" in accountant.month_report(box, "2026-12")
-    assert len(set(final.GATE_KEYS)) == 29
+    assert len(set(final.GATE_KEYS)) == 30
 
 
 def check_facts_and_manipulation():
@@ -1452,6 +1508,7 @@ def main():
     check_live_acceptance_and_new_m1()
     check_real_confirmation()
     check_real_confirmation_vetoes()
+    check_institution()
     check_quality_rules()
     check_adverse_htf_veto()
     check_inspector()

@@ -183,7 +183,7 @@ mos përdor një webhook ose një proces tjetër polling për të njëjtin bot n
 injorohen kur funksioni niset për herë të parë; pas kësaj ruhet offset-i. Botit i duhen `TELEGRAM_BOT_TOKEN` dhe
 `TELEGRAM_CHAT_ID` dhe lidhje dalëse me Telegram. Eksportet ndahen vetëm me chat-in e autorizuar.
 
-## Multi-Agent Confirmation (30 agjentë) mbi skenarët v6 dhe setup-et V13
+## Multi-Agent Confirmation (31 agjentë) mbi skenarët v6 dhe setup-et V13
 `confirmation/` shton një konfirmim të dedikuar te cilësia mbi skenarët e `watch_v6` (`master-v6`) dhe setup-et e
 `watch_v13` (`v13-zero-float-sniper`). **Nuk është bot trading-u:**
 nuk hap, nuk ndryshon dhe nuk mbyll urdhra ose pozicione, nuk përdor MT5 / cTrader për execution (paketa nuk ka fare
@@ -197,8 +197,11 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
     Invalidation, Session (ora), News (kalendari USD), Spread dhe Feed (freskia e të dhënave).
   - Bordi i 7 specialistëve: Candlestick Patterns (rreth 40 modele, strong / medium / weak), HTF (pse aty duhet të
     reagojë çmimi: FVG / block H1-H4, niveli i ditës së kaluar, swing H4), LTF (M15 / M5 / M1), Volatility,
-    Manipulation Detector (stop hunt, kurth likuiditeti, stop run, inducement), False Confirmation dhe Historiani
-    (sa larg dhe sa shpejt shkuan kthesat e ngjashme në historinë live M5 / H1 të simbolit).
+    Manipulation Detector (stop hunt, kurth likuiditeti, stop run, inducement), False Confirmation, Historiani
+    (sa larg dhe sa shpejt shkuan kthesat e ngjashme në historinë live M5 / H1 të simbolit) dhe **Institution
+    Footprints** (gjurmët e institucionit: absorption, displacement, imbalance / FVG, stop run + rikthim, nivel i
+    mbrojtur 3+ herë, retest i cekët i mbajtur, kompresim, failed auction — dhe kundër: distribution, displacement
+    kundër).
   - Agent Quality Controller (mbikëqyrësi) dhe Consensus (pesha: PA 22, Structure 20, Liquidity 20, Momentum 13,
     Risk 15, Session/News/Spread/Feed 5, Zone Touch 5).
   - Final Decision (përgjegjësi i punës, që i bashkon të gjitha) dhe Telegram Reporter.
@@ -242,7 +245,12 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
       është short pa bazë dhe ENTER NOW nuk del (`CONFIRMATION_MIN_HIST_EDGE`, `CONFIRMATION_MIN_ANALOGS`);
     - **roja ditore bëhet portë:** pas 2 ENTER NOW të humbur në të njëjtën ditë (Tirana), hyrja tjetër kërkon score >=
       ENTER + 10 dhe konflikt LOW (`CONFIRMATION_COOL_DOWN_AFTER`, `CONFIRMATION_COOL_DOWN_SCORE`); shënimi
-      ⚠️ ROJA DITORE mbetet në mesazhin e ENTER NOW.
+      ⚠️ ROJA DITORE mbetet në mesazhin e ENTER NOW;
+    - **institucioni duhet të ketë lënë gjurmë** (`CONFIRMATION_MIN_FOOTPRINTS`, default 2): absorption (3+ M1 me
+      vëllim lëvizjeje brenda një brezi të ngushtë, net ~0, wick-et kundër të ngrënë), displacement (qiri me trup >= 75%
+      dhe diapazon >= 1.5 ATR që mbyll përtej maksimumit/minimumit të fundit), imbalance/FVG e pambyllur, stop run +
+      rikthim mbi pool, nivel i mbrojtur 3+ herë. Major = 2 pikë, minor (retest i cekët, kompresim, failed auction) = 1;
+      distribution ose displacement kundër = −2. Pa gjurmë, ENTER NOW nuk del: *"nothing shows the institution is here"*.
 
   Pastaj Final Inspector e kontrollon produktin edhe një herë nga të dhënat e para: mesazhi i plotë (ticket-i ⚡
   MARKET ORDER, SL, TP, "Kontroll para se të hysh", score, arsyet ✅, rreziqet ⚠️, "MANUAL MT5 ENTRY ONLY"), vendimi në
@@ -271,9 +279,11 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   3. `TP: TP1 44245.63 (2.6R) · TP2 43670.80 (3.5R) · TP3 42432.66 (5.6R)` — TP-të dhe sa R janë nga çmimi tani;
   4. `Çmimi tani: Bid … · Ask …` dhe `⏱ Konfirmimi: HH:MM NY` — çmimi në momentin e konfirmimit;
   5. `Mos hyr mbi X` (BUY) / `Mos hyr nën X` (SELL) — kufiri i chase-it 0.25R: po e kaloi, kjo hyrje ka ikur;
-  6. `Kontroll para se të hysh` — udhëzimi i MT5, anulimi për spread/lajm, dhe **kur vdes ky konfirmim** (SL, INVALIDATED,
+  6. `🐋 Shenjat e institucionit` — gjurmët që u gjetën, një për një (absorption, displacement, imbalance, stop run,
+     nivel i mbrojtur…), me peshën totale;
+  7. `Kontroll para se të hysh` — udhëzimi i MT5, anulimi për spread/lajm, dhe **kur vdes ky konfirmim** (SL, INVALIDATED,
      ose ❌ KONFIRMIMI DOLI I RREMË brenda 30 min);
-  7. pastaj setup-i, score-i, `Why confirmed` ✅, agjentët, matjet, rreziqet ⚠️ dhe `Final status: REAL CONFIRMATION —
+  8. pastaj setup-i, score-i, `Why confirmed` ✅, agjentët, matjet, rreziqet ⚠️ dhe `Final status: REAL CONFIRMATION —
      ENTER NOW · MANUAL MT5 ENTRY ONLY`.
   Pa këto rreshta mesazhi nuk dërgohet: Final Inspector e kthen ENTER NOW për rregullim.
 - **Pas vendimit agjentët nuk ndalen (mesazhet shqip):**
@@ -314,6 +324,7 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   | `CONFIRMATION_MIN_HIST_EDGE` | `0.05` | avantazhi minimal i Historianit mbi random walk (0 = fikur) |
   | `CONFIRMATION_MIN_ANALOGS` | `30` | kthesa të vendosura që duhen që Historiani të mund të vërë veto (8–1000) |
   | `CONFIRMATION_MIN_LIVE_RR` | `1.5` | RR i mbetur nga çmimi i tanishëm deri te TP-ja e fundit (0 = fikur) |
+  | `CONFIRMATION_MIN_FOOTPRINTS` | `2` | pesha minimale e gjurmëve të institucionit (major 2, minor 1, kundër −2; 0 = fikur) |
   | `CONFIRMATION_COOL_DOWN_AFTER` | `2` | pas kaq ENTER NOW të humbur sot kërkohet score +10 dhe konflikt LOW (0 = fikur) |
   | `CONFIRMATION_COOL_DOWN_SCORE` | `10` | pikët shtesë që kërkon roja ditore (0–30) |
   | `CONFIRMATION_LIVE_ACCEPTANCE` | `true` | `false` çaktivizon vetëm portën e pranimit live |

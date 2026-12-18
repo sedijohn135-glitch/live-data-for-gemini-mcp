@@ -41,7 +41,10 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "CONFIRMATION_MIN_CORE_SUPPORTERS (default 2) of the 5 core agents supporting; conflict within "
             "CONFIRMATION_MAX_CONFLICT_LEVEL and never HIGH; confidence >= CONFIRMATION_MIN_CONFIDENCE; no major "
             "risk; against the H4 trend only with a confirmed liquidity reclaim, manipulation in favour or confirmed "
-            "CHoCH backed by structure / momentum / LTF; a hard HTF veto applies when HTF is FAIL, H4 bias is "
+            "CHoCH backed by structure / momentum / LTF; the institution left a footprint at the level: an "
+            "institutional weight >= CONFIRMATION_MIN_FOOTPRINTS (a major footprint - absorption, displacement, an "
+            "imbalance, a stop run and reclaim, a defended level - counts 2, a minor one 1); a hard HTF veto applies "
+            "when HTF is FAIL, H4 bias is "
             "against and the zone is in adverse premium (BUY) / discount (SELL); no weak evidence; score >= "
             "CONFIRMATION_ENTER_SCORE, or >= "
             "ENTER - 10 when price action and risk/RR support together with structure (or confirmed CHoCH + "
@@ -96,7 +99,8 @@ def confidence(r, qc, cons):
 
 
 GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
-             "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "riskReward", "liveRR",
+             "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "institution", "riskReward",
+             "liveRR",
              "falseProof", "htfObstacle", "histEdge", "coreSupporters", "conflict", "confidence", "majorRisks",
              "adverseHTF", "h4Trend", "score", "weakEvidence", "board", "coolDown", "alreadySent")
 
@@ -170,6 +174,9 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, 
         reaction_ok = pullback
     else:  # NEUTRAL: a drift is acceptable at the zone; away from it only on a controlled pullback off the extreme
         reaction_ok = not away or pullback
+    inst = r.get("institution") or {}
+    inst_w = inst.get("weight") if isinstance(inst.get("weight"), (int, float)) else 0
+    inst_ok = cfg.min_footprints <= 0 or inst_w >= cfg.min_footprints  # the institution leaves footprints or it is not here
     live_last = (rk.get("rrEstimate") or {}).get("last")
     live_rr = cfg.min_live_rr <= 0 or live_last is None or live_last >= cfg.min_live_rr  # market entry, not the plan
     obstacle_ok = (cfg.min_obstacle_r <= 0 or near_r is None or near_r >= cfg.min_obstacle_r)
@@ -198,6 +205,10 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, 
         (reaction_ok, f"no real reaction to confirm ({mo['summary']}): "
          + ("a chop is not an entry; wait for an impulse with the setup, or for a pullback off the extreme that "
             "holds" if mo["momentumBias"] != "AGAINST_SETUP" else "the momentum is still against the setup")),
+        (inst_ok, f"no institutional footprint at the level (weight {inst_w:g} of {cfg.min_footprints}): "
+                  + "; ".join(inst.get("footprints") or ())
+                  + ("" if inst.get("footprints") else "nothing shows the institution is here - this is retail noise, "
+                                                       "not a confirmation")),
         (rk["status"] == "PASS", f"risk/RR not acceptable ({rk['summary']})"),
         (live_rr, f"an entry at this price gives only {fmt((rk.get('rrEstimate') or {}).get('last'), 2)}R to "
                   f"TP{len(st.get('takeProfits') or ())} (need {cfg.min_live_rr:g}R): the move already ran - do not "
