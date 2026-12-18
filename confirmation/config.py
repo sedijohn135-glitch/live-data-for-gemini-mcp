@@ -24,6 +24,7 @@ class Config:
     min_obstacle_r: float = 0.6   # no HTF obstacle closer than this to TP1 (0: off)
     min_hist_edge: float = 0.05   # the history's hit rate must beat the random walk by this much on MIN_ANALOGS+ turns (0: off)
     min_analogs: int = 30         # decided turns the Historian needs before its base rate can veto
+    min_live_rr: float = 1.5      # an entry AT THIS PRICE still needs this RR to the last TP (0: off)
     cool_down_after: int = 2      # after this many lost ENTER NOWs today the next one needs a much stronger score (0: off)
     cool_down_score: int = 10     # the extra score the cool-down demands
     hold_ms: int = 60_000
@@ -111,6 +112,7 @@ def settings():
                   min_obstacle_r=min(_float("CONFIRMATION_MIN_OBSTACLE_R", 0.6), 5.0),
                   min_hist_edge=min(_float("CONFIRMATION_MIN_HIST_EDGE", 0.05), 0.5),
                   min_analogs=_int("CONFIRMATION_MIN_ANALOGS", 30, 8, 1000),
+                  min_live_rr=min(_float("CONFIRMATION_MIN_LIVE_RR", 1.5), 10.0),
                   cool_down_after=_int("CONFIRMATION_COOL_DOWN_AFTER", 2, 0, 10),
                   cool_down_score=_int("CONFIRMATION_COOL_DOWN_SCORE", 10, 0, 30),
                   hold_ms=_int("CONFIRMATION_HOLD_MS", 60_000, 2_000, 600_000),
