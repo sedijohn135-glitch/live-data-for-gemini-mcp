@@ -222,6 +222,8 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
     të provohet nga qirinjtë e mbyllur; FAIL i LTF-së është veto, jo votë që mund të anulohet nga score-i;
   - të paktën 2 nga 5 agjentët kryesorë pro, me Price Action dhe Risk/RR PASS; kundër trendit H4 kërkohet ose reclaim i
     likuiditetit / stop hunt në favor, ose CHoCH i konfirmuar me mbështetjen e Structure, Momentum ose LTF;
+    **HTF FAIL + bias kundër + premium për BUY (ose discount për SELL) është veto e fortë**, jo vetëm një votë e butë
+    e bordit, edhe kur ka CHoCH/reclaim lokal;
   - asnjë hard block, të dhëna të mira, konflikt jo HIGH, confidence >= 60 dhe asnjë rrezik i madh (p.sh. model i
     fortë i kundërt, kurth likuiditeti, konfirmim i rremë, M15 / M5 / M1 të gjitha kundër);
   - bordi i specialistëve jo kundër (më pak se 3 kundër, ose jo më shumë kundër se pro).
