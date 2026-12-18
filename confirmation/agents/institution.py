@@ -3,7 +3,7 @@ institution (absorption, displacement, imbalance, a stop run and reclaim, a defe
 compression, a failed auction), or only retail drift? Closed candles only, in the setup's own direction."""
 from core import atr
 
-from ..contract import NEVER, Spec, body, fmt, hm, lower, not_applicable, report, rng, since, upper
+from ..contract import NEVER, Spec, body, fmt, hm, lower, not_applicable, report, rng, since, up, upper
 
 SPEC = Spec(
     name="InstitutionFootprintAgent", key="institution",
@@ -23,7 +23,7 @@ and name footprints, you never judge the RR or the HTF context, and you never de
     forbidden=NEVER + ("invent a footprint the candles do not show", "judge the RR or the HTF context"),
     scoring="BUY terms, closed M1 since the touch (and their M5 for the ATR). ATR = ATR14 of M1. MAJOR (2 points each): "
             "ABSORPTION (3+ M1 at the level whose ranges together cover 3+ ATR inside a band of 15% of the plan R to "
-            "2 ATR, net travel <= 35% of that band, the lower (against) "
+            "60% of that effort, net travel <= 35% of the band, the lower (against) "
             "wicks >= 60% of the range and 1.5x the upper ones, the last close not below the first open); DISPLACEMENT "
             "(an M1 with range >= 1.5 ATR and body >= 75% of it closing beyond the last 6 candles' high); IMBALANCE (a "
             "3-candle M1 gap >= 0.25 ATR unfilled since, in the direction of the setup); STOP_RUN_RECLAIM (a 20-candle "
@@ -34,38 +34,60 @@ and name footprints, you never judge the RR or the HTF context, and you never de
             "DISTRIBUTION (the same absorption with the upper wicks, closes flat or down), OPPOSITE_DISPLACEMENT (an "
             "expansion closing beyond the last 6 candles' low). weight = the sum. PASS >= 2 (SUPPORT_ENTRY), CAUTION "
             "1 (WAIT), FAIL below (NO_OPINION): the entry needs CONFIRMATION_MIN_FOOTPRINTS, this agent only weighs.",
-    output={"footprints": "[str]", "major": "int", "minor": "int", "against": "int", "weight": "int"},
+    output={"footprints": "[str]", "major": "int", "minor": "int", "against": "int", "weight": "int",
+            "volumeAvailable": "bool"},
     recommendations=("SUPPORT_ENTRY", "WAIT", "NO_OPINION"),
 )
 
 
-def _absorption(win, a, risk, px, eaten="selling", eater="buying"):
+def _vratio(bars, vavg):
+    """How much tick volume the candles carried against the average M1 (None when the feed gives no volume)."""
+    if not vavg:
+        return None
+    got = [b[5] for b in bars if len(b) > 5 and isinstance(b[5], (int, float)) and b[5] >= 0]
+    return sum(got) / (vavg * len(bars)) if len(got) == len(bars) and bars else None
+
+
+def _volume_average(m1):
+    """The average tick volume of the last 20 closed M1, or None when the feed carries no volume at all."""
+    got = [b[5] for b in m1[-20:] if len(b) > 5 and isinstance(b[5], (int, float))]
+    if len(got) < 10 or sum(got) <= 0:
+        return None
+    return sum(got) / len(got)
+
+
+def _absorption(win, a, risk, px, eaten="selling", eater="buying", vol=None):
     """A wide fight in a narrow band (effort without result): who was absorbed (the wicks) and who absorbed (the closes).
-    Effort = the candles' ranges together; result = the band they covered and the net travel."""
+    Effort = the candles' ranges together and, when the feed has it, their tick volume; result = the band they covered
+    and the net travel. A band that traded on quiet volume is nobody's fight: no absorption without the volume."""
     if len(win) < 3 or a <= 0:
         return None
     tot = max(b[2] for b in win) - min(b[3] for b in win)
     effort = sum(rng(b) for b in win)
     net = win[-1][4] - win[0][1]
-    if effort < 3 * a or tot > 2.0 * a or tot < max(0.15 * risk, 0.5 * a) or abs(net) > 0.35 * tot:
+    if effort < 3 * a or tot > 0.6 * effort or tot < max(0.15 * risk, 0.5 * a) or abs(net) > 0.35 * tot:
         return None  # no effort, a quiet line, or a band too wide to be a fight at one level
+    if vol is not None and vol < 0.7:
+        return None  # the volume says nobody was there to absorb anything
     down = sum(lower(b) for b in win)  # the selling that was eaten
     up_w = sum(upper(b) for b in win)  # the buying that was eaten
     if down >= 0.6 * tot and down >= 1.5 * up_w and net > -0.1 * tot:
         return (2, "ABSORPTION", f"{len(win)} M1 at the level covered {px(max(b[2] for b in win))}-"
-                                 f"{px(min(b[3] for b in win))} and closed back (net {abs(net) / tot:.0%} of the band): "
-                                 f"the {eaten} was absorbed by the {eater}")
+                                 f"{px(min(b[3] for b in win))} and closed back (net {abs(net) / tot:.0%} of the band)"
+                                 + (f" on {vol:.1f}x the average tick volume" if vol is not None else "")
+                                 + f": the {eaten} was absorbed by the {eater}")
     if up_w >= 0.6 * tot and up_w >= 1.5 * down and net < 0.1 * tot:
         return (-2, "DISTRIBUTION", f"{len(win)} M1 at the level kept the wicks against the setup "
-                                    f"({up_w / tot:.0%} of the band) and the closes went nowhere: the {eater} was "
-                                    f"absorbed by the {eaten}")
+                                    f"({up_w / tot:.0%} of the band) and the closes went nowhere"
+                                    + (f" on {vol:.1f}x the average tick volume" if vol is not None else "")
+                                    + f": the {eater} was absorbed by the {eaten}")
     return None
 
 
 def run(ctx):
     t, g, m1, m5, st = ctx["touch"], ctx["geo"], ctx["m1"], ctx["m5"], ctx["setup"]
-    base = dict(footprints=[], major=0, minor=0, against=0, weight=0,
-                facts={"weight": 0, "major": 0, "minor": 0, "against": 0, "footprints": []})
+    base = dict(footprints=[], major=0, minor=0, against=0, weight=0, volumeAvailable=False,
+                facts={"weight": 0, "major": 0, "minor": 0, "against": 0, "footprints": [], "volumeAvailable": False})
     if not t["touched"]:
         return not_applicable(SPEC, "zone not touched yet", **base)
     d = st["digits"]
@@ -83,13 +105,14 @@ def run(ctx):
         found.append((points, name, proof))
 
     # 1) the fight at the level: absorption (for) or distribution (against)
+    vavg = _volume_average(m1)
     got = _absorption(w[-10:], a, g.risk, p, "selling" if g.s > 0 else "buying",
-                      "buying" if g.s > 0 else "selling")
+                      "buying" if g.s > 0 else "selling", _vratio(w[-10:], vavg))
     if got:
         add(*got)
 
     # 2) displacement (for) or an expansion against the setup (against), with the imbalance it left behind
-    last_disp = None
+    last_disp, disp_idx = None, None
     for j in range(max(3, len(w) - 24), len(w)):
         b, prior = w[j], w[max(0, j - 6):j]
         if a <= 0 or rng(b) < 1.5 * a or body(b) < 0.75 * rng(b):
@@ -98,7 +121,7 @@ def run(ctx):
         if b[4] > hi:
             add(2, "DISPLACEMENT", f"M1 {hm(b[0])} expanded {rng(b) / a:.1f}x ATR with a {body(b) / rng(b):.0%} body "
                                    f"and closed {p(b[4])} beyond the last extreme {p(hi)}")
-            last_disp = j
+            last_disp, disp_idx = j, j
         elif b[4] < lo:
             add(-2, "OPPOSITE_DISPLACEMENT", f"M1 {hm(b[0])} expanded {rng(b) / a:.1f}x ATR against the setup and "
                                              f"closed {p(b[4])} beyond the last extreme on the other side {p(lo)}")
@@ -152,6 +175,25 @@ def run(ctx):
                                      f"inside at {p(b[4])}: the auction failed")
             break
 
+    # 8) the tick volume: real participation, a push without it, a climax that was refused
+    if vavg:
+        for j in range(max(0, len(w) - 24), len(w)):
+            b = w[j]
+            if j == disp_idx or len(b) < 6 or not up(b) or rng(b) <= 0:
+                continue
+            if b[5] >= 2.0 * vavg and rng(b) >= a and body(b) >= 0.6 * rng(b):
+                add(2, "VOLUME_DISPLACEMENT", f"M1 {hm(b[0])} moved {rng(b) / a:.1f}x ATR on {b[5] / vavg:.1f}x the "
+                                              "average tick volume: real participation, not retail")
+        pushes = [b for b in w if len(b) > 5 and up(b) and rng(b) >= a and body(b) >= 0.6 * rng(b)]
+        if pushes and pushes[-1][5] <= 0.7 * vavg:
+            add(-2, "WEAK_VOLUME_PUSH", f"the push M1 {hm(pushes[-1][0])} carried only "
+                                        f"{pushes[-1][5] / vavg:.1f}x the average tick volume: no participation "
+                                        "behind the move")
+        for b in w[-5:]:
+            if len(b) > 5 and rng(b) > 0 and b[5] >= 2.5 * vavg and upper(b) >= 0.55 * rng(b):
+                add(-2, "VOLUME_CLIMAX", f"M1 {hm(b[0])} traded {b[5] / vavg:.1f}x the average tick volume and left a "
+                                         f"{upper(b) / rng(b):.0%} wick against the setup: a climax that was refused")
+
     weight = sum(x for x, _, _ in found)
     major, minor = sum(1 for x, _, _ in found if x >= 2), sum(1 for x, _, _ in found if x == 1)
     against = sum(1 for x, _, _ in found if x < 0)
@@ -160,7 +202,9 @@ def run(ctx):
     flag_sets = {"ABSORPTION": "INST_ABSORPTION", "DISPLACEMENT": "INST_DISPLACEMENT", "IMBALANCE": "INST_IMBALANCE",
                  "STOP_RUN_RECLAIM": "INST_STOP_RUN", "DEFENDED_LEVEL": "INST_DEFENDED", "VACUUM_TEST": "INST_VACUUM",
                  "COMPRESSION": "INST_COMPRESSION", "FAILED_AUCTION": "INST_FAILED_AUCTION",
-                 "DISTRIBUTION": "INST_DISTRIBUTION", "OPPOSITE_DISPLACEMENT": "INST_AGAINST"}
+                 "DISTRIBUTION": "INST_DISTRIBUTION", "OPPOSITE_DISPLACEMENT": "INST_AGAINST",
+                 "VOLUME_DISPLACEMENT": "INST_VOLUME_DISPLACEMENT", "WEAK_VOLUME_PUSH": "INST_WEAK_VOLUME",
+                 "VOLUME_CLIMAX": "INST_VOLUME_CLIMAX"}
     status, rec = ("PASS", "SUPPORT_ENTRY") if weight >= 2 else ("CAUTION", "WAIT") if weight == 1 else \
         ("FAIL" if found else "CAUTION", "NO_OPINION")
     if not found:
@@ -175,5 +219,6 @@ def run(ctx):
                                                            or ["nothing shows the institution is here"]),
                   flags=[flag_sets[n] for n in dict.fromkeys(names) if n in flag_sets], needs_more_data=len(w) < 6,
                   summary=summary, recommendation=rec, footprints=rows, major=major, minor=minor, against=against,
-                  weight=weight, facts={"weight": weight, "major": major, "minor": minor, "against": against,
-                                        "footprints": rows})
+                  weight=weight, volumeAvailable=vavg is not None,
+                  facts={"weight": weight, "major": major, "minor": minor, "against": against, "footprints": rows,
+                         "volumeAvailable": vavg is not None, "volumeAverage": vavg})

@@ -201,7 +201,9 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
     (sa larg dhe sa shpejt shkuan kthesat e ngjashme në historinë live M5 / H1 të simbolit) dhe **Institution
     Footprints** (gjurmët e institucionit: absorption, displacement, imbalance / FVG, stop run + rikthim, nivel i
     mbrojtur 3+ herë, retest i cekët i mbajtur, kompresim, failed auction — dhe kundër: distribution, displacement
-    kundër).
+    kundër). Kur feed-i ka **tick volume** (cTrader e jep gjithmonë), lexon edhe volumin: absorption kërkon bandë me
+    volum jo të qetë, displacement mbi 2× volumin mesatar = pjesëmarrje reale, push me 0.7× = pa njeri pas, volum
+    ekstrem + wick kundër = climax i refuzuar. Pa volum në feed e thotë hapur (`volumeAvailable: false`), nuk e shpik.
   - Agent Quality Controller (mbikëqyrësi) dhe Consensus (pesha: PA 22, Structure 20, Liquidity 20, Momentum 13,
     Risk 15, Session/News/Spread/Feed 5, Zone Touch 5).
   - Final Decision (përgjegjësi i punës, që i bashkon të gjitha) dhe Telegram Reporter.
@@ -247,7 +249,8 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
       ENTER + 10 dhe konflikt LOW (`CONFIRMATION_COOL_DOWN_AFTER`, `CONFIRMATION_COOL_DOWN_SCORE`); shënimi
       ⚠️ ROJA DITORE mbetet në mesazhin e ENTER NOW;
     - **institucioni duhet të ketë lënë gjurmë** (`CONFIRMATION_MIN_FOOTPRINTS`, default 2): absorption (3+ M1 me
-      vëllim lëvizjeje brenda një brezi të ngushtë, net ~0, wick-et kundër të ngrënë), displacement (qiri me trup >= 75%
+      lëvizje brenda një brezi të ngushtë, net ~0, wick-et kundër të ngrënë, dhe — kur ka tick volume — bandë që nuk
+      tregtoi qetë), displacement (qiri me trup >= 75%
       dhe diapazon >= 1.5 ATR që mbyll përtej maksimumit/minimumit të fundit), imbalance/FVG e pambyllur, stop run +
       rikthim mbi pool, nivel i mbrojtur 3+ herë. Major = 2 pikë, minor (retest i cekët, kompresim, failed auction) = 1;
       distribution ose displacement kundër = −2. Pa gjurmë, ENTER NOW nuk del: *"nothing shows the institution is here"*.
