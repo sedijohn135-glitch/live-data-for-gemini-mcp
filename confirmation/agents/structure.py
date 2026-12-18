@@ -119,4 +119,8 @@ def run(ctx):
                   structureBias=bias, chochLevel=None if s1["level"] is None else g.px(s1["level"]), h4Trend=trend,
                   facts={"structureBias": bias, "shifted": shift, "shiftTime": ch_t if ch_t is not None else hl_t,
                          "chochConfirmed": choch_ok, "chochLevel": ch_px, "chochTime": ch_t, "higherLow": hl_px,
-                         "h4Trend": trend})
+                         "h4Trend": trend,
+                         # the shift per timeframe: real confirmation wants the M5, not an M1 scratch alone
+                         "chochM1": s1["at"] is not None, "chochM5": s5["at"] is not None,
+                         "chochM1Time": m1[s1["at"]][0] if s1["at"] is not None else None,
+                         "chochM5Time": m5[s5["at"]][0] if s5["at"] is not None else None})

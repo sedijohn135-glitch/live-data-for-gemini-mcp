@@ -48,7 +48,7 @@ def call(module, data, used=None):
     return out
 
 
-def build_data(rec, snap, cfg, now, staff=None):
+def build_data(rec, snap, cfg, now, staff=None, daily=0):
     st = rec["setup"]
     g = geo(st)
     cut, h1 = st["timestamp"] - CONTEXT, snap.get("h1") or []
@@ -63,7 +63,8 @@ def build_data(rec, snap, cfg, now, staff=None):
                          for p, m1 in (snap.get("partners") or {}).items()},
             "h4Up": snap["h4Up"], "news": snap["news"], "spreadBaseline": snap["spreadBaseline"],
             "dataAgeMs": snap["dataAgeMs"], "maxAgeMin": cfg.max_age_min,
-            "staff": staff or {}, "facts": {}}  # the Përgjegjësi's sheet + shared worker facts
+            "staff": staff or {}, "daily": daily or 0,  # the Përgjegjësi's sheet, today's lost entries, shared facts
+            "facts": {}}
 
 
 def rerun(mod, rec, snap, cfg, now, ev, staff=None):
@@ -82,9 +83,9 @@ def rerun(mod, rec, snap, cfg, now, ev, staff=None):
     return call(mod, data)
 
 
-def evaluate(rec, snap, cfg, now, staff=None):
+def evaluate(rec, snap, cfg, now, staff=None, daily=0):
     """rec: the stored record (setup + memory); snap: market.snapshot(). -> {reports, qc, consensus, final, message}."""
-    data = build_data(rec, snap, cfg, now, staff)
+    data = build_data(rec, snap, cfg, now, staff, daily)
     used, reports, facts = {}, {}, data["facts"]
 
     def run_worker(mod):

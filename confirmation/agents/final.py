@@ -1,7 +1,7 @@
 """Agent 12 · Final Decision: the chief quality controller and the only agent that sets finalDecision."""
 from core import atr
 
-from ..contract import CORE, MIN, NEVER, SEVERE, Spec, clamp, fmt, report
+from ..contract import CORE, MIN, NEVER, SEVERE, Spec, clamp, fmt, report, up
 from .consensus import WEIGHTS
 
 SPEC = Spec(
@@ -13,19 +13,30 @@ specialist agents, the Quality Controller and the Consensus Agent. Your job is n
 to be overly strict. Your job is to decide whether the setup has enough high-quality evidence for a manual entry.
 Never allow ENTER NOW if: the Invalidation Agent confirmed hard invalidation; the Quality Controller reports poor data
 quality; the conflict level is HIGH; Risk/RR says the entry is no longer valid; price is too far from the zone; the
-evidence is weak or based on assumptions; the confirmation rests on only one agent.
+evidence is weak or based on assumptions; the confirmation rests on only one agent. A confirmation must be real: a
+chop or a drift after the zone is not an entry, a major false-confirmation proof (the push erased, an opposite
+engulfing, a close back into the zone) vetoes it, an HTF obstacle right before TP1 blocks it, a history that has no
+edge over a random walk blocks it, and after a losing day the next entry must be much stronger.
 You may allow ENTER NOW only when: the zone was touched properly; price action supports the entry; structure
 supports or at least does not oppose; liquidity supports or is neutral; momentum is acceptable; RR is valid; there
 is no hard invalidation; the score is above the threshold; confidence is acceptable; risk notes are included.
 If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved too far, MISSED_MOVE.""",
-    inputs=("setup", "geo", "reports", "qc", "consensus", "memory", "cfg", "now", "inspection", "staff", "bid", "ask", "m1", "m5"),
+    inputs=("setup", "geo", "reports", "qc", "consensus", "memory", "cfg", "now", "inspection", "staff", "bid", "ask", "m1", "m5",
+            "daily"),
     forbidden=NEVER[:2] + NEVER[3:] + ("ignore a hard invalidation", "confirm from a single agent",
                                        "give ENTER NOW twice for one setup"),
     scoring="In order: invalidated (confidence >= 80) -> INVALIDATED / EXPIRED; TP1 traded after the touch -> "
             "MISSED_MOVE; not touched -> WAIT; price >= 2R beyond the zone live and > 1R on the last close -> "
             "MISSED_MOVE; zone consumed -> AVOID. ENTER NOW needs every gate: data quality OK; no hard block; a proper "
             "touch; price action PASS; structure not against; liquidity PASS / CAUTION; momentum acceptable, not "
-            "against; Risk/RR PASS; CONFIRMATION_MIN_CORE_SUPPORTERS (default 2) of the 5 core agents supporting; conflict within "
+            "against; a real reaction: WITH_SETUP, never CHOP (a chop is no confirmation), NEUTRAL away from the "
+            "zone only on a controlled pullback off the extreme (CONFIRMATION_NO_CHOP_ENTRY); no major "
+            "false-confirmation proof (2 points: the push erased at the extreme, an opposite engulfing, a close back "
+            "into the zone; CONFIRMATION_NO_FALSE_PROOF); no HTF obstacle closer than CONFIRMATION_MIN_OBSTACLE_R "
+            "before TP1; a history with an edge over the random walk on CONFIRMATION_MIN_ANALOGS+ decided turns "
+            "(CONFIRMATION_MIN_HIST_EDGE); after CONFIRMATION_COOL_DOWN_AFTER lost ENTER NOWs today, the score >= "
+            "ENTER + CONFIRMATION_COOL_DOWN_SCORE and conflict LOW; Risk/RR PASS; "
+            "CONFIRMATION_MIN_CORE_SUPPORTERS (default 2) of the 5 core agents supporting; conflict within "
             "CONFIRMATION_MAX_CONFLICT_LEVEL and never HIGH; confidence >= CONFIRMATION_MIN_CONFIDENCE; no major "
             "risk; against the H4 trend only with a confirmed liquidity reclaim, manipulation in favour or confirmed "
             "CHoCH backed by structure / momentum / LTF; a hard HTF veto applies when HTF is FAIL, H4 bias is "
@@ -58,6 +69,7 @@ MISSED_R = 2.0  # beyond 1R: no ENTER (too far), a pullback may still come; at 2
 CHECK = {"NEWS_DATA_UNAVAILABLE": "News calendar unavailable: check high-impact USD news yourself before entering.",
          "SPREAD_NOT_JUDGED": "Spread not judged yet (no baseline): check the spread in MT5 before entering."}
 HOLD_MS = 2000  # the gates must hold this long (2+ evaluations) before ENTER NOW: one odd tick confirms nothing
+AT_ZONE_R = 0.25  # up to this far beyond the near edge the level itself is the reason; farther, the reaction must prove it
 TEMPORARY = {"HIGH_IMPACT_NEWS", "ABNORMAL_SPREAD", "MARKET_STALE", "EXTREME_VOLATILITY", "AGENT_ERROR"}
 OK_TOUCH = ("EDGE_TOUCH", "CLEAN_TOUCH", "DEEP_TOUCH")
 LOOK = {"ENTER NOW": ("PASS", "SUPPORT_ENTRY", "HIGH"), "WAIT": ("CAUTION", "WAIT", "LOW"),
@@ -82,12 +94,24 @@ def confidence(r, qc, cons):
 
 
 GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
-             "priceAction", "ltf", "structure", "liquidity", "momentum", "riskReward", "coreSupporters", "conflict", "confidence",
-             "majorRisks", "adverseHTF",
-             "h4Trend", "score", "weakEvidence", "board", "alreadySent")
+             "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "riskReward", "falseProof",
+             "htfObstacle", "histEdge", "coreSupporters", "conflict", "confidence", "majorRisks", "adverseHTF",
+             "h4Trend", "score", "weakEvidence", "board", "coolDown", "alreadySent")
 
 
-def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None):
+def controlled_pullback(g, m1, m5):
+    """BUY terms: the last closed M1 closed with a pullback (not pressing a new extreme), price is off the reaction's
+    extreme toward the zone and still holds outside it. Away from the zone a late entry is only real on such a pullback:
+    an entry at a fresh extreme is chasing, and the next candle can be the turn (18 Dec BTCUSD SELL, 12:00 NY)."""
+    if g is None or len(m1) < 3:
+        return False
+    last = m1[-1]
+    peak = max(b[2] for b in m1[-6:])
+    a5 = atr(m5) if len(m5) >= 10 else 0.0
+    return (not up(last)) and last[4] > g.near and peak - last[4] >= max(0.25 * a5, 0.1 * g.risk)
+
+
+def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, geo=None, m1=(), m5=(), daily=0):
     """The ENTER NOW gates that fail, as (key, text) (empty = all pass)."""
     zt, pa, ms, lq, mo, rk = (r[k] for k in ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum",
                                              "riskReward"))
@@ -127,6 +151,28 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None):
         bool(st_f.get("chochConfirmed")) and "displacement" in (r["priceAction"].get("signals") or [])))
     ifvg_ok = (st.get("requiredIfvgLevel") is None
                or bool((pa.get("facts") or {}).get("requiredFvgInversionConfirmed")))
+    # --- real confirmation: the reaction, the devil's advocate, the wall before TP1, the base rate, a losing day ---
+    mo_f = mo.get("facts") or {}
+    fc_f = (r.get("falseConfirm") or {}).get("facts") or {}
+    major = [x for x in fc_f.get("majorProofs") or () if cfg.no_false_proof]
+    hist = r.get("historian") or {}
+    rate, base, analogs = hist.get("hitRateTP1"), hist.get("randomBaseline"), hist.get("analogs") or 0
+    near_r, lost_today = htf.get("nearestObstacleR"), int(daily or 0)
+    away = rk.get("distanceR") is not None and rk["distanceR"] > AT_ZONE_R
+    pullback = bool(mo_f.get("pullback")) or controlled_pullback(geo, m1, m5)
+    if not cfg.no_chop_entry or mo["momentumBias"] == "WITH_SETUP":
+        reaction_ok = True
+    elif mo["momentumBias"] == "AGAINST_SETUP":
+        reaction_ok = False
+    elif mo["momentumBias"] == "CHOP":  # never: a chop is not a confirmation, at the zone or away from it
+        reaction_ok = pullback
+    else:  # NEUTRAL: a drift is acceptable at the zone; away from it only on a controlled pullback off the extreme
+        reaction_ok = not away or pullback
+    obstacle_ok = (cfg.min_obstacle_r <= 0 or near_r is None or near_r >= cfg.min_obstacle_r)
+    hist_ok = (cfg.min_hist_edge <= 0 or rate is None or base is None or analogs < cfg.min_analogs
+               or rate >= base + cfg.min_hist_edge)
+    cool_ok = (cfg.cool_down_after <= 0 or lost_today < cfg.cool_down_after
+               or (score >= cfg.enter_score + cfg.cool_down_score and cons["conflictLevel"] == "LOW"))
     checks = (
         (qc["qualityOk"], f"data quality not OK ({qc['overallDataQuality']}/100"
                           + (f"; {qc['issues'][0]}" if qc["issues"] else "") + ")"),
@@ -145,7 +191,16 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None):
         (lq["status"] in ("PASS", "CAUTION"), f"liquidity against the setup ({lq['summary']})"),
         (mo["status"] in ("PASS", "CAUTION") and mo["momentumBias"] != "AGAINST_SETUP",
          f"momentum not acceptable ({mo['summary']})"),
+        (reaction_ok, f"no real reaction to confirm ({mo['summary']}): "
+         + ("a chop is not an entry; wait for an impulse with the setup, or for a pullback off the extreme that "
+            "holds" if mo["momentumBias"] != "AGAINST_SETUP" else "the momentum is still against the setup")),
         (rk["status"] == "PASS", f"risk/RR not acceptable ({rk['summary']})"),
+        (not major, "the devil's advocate proved the confirmation fake: " + ", ".join(major)
+         + " (the push was undone: do not enter it)"),
+        (obstacle_ok, "a HTF obstacle stands only " + fmt(near_r, 2) + "R before TP1; need "
+         + f"{cfg.min_obstacle_r:g}R of room"),
+        (hist_ok, "history gives no edge: TP1 came before the SL in " + f"{(rate or 0):.0%} of {analogs} past turns, "
+         + f"a random walk gives {(base or 0):.0%} (need +{cfg.min_hist_edge:.0%})"),
         (core_v >= cfg.min_core_supporters,
          f"only {core_v:g} of {len(CORE)} weighted core votes support; need {cfg.min_core_supporters} "
          f"({', '.join(core_s) or 'none'})"),
@@ -162,6 +217,8 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None):
         (not weak, "weak evidence behind: " + ", ".join(i.split(":")[0] for i in weak)),
         (bo < 3 or bo <= bs, "the specialist board is against: "
          + "; ".join(f"{k} ({r[k]['summary']})" for k in b_o)),
+        (cool_ok, f"{lost_today} ENTER NOW lost today: the next one needs score >= "
+                  f"{cfg.enter_score + cfg.cool_down_score} and LOW conflict"),
         (not mem["enterSent"], "ENTER NOW was already sent for this setup"))
     return [(key, text) for key, (ok, text) in zip(GATE_KEYS, checks, strict=True) if not ok]
 
@@ -203,7 +260,8 @@ def run(ctx):
         return decide(ctx, "WAIT", score, conf, [f"possible invalidation, not confirmed: {inv['reason']}"])
     if zt["touchQuality"] == "ZONE_CONSUMED":
         return decide(ctx, "AVOID", score, conf, zt["evidenceAgainst"][:1])
-    found = gates(r, qc, cons, mem, cfg, conf, score, ctx.get("staff"), ctx["setup"], now)
+    found = gates(r, qc, cons, mem, cfg, conf, score, ctx.get("staff"), ctx["setup"], now, ctx["geo"], ctx["m1"],
+                  ctx["m5"], ctx.get("daily") or 0)
     if cfg.live_acceptance and not live_acceptance(setup, ctx["geo"], ctx["bid"], ctx["ask"], ctx["m5"]):
         found.append(("liveAcceptance", "waiting for live acceptance beyond entry and a safe risk margin"))
     failed, keys = [t for _, t in found], [k for k, _ in found]

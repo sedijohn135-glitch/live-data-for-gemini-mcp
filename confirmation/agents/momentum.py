@@ -113,4 +113,5 @@ def run(ctx):
                   recommendation={"PASS": "SUPPORT_ENTRY", "CAUTION": "WAIT"}.get(status, "AVOID"),
                   momentumBias=bias, volatilityRisk=vol, volRatio=round(ratio, 2), efficiency=round(eff, 2),
                   facts={"momentumBias": bias, "regime": vol, "volatilityRisk": vol, "volRatio": round(ratio, 2),
-                         "spikeRatio": round(spike, 2), "spike": vol == "EXTREME" or spike >= 3.0})
+                         "spikeRatio": round(spike, 2), "spike": vol == "EXTREME" or spike >= 3.0,
+                         "pullback": bool(pullback), "efficiency": round(eff, 2)})

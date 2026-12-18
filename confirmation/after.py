@@ -119,8 +119,9 @@ def trade(box, rec, snap, now):
             if fc["falseConfirmation"]:
                 acts.append(("send", "\n".join([f"❌ {title} · KONFIRMIMI DOLI I RREMË",
                                                 *[f"• {x}" for x in fc["proofs"]],
-                                                "Konfirmimi i hyrjes u rrëzua në 30 minutat e para: mendo të "
-                                                "dalësh herët ose ta mbrosh trade-in.", MANUAL])))
+                                                "Konfirmimi i hyrjes u rrëzua në 30 minutat e para: ideja e setup-it "
+                                                "nuk vlen më. Nëse s'ke hyrë, mos hyr; nëse ke hyrë, mbyll me dorë "
+                                                "ose mbaje vetëm me SL në BE — mos prit TP-në.", MANUAL])))
             f["fcDone"] = fc["falseConfirmation"] or now - tr["entry"]["t"] >= first30.AFTER_MS
         acts += notes(f, manager.run(View(data, manager.SPEC.inputs)), title, now)
     return acts

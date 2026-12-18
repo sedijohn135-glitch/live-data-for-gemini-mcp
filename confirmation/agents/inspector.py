@@ -19,7 +19,9 @@ approve it and it is sent. You never decide the entry and you never write the me
     scoring="ENTER NOW is approved only when all hold: the message has 'Final score', 'Why confirmed', a ✅ reason, "
             "'Risks', a ⚠️ note, 'SL: ', 'TP: ' and 'MANUAL MT5 ENTRY ONLY'; final score > 0 with reasons and risk "
             "notes; no report with a hard block (but intake) or a severe flag; at least CONFIRMATION_MIN_CORE_SUPPORTERS "
-            "core agents support; the live price "
+            "core agents support; the reaction is not chop (an impulse or a pullback); no major "
+            "false-confirmation proof; no HTF obstacle closer than CONFIRMATION_MIN_OBSTACLE_R before TP1; the live "
+            "price "
             "beyond the SL, before TP1 and within 1R of the zone's near edge; closed M1 data under 3 min old. Any "
             "other decision: its message must name the setup and end with 'Final status:'. A defect: FAIL (WAIT), the "
             "Final Decision Agent repairs it; none: PASS (approved).",
@@ -63,6 +65,17 @@ def run(ctx):
         if st.get("requiredIfvgLevel") is not None and not (r.get("priceAction", {}).get("facts") or {}).get(
                 "requiredFvgInversionConfirmed"):
             defects.append("the setup's opposing FVG has not been body-closed beyond the required IFVG boundary")
+        mo = r.get("momentum") or {}
+        dist = (r.get("riskReward") or {}).get("distanceR")
+        if (cfg.no_chop_entry and mo.get("momentumBias") == "CHOP"
+                and not (mo.get("facts") or {}).get("pullback")):
+            defects.append("the reaction is chop, not an impulse or a pullback")
+        major = ((r.get("falseConfirm") or {}).get("facts") or {}).get("majorProofs") or []
+        if cfg.no_false_proof and major:
+            defects.append("the devil's advocate proved the confirmation fake: " + ", ".join(major))
+        near_ob = (r.get("htf") or {}).get("nearestObstacleR")
+        if cfg.min_obstacle_r > 0 and near_ob is not None and near_ob < cfg.min_obstacle_r:
+            defects.append(f"a HTF obstacle stands only {near_ob:.2f}R before TP1")
         if bid is None:
             defects.append("no live quote to check the entry against")
         else:
