@@ -16,11 +16,13 @@ zone, the data fresh). A defect sends the product back for repair with the reaso
 approve it and it is sent. You never decide the entry and you never write the message yourself.""",
     inputs=("setup", "final", "message", "reports", "bid", "ask", "dataAgeMs", "cfg", "now"),
     forbidden=NEVER + ("write or change the message", "approve a product with a defect"),
-    scoring="ENTER NOW is approved only when all hold: the message has 'Final score', 'Why confirmed', a ✅ reason, "
-            "'Risks', a ⚠️ note, 'SL: ', 'TP: ' and 'MANUAL MT5 ENTRY ONLY'; final score > 0 with reasons and risk "
+    scoring="ENTER NOW is approved only when all hold: the message opens with the order ticket ('⚡ ', ' — MARKET "
+            "ORDER', 'SL: ', 'TP: ') and carries 'Kontroll para se të hysh', 'Final score', 'Why confirmed', a ✅ "
+            "reason, 'Risks', a ⚠️ note and 'MANUAL MT5 ENTRY ONLY'; final score > 0 with reasons and risk "
             "notes; no report with a hard block (but intake) or a severe flag; at least CONFIRMATION_MIN_CORE_SUPPORTERS "
             "core agents support; the reaction is not chop (an impulse or a pullback); no major "
-            "false-confirmation proof; no HTF obstacle closer than CONFIRMATION_MIN_OBSTACLE_R before TP1; the live "
+            "false-confirmation proof; no HTF obstacle closer than CONFIRMATION_MIN_OBSTACLE_R before TP1; the entry at the "
+            "live price still gives CONFIRMATION_MIN_LIVE_RR to the last TP; the live "
             "price "
             "beyond the SL, before TP1 and within 1R of the zone's near edge; closed M1 data under 3 min old. Any "
             "other decision: its message must name the setup and end with 'Final status:'. A defect: FAIL (WAIT), the "
@@ -28,7 +30,8 @@ approve it and it is sent. You never decide the entry and you never write the me
     output={"approved": "bool", "defects": "[str]", "checked": "int"},
     recommendations=("NO_OPINION", "WAIT"),
 )
-LINES = ("Final score: ", "Why confirmed:", "✅ ", "Risks:", "⚠️ ", "SL: ", "TP: ", "MANUAL MT5 ENTRY ONLY")
+LINES = ("⚡ ", " — MARKET ORDER", "Kontroll para se të hysh:", "Final score: ", "Why confirmed:", "✅ ",
+         "Risks:", "⚠️ ", "SL: ", "TP: ", "MANUAL MT5 ENTRY ONLY")
 
 
 def run(ctx):
@@ -73,6 +76,10 @@ def run(ctx):
         major = ((r.get("falseConfirm") or {}).get("facts") or {}).get("majorProofs") or []
         if cfg.no_false_proof and major:
             defects.append("the devil's advocate proved the confirmation fake: " + ", ".join(major))
+        live_last = ((r.get("riskReward") or {}).get("rrEstimate") or {}).get("last")
+        if cfg.min_live_rr > 0 and live_last is not None and live_last < cfg.min_live_rr:
+            defects.append(f"an entry at this price gives only {live_last:.2f}R to the last TP "
+                           f"(need {cfg.min_live_rr:g}R)")
         near_ob = (r.get("htf") or {}).get("nearestObstacleR")
         if cfg.min_obstacle_r > 0 and near_ob is not None and near_ob < cfg.min_obstacle_r:
             defects.append(f"a HTF obstacle stands only {near_ob:.2f}R before TP1")

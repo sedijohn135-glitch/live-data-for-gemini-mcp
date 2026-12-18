@@ -235,14 +235,18 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
     - **asnjë provë e madhe e konfirmimit të rremë** (qiri i shtytjes i fshirë, engulf kundër, M5 që mbyll përsëri
       brenda zonës): False Confirmation bëhet veto, jo pikë në score (`CONFIRMATION_NO_FALSE_PROOF`);
     - **asnjë obstakull HTF më i afërt se 0.6R para TP1** — nuk hyn drejt një muri (`CONFIRMATION_MIN_OBSTACLE_R`);
+    - **RR i mbetur nga ky çmim:** hyrja bëhet direkt në MT5 me market, prandaj RR-ja matet nga Bid/Ask i tanishëm, jo
+      nga çmimi i planit: duhen të paktën 1.5R deri te TP-ja e fundit (me spread-in), ndryshe hyrja ka ikur
+      (`CONFIRMATION_MIN_LIVE_RR`);
     - **Historiani duhet të ketë avantazh** ndaj random walk (+5 pikë mbi 30+ kthesa të vendosura); 52% kundrejt 49%
       është short pa bazë dhe ENTER NOW nuk del (`CONFIRMATION_MIN_HIST_EDGE`, `CONFIRMATION_MIN_ANALOGS`);
     - **roja ditore bëhet portë:** pas 2 ENTER NOW të humbur në të njëjtën ditë (Tirana), hyrja tjetër kërkon score >=
       ENTER + 10 dhe konflikt LOW (`CONFIRMATION_COOL_DOWN_AFTER`, `CONFIRMATION_COOL_DOWN_SCORE`); shënimi
       ⚠️ ROJA DITORE mbetet në mesazhin e ENTER NOW.
 
-  Pastaj Final Inspector e kontrollon produktin edhe një herë nga të dhënat e para: mesazhi i plotë (score, arsyet ✅,
-  rreziqet ⚠️, SL, TP, "MANUAL MT5 ENTRY ONLY"), vendimi në përputhje me çdo raport, çmimi live ende para TP1 dhe
+  Pastaj Final Inspector e kontrollon produktin edhe një herë nga të dhënat e para: mesazhi i plotë (ticket-i ⚡
+  MARKET ORDER, SL, TP, "Kontroll para se të hysh", score, arsyet ✅, rreziqet ⚠️, "MANUAL MT5 ENTRY ONLY"), vendimi në
+  përputhje me çdo raport, çmimi live ende para TP1 dhe
   brenda 1R nga zona, të dhënat të freskëta. Një defekt e kthen ENTER NOW te Final Decision për riparim (WAIT me
   arsyen); pa defekt, mesazhi futet në kuti dhe dërgohet.
 
@@ -253,14 +257,25 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   - 2R larg ose TP1 i arritur → MISSED_MOVE.
 
   ENTER NOW dërgohet vetëm një herë për setup.
-- **Mesazhet (anglisht, me `· V6` ose `· V13` në krye):** 🟢 ENTER NOW (plani, agjentët, arsyet ✅, rreziqet ⚠️,
-  "MANUAL MT5 ENTRY ONLY"), 🟡 WAIT, 🟠 AVOID, 🔴 INVALIDATED, ⚪ MISSED MOVE / EXPIRED / CANCELLED. Sapo AI thërret
+- **Mesazhet (me `· V6` ose `· V13` në krye):** 🟢 **REAL CONFIRMATION — ENTER NOW**, 🟡 WAIT, 🟠 AVOID,
+  🔴 INVALIDATED, ⚪ MISSED MOVE / EXPIRED / CANCELLED. Sapo AI thërret
   `watch_v6` ose `watch_v13`, vjen 👁 AGJENTËT PO NDJEKIN TREGUN: simboli, burimi, ora kur u dërgua analiza, zonat, SL,
   TP dhe deri kur ndiqen. Pastaj dërgohen vetëm kur ndryshon diçka: prekja e zonës,
   gjendja, vendimi, invalidimi, skadimi, ENTER NOW i parë. Kur vjen analizë e re për të njëjtin simbol dhe burim,
   setup-et e vjetra në pritje anulohen pa njoftim dhe njoftimet e tyre ende në radhë hiqen; mesazhet e dërguara më parë
   në Telegram nuk fshihen. WAIT / AVOID kanë 60 s debounce, 10 min pushim dhe deri 8 për setup; prekja, ENTER NOW
   dhe mbyllja shkojnë gjithmonë.
+- **🟢 REAL CONFIRMATION — ENTER NOW (ticket-i i parë, se hyrja bëhet direkt në MT5 Mobile):**
+  1. `⚡ HYR TANI: SELL BTCUSD — MARKET ORDER` — drejtimi, simboli dhe lloji i urdhrit;
+  2. `SL: 46465.00 (1R = 615.94)` — SL-ja dhe sa është 1R nga çmimi aktual (për volumin);
+  3. `TP: TP1 44245.63 (2.6R) · TP2 43670.80 (3.5R) · TP3 42432.66 (5.6R)` — TP-të dhe sa R janë nga çmimi tani;
+  4. `Çmimi tani: Bid … · Ask …` dhe `⏱ Konfirmimi: HH:MM NY` — çmimi në momentin e konfirmimit;
+  5. `Mos hyr mbi X` (BUY) / `Mos hyr nën X` (SELL) — kufiri i chase-it 0.25R: po e kaloi, kjo hyrje ka ikur;
+  6. `Kontroll para se të hysh` — udhëzimi i MT5, anulimi për spread/lajm, dhe **kur vdes ky konfirmim** (SL, INVALIDATED,
+     ose ❌ KONFIRMIMI DOLI I RREMË brenda 30 min);
+  7. pastaj setup-i, score-i, `Why confirmed` ✅, agjentët, matjet, rreziqet ⚠️ dhe `Final status: REAL CONFIRMATION —
+     ENTER NOW · MANUAL MT5 ENTRY ONLY`.
+  Pa këto rreshta mesazhi nuk dërgohet: Final Inspector e kthen ENTER NOW për rregullim.
 - **Pas vendimit agjentët nuk ndalen (mesazhet shqip):**
   - **Pas ENTER NOW** ndjekin trade-in deri në 7 ditë: 📈 gjysma e rrugës drejt TP-së, ✅ TP1 (mbyll 1/2, SL në BE),
     🏆 TP2, 🛑 SL, ⚖️ BE. Trade Health Manager paralajmëron me prova: 🔴 RREZIK (strukturë e thyer, displacement
@@ -298,6 +313,7 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   | `CONFIRMATION_MIN_OBSTACLE_R` | `0.6` | obstakulli më i afërt HTF para TP1 duhet të jetë të paktën kaq larg (0 = fikur) |
   | `CONFIRMATION_MIN_HIST_EDGE` | `0.05` | avantazhi minimal i Historianit mbi random walk (0 = fikur) |
   | `CONFIRMATION_MIN_ANALOGS` | `30` | kthesa të vendosura që duhen që Historiani të mund të vërë veto (8–1000) |
+  | `CONFIRMATION_MIN_LIVE_RR` | `1.5` | RR i mbetur nga çmimi i tanishëm deri te TP-ja e fundit (0 = fikur) |
   | `CONFIRMATION_COOL_DOWN_AFTER` | `2` | pas kaq ENTER NOW të humbur sot kërkohet score +10 dhe konflikt LOW (0 = fikur) |
   | `CONFIRMATION_COOL_DOWN_SCORE` | `10` | pikët shtesë që kërkon roja ditore (0–30) |
   | `CONFIRMATION_LIVE_ACCEPTANCE` | `true` | `false` çaktivizon vetëm portën e pranimit live |

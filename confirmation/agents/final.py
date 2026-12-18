@@ -35,7 +35,9 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "into the zone; CONFIRMATION_NO_FALSE_PROOF); no HTF obstacle closer than CONFIRMATION_MIN_OBSTACLE_R "
             "before TP1; a history with an edge over the random walk on CONFIRMATION_MIN_ANALOGS+ decided turns "
             "(CONFIRMATION_MIN_HIST_EDGE); after CONFIRMATION_COOL_DOWN_AFTER lost ENTER NOWs today, the score >= "
-            "ENTER + CONFIRMATION_COOL_DOWN_SCORE and conflict LOW; Risk/RR PASS; "
+            "ENTER + CONFIRMATION_COOL_DOWN_SCORE and conflict LOW; Risk/RR PASS; the entry at the live price still "
+            "gives CONFIRMATION_MIN_LIVE_RR to the last TP (the move may have run: a market entry is measured from "
+            "this price); "
             "CONFIRMATION_MIN_CORE_SUPPORTERS (default 2) of the 5 core agents supporting; conflict within "
             "CONFIRMATION_MAX_CONFLICT_LEVEL and never HIGH; confidence >= CONFIRMATION_MIN_CONFIDENCE; no major "
             "risk; against the H4 trend only with a confirmed liquidity reclaim, manipulation in favour or confirmed "
@@ -94,9 +96,9 @@ def confidence(r, qc, cons):
 
 
 GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
-             "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "riskReward", "falseProof",
-             "htfObstacle", "histEdge", "coreSupporters", "conflict", "confidence", "majorRisks", "adverseHTF",
-             "h4Trend", "score", "weakEvidence", "board", "coolDown", "alreadySent")
+             "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "riskReward", "liveRR",
+             "falseProof", "htfObstacle", "histEdge", "coreSupporters", "conflict", "confidence", "majorRisks",
+             "adverseHTF", "h4Trend", "score", "weakEvidence", "board", "coolDown", "alreadySent")
 
 
 def controlled_pullback(g, m1, m5):
@@ -168,6 +170,8 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, 
         reaction_ok = pullback
     else:  # NEUTRAL: a drift is acceptable at the zone; away from it only on a controlled pullback off the extreme
         reaction_ok = not away or pullback
+    live_last = (rk.get("rrEstimate") or {}).get("last")
+    live_rr = cfg.min_live_rr <= 0 or live_last is None or live_last >= cfg.min_live_rr  # market entry, not the plan
     obstacle_ok = (cfg.min_obstacle_r <= 0 or near_r is None or near_r >= cfg.min_obstacle_r)
     hist_ok = (cfg.min_hist_edge <= 0 or rate is None or base is None or analogs < cfg.min_analogs
                or rate >= base + cfg.min_hist_edge)
@@ -195,6 +199,9 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, 
          + ("a chop is not an entry; wait for an impulse with the setup, or for a pullback off the extreme that "
             "holds" if mo["momentumBias"] != "AGAINST_SETUP" else "the momentum is still against the setup")),
         (rk["status"] == "PASS", f"risk/RR not acceptable ({rk['summary']})"),
+        (live_rr, f"an entry at this price gives only {fmt((rk.get('rrEstimate') or {}).get('last'), 2)}R to "
+                  f"TP{len(st.get('takeProfits') or ())} (need {cfg.min_live_rr:g}R): the move already ran - do not "
+                  "enter at market, wait for a pullback"),
         (not major, "the devil's advocate proved the confirmation fake: " + ", ".join(major)
          + " (the push was undone: do not enter it)"),
         (obstacle_ok, "a HTF obstacle stands only " + fmt(near_r, 2) + "R before TP1; need "

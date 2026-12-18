@@ -8,21 +8,24 @@ SPEC = Spec(
     prompt="""You are the Telegram Reporter Agent. Your responsibility is to convert the Final Decision Agent output
 into a clear Telegram message for a human trader who will manually decide whether to enter in MT5 Mobile. You must
 not exaggerate certainty. You must include score, reasons, risks, and manual-only reminder.""",
-    inputs=("setup", "final", "reports", "bid", "ask", "memory"),
+    inputs=("setup", "final", "reports", "bid", "ask", "memory", "now"),
     forbidden=NEVER[:3] + ("change, soften or upgrade the decision", "drop the score, the reasons, the risks or the "
                                                                        "manual-only reminder"),
-    scoring="No scoring: the templates ENTER NOW (green: core agents, the specialist board, the measurements, the "
-            "HTF reason, reasons, risks), WAIT (yellow), INVALIDATED (red), and AVOID / MISSED MOVE / EXPIRED / "
+    scoring="No scoring: the templates ENTER NOW (green: first the order ticket - direction, symbol, MARKET ORDER, "
+            "SL with 1R, the TPs in R, the live quote, the price he may no longer enter at, the time of the "
+            "confirmation - then the setup, the score, why confirmed, what to check before entering and when this "
+            "confirmation dies, the agents, the measurements, the HTF reason, risks), WAIT (yellow), INVALIDATED "
+            "(red), and AVOID / MISSED MOVE / EXPIRED / "
             "CANCELLED, filled only from the Final Decision Agent's output and the agents' reports, plus a line "
             "saying what the agents keep following after a decision that ends the setup.",
     output={"text": "the Telegram message"},
     recommendations=("NO_OPINION",),
 )
-TITLE = {"ENTER NOW": "🟢 MULTI-AGENT CONFIRMATION — ENTER NOW", "WAIT": "🟡 MULTI-AGENT CONFIRMATION — WAIT",
+TITLE = {"ENTER NOW": "🟢 REAL CONFIRMATION — ENTER NOW", "WAIT": "🟡 MULTI-AGENT CONFIRMATION — WAIT",
          "AVOID": "🟠 MULTI-AGENT CONFIRMATION — AVOID", "INVALIDATED": "🔴 MULTI-AGENT CONFIRMATION — INVALIDATED",
          "EXPIRED": "⚪ MULTI-AGENT CONFIRMATION — EXPIRED", "MISSED_MOVE": "⚪ MULTI-AGENT CONFIRMATION — MISSED MOVE",
          "CANCELLED": "⚪ MULTI-AGENT CONFIRMATION — CANCELLED"}
-STATUS = {"ENTER NOW": "ENTER NOW — MANUAL MT5 ENTRY ONLY", "WAIT": "WAIT — NO MANUAL ENTRY YET",
+STATUS = {"ENTER NOW": "REAL CONFIRMATION — ENTER NOW · MANUAL MT5 ENTRY ONLY", "WAIT": "WAIT — NO MANUAL ENTRY YET",
           "AVOID": "AVOID — DO NOT ENTER NOW", "INVALIDATED": "CANCELLED — DO NOT ENTER",
           "EXPIRED": "EXPIRED — DO NOT ENTER", "MISSED_MOVE": "MISSED MOVE — DO NOT CHASE",
           "CANCELLED": "CANCELLED — DO NOT ENTER"}
@@ -44,7 +47,8 @@ def run(ctx):
     d, dec = st["digits"], fin["finalDecision"]
     f = lambda x: fmt(x, d)  # noqa: E731
     src = source_tag(st)
-    head = [f"{TITLE[dec]} · {src}", "", f"Source: {src}", f"Pair: {st['symbol']}", f"Direction: {st['direction']}",
+    title = f"{TITLE[dec]} · {src}"
+    head = [title, "", f"Source: {src}", f"Pair: {st['symbol']}", f"Direction: {st['direction']}",
             f"Setup ID: {st['setupId']}", *([f"Setup: {st['name']}"] if st.get("name") else []),
             f"Current price: Bid {f(ctx['bid'])} · Ask {f(ctx['ask'])}",
             f"Zone: {f(st['zoneLow'])} – {f(st['zoneHigh'])}"]
@@ -58,8 +62,33 @@ def run(ctx):
                  if k in r and r[k]["status"] != "NOT_APPLICABLE"]
         facts = ([f"📐 {r['metrics']['summary']}"] if r.get("metrics", {}).get("status") == "PASS" else []) \
             + ([f"🏛 {r['htf']['reason']}"] if r.get("htf", {}).get("confluences") else [])
-        body = head + plan + ["", "Agent summary:", *rows] + (["", "Specialist board:", *board] if board else []) \
-            + ([""] + facts if facts else []) + ["", "Why confirmed:"] + [f"✅ {x}" for x in reasons] \
+        # The order ticket first: the owner opens MT5 Mobile and enters at market, so direction, symbol, SL,
+        # TP in R multiples and the price he may no longer enter at are the first thing he reads.
+        entry = (ctx["ask"] if st["direction"] == "BUY" else ctx["bid"]) or ctx["bid"] or ctx["ask"]
+        risk = abs(entry - st["stopLoss"]) if entry is not None else 0
+        at_r = lambda t: f"{(abs(t - entry) / risk):.1f}R" if risk > 0 and t is not None else "-"  # noqa: E731
+        tps = " · ".join(f"TP{i} {f(t)} ({at_r(t)})" for i, t in enumerate(st["takeProfits"], 1)) or "none"
+        ticket = [f"⚡ HYR TANI: {st['direction']} {st['symbol']} — MARKET ORDER",
+                  f"SL: {f(st['stopLoss'])}" + (f" (1R = {risk:.{d}f})" if risk > 0 else ""), f"TP: {tps}",
+                  f"Çmimi tani: Bid {f(ctx['bid'])} · Ask {f(ctx['ask'])}"]
+        if ctx.get("now") is not None:
+            ticket.append(f"⏱ Konfirmimi: {hm(ctx['now'])}")
+        chase = (r.get("riskReward") or {}).get("chaseLimit")
+        if chase is not None:
+            ticket.append(f"Mos hyr {'mbi' if st['direction'] == 'BUY' else 'nën'} {f(chase)} "
+                          "(0.25R larg: kjo hyrje ka ikur)")
+        guards = [f"• MT5 Mobile: New order → {st['direction']} {st['symbol']} → Market Execution; volumin e vendos ti",
+                  "• Anulo nëse spread-i është anormal ose ka lajm të fortë (shih Risks)",
+                  f"• Ky konfirmim vdes: çmimi prek SL {f(st['stopLoss'])}, vjen INVALIDATED, ose brenda 30 min vjen "
+                  "❌ KONFIRMIMI DOLI I RREMË — atëherë mos prit TP-në"]
+        info = [f"Source: {src}", f"Pair: {st['symbol']}", f"Direction: {st['direction']}",
+                f"Setup ID: {st['setupId']}", *([f"Setup: {st['name']}"] if st.get("name") else []),
+                f"Zone: {f(st['zoneLow'])} – {f(st['zoneHigh'])}"]
+        body = [title, ""] + ticket + [""] + info + [f"Final score: {fin['finalScore']}/100 · "
+                                                    f"Final confidence: {fin['finalConfidence']}/100", "",
+                                     "Why confirmed:"] + [f"✅ {x}" for x in reasons] \
+            + ["", "Kontroll para se të hysh:", *guards, "", "Agent summary:", *rows] \
+            + (["", "Specialist board:", *board] if board else []) + ([""] + facts if facts else []) \
             + ["", "Risks:"] + [f"⚠️ {x}" for x in fin["riskNotes"]]
     elif dec in ("WAIT", "AVOID"):
         zt = r.get("zoneTouch", {})

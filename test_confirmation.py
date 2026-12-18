@@ -28,10 +28,12 @@ BUY = dict(side="LONG", zone_low=2000, zone_high=2004, entry=2002, sl=1992, tps=
 SELL = dict(side="SHORT", zone_low=1996, zone_high=2000, entry=1998, sl=2008, tps=[1975, 1955], invalidation=0, name="")
 RAW = dict(setupId="X:H", source="MASTER_V6", pair="XAUUSD", direction="BUY", zoneLow=2000, zoneHigh=2004, entry=2002,
            stopLoss=1992, takeProfits=[2025, 2045], invalidation=1992, timeframe="H1", digits=2)
-ENTER_LINES = ("🟢 MULTI-AGENT CONFIRMATION — ENTER NOW", "Pair: XAUUSD", "Direction: ", "Setup ID: ",
-               "Current price: ", "Zone: ", "SL: ", "TP: ", "Final score: ", "Final confidence: ", "Agent summary:",
-               "Price Action: ", "Market Structure: ", "Liquidity: ", "Momentum: ", "Risk/RR: ", "Invalidation: ",
-               "Why confirmed:", "✅ ", "Risks:", "⚠️ ", "Final status: ENTER NOW — MANUAL MT5 ENTRY ONLY")
+ENTER_LINES = ("🟢 REAL CONFIRMATION — ENTER NOW", "Pair: XAUUSD", "Direction: ", "Setup ID: ",
+               "⚡ HYR TANI: ", " — MARKET ORDER", "SL: ", "(1R = ", "TP: TP1 ", "(1.0R)", "Çmimi tani: Bid ",
+               "⏱ Konfirmimi: ", "Mos hyr ", "Zone: ", "Final score: ", "Final confidence: ",
+               "Kontroll para se të hysh:", "Agent summary:", "Price Action: ", "Market Structure: ", "Liquidity: ",
+               "Momentum: ", "Risk/RR: ", "Invalidation: ", "Why confirmed:", "✅ ", "Risks:", "⚠️ ",
+               "Final status: REAL CONFIRMATION — ENTER NOW · MANUAL MT5 ENTRY ONLY")
 
 
 def textbook(mirror=False):
@@ -214,10 +216,12 @@ def check_textbook():
         assert len(enter) == 1 and enter[0][0] - first_pass >= final.HOLD_MS and calls[-1] == enter[0], \
             (enter, calls[-3:])
         texts = [text for _, text in box["outbox"]]
-        sent = [t for t in texts if "MULTI-AGENT CONFIRMATION — " in t.splitlines()[0]]
+        sent = [t for t in texts if t.splitlines()[0].startswith(("🟡 MULTI-AGENT CONFIRMATION — WAIT",
+                                                                  "🟢 REAL CONFIRMATION — ENTER NOW"))]
         assert len(sent) == 2 and sent[0].startswith("🟡 MULTI-AGENT CONFIRMATION — WAIT"), texts
         assert all(line in sent[1] for line in ENTER_LINES), sent[1]
         assert ("Direction: SELL" if mirror else "Direction: BUY") in sent[1] and "Do not chase" in sent[1]
+        assert ("Mos hyr nën " if mirror else "Mos hyr mbi ") in sent[1], sent[1]
         assert "not a guarantee" in sent[1] and "News calendar unavailable" in sent[1], sent[1]
         heads = [t.splitlines()[0].split(" · ")[-1] for t in texts if t not in sent]  # the agents follow the trade
         assert "TP1 U ARRIT" in heads and "SL U PREK" not in heads, heads
@@ -431,7 +435,9 @@ def check_real_confirmation():
 
 def check_real_confirmation_vetoes():
     """Each new veto alone holds the clean setup back, with its own gate named: a major false-confirmation proof, a
-    HTF obstacle inside the room to TP1, a history without an edge, and a losing day (the cool-down)."""
+    HTF obstacle inside the room to TP1, an entry at this price with less than 1.5R left to the last TP (the move
+    ran), a
+    history without an edge, and a losing day (the cool-down)."""
     def captor():
         calls = []
 
@@ -453,6 +459,11 @@ def check_real_confirmation_vetoes():
         out = original(ctx)
         return out if out["status"] == "NOT_APPLICABLE" else {**out, "nearestObstacleR": 0.3}
 
+    def ran_away(original, ctx):
+        out = original(ctx)
+        return out if out["status"] == "NOT_APPLICABLE" else {**out, "rrEstimate": {**(out.get("rrEstimate") or {}),
+                                                                              "tp1": 0.4, "last": 0.8}}
+
     def coin_flip(original, ctx):
         out = original(ctx)
         return {**out, "analogs": 120, "hitRateTP1": 0.51, "randomBaseline": 0.49, "status": "CAUTION",
@@ -460,7 +471,7 @@ def check_real_confirmation_vetoes():
                 "summary": "M5: TP1 before SL in 51% of 120 past turns (random 49%), median run 3.2 ATR"}
 
     for module, patch, key in ((false_confirm, fake_proof, "falseProof"), (htf, wall, "htfObstacle"),
-                               (historian, coin_flip, "histEdge")):
+                               (risk, ran_away, "liveRR"), (historian, coin_flip, "histEdge")):
         calls, spy = captor()
         with patched(module, patch), patched(final, spy):
             box, timeline, _ = textbook_run(step=10)
@@ -512,8 +523,9 @@ def check_inspector():
     st = intake.run({"raw": dict(RAW, timestamp=DAY2(15, 0)), "now": DAY2(15, 1), "maxAgeMin": 240})["setup"]
     reps = {k: {"hardBlock": False, "status": "PASS", "riskFlags": [], "recommendation": "SUPPORT_ENTRY"} for k in CORE}
     fin = {"finalDecision": "ENTER NOW", "finalScore": 80, "mainReasons": ["x"], "riskNotes": ["y"]}
-    msg = "Setup ID: X:H\nSL: 1992\nTP: 2025\nFinal score: 80\nWhy confirmed:\n✅ x\nRisks:\n⚠️ y\n" \
-          "Final status: ENTER NOW — MANUAL MT5 ENTRY ONLY"
+    msg = "Setup ID: X:H\n⚡ HYR TANI: BUY XAUUSD — MARKET ORDER\nSL: 1992\nTP: 2025\n" \
+          "Kontroll para se të hysh:\n• x\nFinal score: 80\nWhy confirmed:\n✅ x\nRisks:\n⚠️ y\n" \
+          "Final status: REAL CONFIRMATION — ENTER NOW · MANUAL MT5 ENTRY ONLY"
     ok = inspector.run({"setup": st, "final": fin, "message": msg, "reports": reps, "bid": 2003.0, "ask": 2003.25,
                         "dataAgeMs": 20_000, "cfg": CFG})
     assert ok["approved"] and not validate(ok, inspector.SPEC), ok
@@ -763,6 +775,7 @@ def check_config():
     keys = ("CONFIRMATION_SYSTEM_ENABLED", "CONFIRMATION_MODE", "CONFIRMATION_ENTER_SCORE", "CONFIRMATION_WAIT_SCORE",
             "CONFIRMATION_MIN_CONFIDENCE", "CONFIRMATION_MIN_CORE_SUPPORTERS", "CONFIRMATION_MAX_CONFLICT_LEVEL",
             "CONFIRMATION_AGENT_INTERVAL_MS", "CONFIRMATION_NO_CHOP_ENTRY", "CONFIRMATION_MIN_OBSTACLE_R",
+            "CONFIRMATION_MIN_LIVE_RR",
             "CONFIRMATION_MIN_HIST_EDGE", "CONFIRMATION_COOL_DOWN_AFTER",
             "CONFIRMATION_MAX_SETUP_AGE_MINUTES")
     saved = {k: os.environ.pop(k, None) for k in keys}
@@ -773,13 +786,15 @@ def check_config():
                           CONFIRMATION_WAIT_SCORE="75", CONFIRMATION_MIN_CORE_SUPPORTERS="4",
                           CONFIRMATION_MAX_CONFLICT_LEVEL="HIGH", CONFIRMATION_AGENT_INTERVAL_MS="5",
                           CONFIRMATION_NO_CHOP_ENTRY="false", CONFIRMATION_MIN_OBSTACLE_R="0.4",
+                          CONFIRMATION_MIN_LIVE_RR="2.0",
                           CONFIRMATION_MIN_HIST_EDGE="0.1", CONFIRMATION_COOL_DOWN_AFTER="3",
                           CONFIRMATION_MAX_SETUP_AGE_MINUTES="abc")
         config.settings.cache_clear()
         c = config.settings()
         assert (c.enabled, c.mode, c.enter_score, c.wait_score, c.min_core_supporters, c.max_conflict, c.interval_ms,
                 c.max_age_min) == (True, "simulation", 70, 60, 4, "MEDIUM", 250, 240), c
-        assert (c.no_chop_entry, c.min_obstacle_r, c.min_hist_edge, c.cool_down_after) == (False, 0.4, 0.1, 3), c
+        assert (c.no_chop_entry, c.min_obstacle_r, c.min_live_rr, c.min_hist_edge, c.cool_down_after) == \
+            (False, 0.4, 2.0, 0.1, 3), c
     finally:
         for k, v in saved.items():
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
@@ -996,7 +1011,7 @@ def check_supervisor():
     supervisor.gate_costs(box, dict(rec, enterSent=True), True)  # an entry is not held back by a gate
     assert box["gates"] == {"score": [1, 1], "coreSupporters": [1, 1]}, box
     assert "score 1 fitues / 1 humbës" in accountant.month_report(box, "2026-12")
-    assert len(set(final.GATE_KEYS)) == 28
+    assert len(set(final.GATE_KEYS)) == 29
 
 
 def check_facts_and_manipulation():
@@ -1367,7 +1382,7 @@ def check_v6_ote_reversal():
         assert r_rec["state"] == "CONFIRMED_ENTRY" and r_rec["enterSent"], (mirror, tl)
         assert seen_enter and seen_enter[0][0] is False and seen_enter[0][1] == "AGAINST", seen_enter
         msgs = [txt for _, txt in b_box["outbox"]]
-        assert any("🟢 MULTI-AGENT CONFIRMATION — ENTER NOW · V6" in m for m in msgs), msgs
+        assert any("🟢 REAL CONFIRMATION — ENTER NOW · V6" in m for m in msgs), msgs
         assert any("TP1 U ARRIT" in m for m in msgs) and not any("SL U PREK" in m for m in msgs), msgs
 
     # 3) Fast spike to 3691.4 (closes an M5 CHoCH > 3690.2, too late for Risk/RR) -> pullback to 3687.8 -> ENTER NOW
