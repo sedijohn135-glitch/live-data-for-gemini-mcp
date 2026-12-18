@@ -298,8 +298,9 @@ def check_live_acceptance_and_new_m1():
 
 
 def check_institution():
-    """The footprint reader: the institution's signs are named and weighed from closed candles, and without one the
-    entry does not print. Absorption and a defended level count 2 each, distribution counts -2, quiet nothing."""
+    """The footprint reader: the institution's signs are named and weighed from closed candles and their tick volume,
+    and without one the entry does not print. Absorption and a defended level count 2 each, distribution counts -2,
+    a quiet band is nobody's fight, a push on no volume does not count and a climax is refused."""
     st = intake.run({"raw": dict(RAW, timestamp=DAY2(15, 0)), "now": DAY2(15, 1), "maxAgeMin": 240})["setup"]
     g, t0 = geo(st), DAY2(15, 0)
 
@@ -322,6 +323,27 @@ def check_institution():
     assert names(sold) == ["DISTRIBUTION"] and sold["weight"] == -2 and sold["status"] == "FAIL", sold["footprints"]
     quiet = read([(2004.5, 2004.7, 2004.3, 2004.6)] * 5)  # a quiet line is not a fight at the level
     assert quiet["weight"] == 0 and not quiet["footprints"] and "no institutional footprint" in quiet["summary"], quiet
+
+    # tick volume: the same geometry reads differently when the feed says who was there
+    def read_vol(rows, vols):
+        pre = [(t0 - 15 * MIN + i * MIN, 2004.5, 2004.7, 2004.3, 2004.6, 100.0) for i in range(15)]
+        m1 = pre + [(t0 + i * MIN, o, h, lo, c, vols[i]) for i, (o, h, lo, c) in enumerate(rows)]
+        return institution.run({"setup": st, "geo": g, "m1": m1, "m5": m1,
+                                "touch": {"touched": True, "visitStart": t0, "touchTime": t0, "touchPrice": 2003.0}})
+
+    fight = [(2006.0, 2006.3, 2003.0, 2006.1), (2006.1, 2006.4, 2002.9, 2006.2), (2006.2, 2006.5, 2003.1, 2005.8),
+             (2005.8, 2006.0, 2003.2, 2005.9)]
+    heavy = read_vol(fight, [400.0] * 4)  # the same band, on 4x the volume: somebody was there
+    assert heavy["volumeAvailable"] and "ABSORPTION" in names(heavy) and "tick volume" in heavy["footprints"][0], heavy
+    light = read_vol(fight, [40.0] * 4)  # the same band on quiet volume: nobody's fight, no absorption
+    assert light["volumeAvailable"] and "ABSORPTION" not in names(light), light["footprints"]
+    push = [(2002.0, 2002.4, 2001.6, 2002.1)] * 9 + [(2002.1, 2004.0, 2002.0, 2003.8)]
+    weak = read_vol(push, [100.0] * 9 + [30.0])  # a push without volume: the displacement does not count alone
+    assert "WEAK_VOLUME_PUSH" in names(weak) and weak["weight"] == 0, weak["footprints"]
+    strong = read_vol(push, [100.0] * 9 + [300.0])
+    assert "WEAK_VOLUME_PUSH" not in names(strong) and strong["weight"] == 2, strong["footprints"]
+    climax = read_vol([(2002.0, 2002.4, 2001.6, 2002.1)] * 9 + [(2002.1, 2006.0, 2002.0, 2002.6)], [100.0] * 9 + [500.0])
+    assert names(climax) == ["VOLUME_CLIMAX"] and climax["weight"] == -2, climax["footprints"]
 
     def silent(original, ctx):
         out = original(ctx)
