@@ -44,7 +44,9 @@ def impulse(bars, j, bull=True):
 def run(ctx):
     t, g, m1, m5 = ctx["touch"], ctx["geo"], ctx["m1"], ctx["m5"]
     if not t["touched"]:
-        return not_applicable(SPEC, "zone not touched yet", signals=[], facts={"requiredFvgInversionConfirmed": False})
+        return not_applicable(SPEC, "zone not touched yet", signals=[], facts={"requiredFvgInversionConfirmed": False,
+                                                                              "displacementM5": False,
+                                                                              "displacementTime": None})
     d = ctx["setup"]["digits"]
     required_ifvg = ctx["setup"].get("requiredIfvgLevel")
     ifvg_confirmed = False
@@ -59,8 +61,10 @@ def run(ctx):
         return report(SPEC, "CAUTION", 45, 40, needs_more_data=True, recommendation="WAIT",
                       evidence_against=["no closed M1 candle since the touch yet"],
                       summary="waiting for the first closed candle after the touch", signals=[],
-                      facts={"requiredFvgInversionConfirmed": ifvg_confirmed})
+                      facts={"requiredFvgInversionConfirmed": ifvg_confirmed, "displacementM5": False,
+                             "displacementTime": None})
     pos, neg, signals = {}, [], []
+    disp = {}  # timeframe -> the time of its latest displacement candle: real confirmation wants the M5
 
     def best(name, points, text):
         if points > pos.get(name, (0, ""))[0]:
@@ -79,6 +83,7 @@ def run(ctx):
             best("displacement", 20 if tf == "M5" else 15,
                  f"{tf} {hm(bars[j][0])} displacement {'up' if g.s > 0 else 'down'} "
                  f"({displacement(bars, j):.1f}x ATR, close {fmt(g.px(bars[j][4]), d)})")
+            disp[tf] = bars[j][0]
     if m1[-1][4] > g.near:
         best("reclaim", 12, f"M1 closed back {'above' if g.s > 0 else 'below'} the zone ({fmt(g.px(m1[-1][4]), d)})")
     if post5 and m5[-1][4] > g.near:
@@ -121,4 +126,6 @@ def run(ctx):
                   summary=(", ".join(signals) or "no reaction yet") + f" ({len(post)} M1 since the touch)"
                   + (f"; against: {', '.join(f for f, _ in neg)}" if neg else ""),
                   recommendation="SUPPORT_ENTRY" if status == "PASS" else "WAIT" if score >= 35 else "AVOID",
-                  signals=signals, facts={"requiredFvgInversionConfirmed": ifvg_confirmed})
+                  signals=signals, facts={"requiredFvgInversionConfirmed": ifvg_confirmed,
+                                          "displacementM5": "M5" in disp,
+                                          "displacementTime": max(disp.values()) if disp else None})

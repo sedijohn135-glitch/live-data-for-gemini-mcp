@@ -19,6 +19,13 @@ class Config:
     max_conflict: str = "MEDIUM"  # LOW | MEDIUM: the most conflict an ENTER NOW tolerates (HIGH never)
     live_acceptance: bool = True
     require_new_m1: bool = True
+    no_chop_entry: bool = True    # away from the zone the reaction must be an impulse or a controlled pullback, never chop
+    no_false_proof: bool = True   # a major false-confirmation proof (the push undone) vetoes ENTER NOW
+    min_obstacle_r: float = 0.6   # no HTF obstacle closer than this to TP1 (0: off)
+    min_hist_edge: float = 0.05   # the history's hit rate must beat the random walk by this much on MIN_ANALOGS+ turns (0: off)
+    min_analogs: int = 30         # decided turns the Historian needs before its base rate can veto
+    cool_down_after: int = 2      # after this many lost ENTER NOWs today the next one needs a much stronger score (0: off)
+    cool_down_score: int = 10     # the extra score the cool-down demands
     hold_ms: int = 60_000
     interval_ms: int = 1000
     max_age_min: int = 240
@@ -57,13 +64,13 @@ def _int(key, default, lo, hi):
     return value
 
 
-def _float(key):
+def _float(key, default=0.0):
     raw = _get(key)
     try:
-        return max(0.0, float(raw)) if raw else 0.0
+        return max(0.0, float(raw)) if raw else default
     except ValueError:
-        log.warning("%s=%r is not a number: ignored", key, raw)
-        return 0.0
+        log.warning("%s=%r is not a number: using %s", key, raw, default)
+        return default
 
 
 def _pairs(key):
@@ -99,6 +106,13 @@ def settings():
                   min_core_supporters=_int("CONFIRMATION_MIN_CORE_SUPPORTERS", 2, 2, 5),
                   live_acceptance=_bool("CONFIRMATION_LIVE_ACCEPTANCE"),
                   require_new_m1=_bool("CONFIRMATION_REQUIRE_NEW_M1"),
+                  no_chop_entry=_bool("CONFIRMATION_NO_CHOP_ENTRY"),
+                  no_false_proof=_bool("CONFIRMATION_NO_FALSE_PROOF"),
+                  min_obstacle_r=min(_float("CONFIRMATION_MIN_OBSTACLE_R", 0.6), 5.0),
+                  min_hist_edge=min(_float("CONFIRMATION_MIN_HIST_EDGE", 0.05), 0.5),
+                  min_analogs=_int("CONFIRMATION_MIN_ANALOGS", 30, 8, 1000),
+                  cool_down_after=_int("CONFIRMATION_COOL_DOWN_AFTER", 2, 0, 10),
+                  cool_down_score=_int("CONFIRMATION_COOL_DOWN_SCORE", 10, 0, 30),
                   hold_ms=_int("CONFIRMATION_HOLD_MS", 60_000, 2_000, 600_000),
                   max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
                   max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),

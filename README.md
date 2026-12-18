@@ -227,6 +227,19 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   - asnjë hard block, të dhëna të mira, konflikt jo HIGH, confidence >= 60 dhe asnjë rrezik i madh (p.sh. model i
     fortë i kundërt, kurth likuiditeti, konfirmim i rremë, M15 / M5 / M1 të gjitha kundër);
   - bordi i specialistëve jo kundër (më pak se 3 kundër, ose jo më shumë kundër se pro).
+  - **konfirmimi duhet të jetë real (mësimi i 18.12.2026, BTCUSD SELL 12:00 NY: score 84, PA 100, Structure 100 dhe
+    prapë i rremë):**
+    - një reagim **chop nuk është hyrje** — sido që të dalë score-i; larg zonës (mbi 0.25R) edhe NEUTRAL lejohet vetëm
+      si **pullback i kontrolluar** (qiri i fundit mbyll drejt zonës, jo duke shtypur ekstremin); impuls me setupin
+      kalon gjithmonë. Fiket me `CONFIRMATION_NO_CHOP_ENTRY=false`;
+    - **asnjë provë e madhe e konfirmimit të rremë** (qiri i shtytjes i fshirë, engulf kundër, M5 që mbyll përsëri
+      brenda zonës): False Confirmation bëhet veto, jo pikë në score (`CONFIRMATION_NO_FALSE_PROOF`);
+    - **asnjë obstakull HTF më i afërt se 0.6R para TP1** — nuk hyn drejt një muri (`CONFIRMATION_MIN_OBSTACLE_R`);
+    - **Historiani duhet të ketë avantazh** ndaj random walk (+5 pikë mbi 30+ kthesa të vendosura); 52% kundrejt 49%
+      është short pa bazë dhe ENTER NOW nuk del (`CONFIRMATION_MIN_HIST_EDGE`, `CONFIRMATION_MIN_ANALOGS`);
+    - **roja ditore bëhet portë:** pas 2 ENTER NOW të humbur në të njëjtën ditë (Tirana), hyrja tjetër kërkon score >=
+      ENTER + 10 dhe konflikt LOW (`CONFIRMATION_COOL_DOWN_AFTER`, `CONFIRMATION_COOL_DOWN_SCORE`); shënimi
+      ⚠️ ROJA DITORE mbetet në mesazhin e ENTER NOW.
 
   Pastaj Final Inspector e kontrollon produktin edhe një herë nga të dhënat e para: mesazhi i plotë (score, arsyet ✅,
   rreziqet ⚠️, SL, TP, "MANUAL MT5 ENTRY ONLY"), vendimi në përputhje me çdo raport, çmimi live ende para TP1 dhe
@@ -280,6 +293,13 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   | `CONFIRMATION_MIN_CONFIDENCE` | `60` | confidence minimale për ENTER NOW |
   | `CONFIRMATION_MIN_CORE_SUPPORTERS` | `2` | minimumi i weighted core votes pro (2–5); Price Action dhe Risk/RR përsëri kërkohen PASS |
   | `CONFIRMATION_MAX_CONFLICT_LEVEL` | `MEDIUM` | `LOW` ose `MEDIUM`; HIGH nuk lejon kurrë ENTER NOW |
+  | `CONFIRMATION_NO_CHOP_ENTRY` | `true` | `false` fik vetoin e chop-it; reagimi duhet impuls ose pullback i kontrolluar |
+  | `CONFIRMATION_NO_FALSE_PROOF` | `true` | `false` nuk e bllokon provën e madhe të konfirmimit të rremë |
+  | `CONFIRMATION_MIN_OBSTACLE_R` | `0.6` | obstakulli më i afërt HTF para TP1 duhet të jetë të paktën kaq larg (0 = fikur) |
+  | `CONFIRMATION_MIN_HIST_EDGE` | `0.05` | avantazhi minimal i Historianit mbi random walk (0 = fikur) |
+  | `CONFIRMATION_MIN_ANALOGS` | `30` | kthesa të vendosura që duhen që Historiani të mund të vërë veto (8–1000) |
+  | `CONFIRMATION_COOL_DOWN_AFTER` | `2` | pas kaq ENTER NOW të humbur sot kërkohet score +10 dhe konflikt LOW (0 = fikur) |
+  | `CONFIRMATION_COOL_DOWN_SCORE` | `10` | pikët shtesë që kërkon roja ditore (0–30) |
   | `CONFIRMATION_LIVE_ACCEPTANCE` | `true` | `false` çaktivizon vetëm portën e pranimit live |
   | `CONFIRMATION_REQUIRE_NEW_M1` | `true` | `false` heq kërkesën për një M1 të ri të mbyllur |
   | `CONFIRMATION_HOLD_MS` | `60000` | kohëzgjatja e kushteve të pandërprera (2000–600000 ms) |

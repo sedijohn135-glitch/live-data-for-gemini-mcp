@@ -282,6 +282,7 @@ def step(box, snaps, cfg, now):
         del box["outbox"][:-state.OUTBOX]
         changed = True
     staff = supervisor.sheet(box, cfg.bench, now)
+    daily = accountant.losses_today(box, now)  # a losing day tightens the next entry (the cool-down gate)
     for note in supervisor.discipline(box, staff):  # probation, a removal proposal, back from probation
         box["outbox"].append([now, note])
         del box["outbox"][:-state.OUTBOX]
@@ -294,7 +295,7 @@ def step(box, snaps, cfg, now):
                 changed = True
             continue
         try:
-            ev = orchestrator.evaluate(rec, snap, cfg, now, staff)
+            ev = orchestrator.evaluate(rec, snap, cfg, now, staff, daily)
             stuck.update(supervisor.stuck(ev))
             defects = supervisor.spot_check(box, rec, ev, snap, cfg, now, staff, orchestrator.LINE, orchestrator.rerun)
             if defects:
@@ -401,7 +402,10 @@ def status_text(root):
     box = ensure_state(root)
     lines = [f"Multi-agent confirmation ({cfg.mode}; ENTER >= {cfg.enter_score} or >= {cfg.enter_score - 10} with "
              f"critical confluence + LOW conflict, WAIT >= {cfg.wait_score}, confidence >= {cfg.min_confidence}, "
-             f"core support >= {cfg.min_core_supporters}/5):"]
+             f"core support >= {cfg.min_core_supporters}/5; real confirmation: chop veto "
+             f"{'on' if cfg.no_chop_entry else 'off'}, false-proof veto {'on' if cfg.no_false_proof else 'off'}, "
+             f"HTF room >= {cfg.min_obstacle_r:g}R, history edge +{cfg.min_hist_edge:.0%} on {cfg.min_analogs}+ turns, "
+             f"cool-down after {cfg.cool_down_after} lost today):"]
     for rec in box["records"].values():
         st, d = rec["setup"], rec["setup"]["digits"]
         line = f"- {rec['id']} {st['direction']} zone {st['zoneLow']:.{d}f}-{st['zoneHigh']:.{d}f}: {rec['state']}"

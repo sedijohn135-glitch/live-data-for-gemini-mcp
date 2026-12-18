@@ -162,7 +162,7 @@ def check_real_day():
     """Recorded BTC-like price action: a failed LTF alignment is a hard entry veto, even if later candles recover."""
     m1, seen, original = load(DEMO_CSV), [], orchestrator.evaluate
 
-    def checked(rec, snap, cfg, now, staff=None):
+    def checked(rec, snap, cfg, now, staff=None, daily=0):
         ev = original(rec, snap, cfg, now, staff)
         for key, r in [*ev["reports"].items(), ("qc", ev["qc"]), ("consensus", ev["consensus"]),
                        ("final", ev["final"])]:
@@ -340,6 +340,153 @@ def check_quality_rules():
     assert not entered(box, timeline)
     gated = [rec for rec in box["records"].values() if rec["id"].endswith(":A")]
     assert gated and any("requiredIfvg" in rec.get("why", {}).get("keys", []) for rec in gated), gated
+
+
+FALSE_SELL = dict(side="SHORT", zone_low=45628.48, zone_high=45897.42, entry=45849.06, sl=46465.00,
+                  tps=[44245.63, 43670.80, 42432.66], invalidation=0, name="OTE 0.705 + DO + H4 FVG/OB MT")
+DAY18 = lambda h, m: calendar.timegm((2026, 12, 18, h, m, 0)) * 1000  # noqa: E731
+
+
+def false_sell_day():
+    """Made-up M1 candles of the 18 Dec 2026 BTCUSD SELL that gave the false ENTER NOW (12:0x NY): a quiet climb into
+    the zone 45628.48-45897.42, the touch, a tight range at the zone and then ~280 points of chop lower without one
+    impulse (momentum CHOP 55, efficiency 0.15) while the last M1 presses a new low. Price action, structure and RR
+    all read PASS and the score reaches 84 - only the real-reaction gate keeps the entry out."""
+    pre, p = [], 45500.0
+    for i in range(120):
+        c = p + 1.2
+        w = 11.0 + 0.5 * (i % 3)
+        pre.append((p, max(p, c) + w, min(p, c) - w, c))
+        p = c
+    push = []
+    for _ in range(14):
+        c = p + 2.2
+        push.append((p, max(p, c) + 10.0, min(p, c) - 9.0, c))
+        p = c
+    hold = []
+    for i in range(45):
+        c = p + (6.0 if i % 2 == 0 else -6.0)
+        hold.append((p, max(p, c) + 4.0, min(p, c) - 4.0, c))
+        p = c
+    chop = []
+    for i in range(140):
+        c = p + (-14.0 if i % 2 == 0 else 9.0)
+        chop.append((p, max(p, c) + 5.0, min(p, c) - 5.0, c))
+        p = c
+    o = chop[-1][0]
+    chop[-1] = (o, o + 3.0, o - 9.0, o - 5.0)
+    return bars(DAY18(10, 0), pre + push + hold + chop)
+
+
+def false_sell_setup():
+    """The record and the snapshot of the false ENTER NOW's moment (the last closed M1 of false_sell_day)."""
+    from confirmation.market import snapshot
+    m1 = false_sell_day()
+    root = {}
+    v6.register(root, "BTCUSD", 2, m1[119][4], [("A", FALSE_SELL)], m1[119][0])
+    watch = root["v6"]["watches"]["BTCUSD"]
+    box = state.ensure_state({})
+    rec, _ = confirmation.register(box, confirmation.from_v6("BTCUSD", watch, watch["scenarios"][0]), m1[119][0], CFG)
+    now = m1[-1][0] + MIN
+    closed = [b for b in m1 if b[0] + MIN <= now]
+    m5 = [b for b in group(closed, 5) if b[0] + 5 * MIN <= now]
+    h1 = [b for b in group(closed, 60) if b[0] + 60 * MIN <= now]
+    return rec, snapshot("BTCUSD", now, 2, closed[-1][4], closed[-1][4] + 5, closed, m5, False, None, [5.0] * 30, h1), now
+
+
+def check_real_confirmation():
+    """18 Dec 2026 BTCUSD SELL, 12:0x NY: score 84, price action 100, structure 100, RR PASS - and the entry was false
+    (an M5 closed back inside the zone 30 min later). At that exact moment the agents now say WAIT on the reaction
+    gate; with that veto off the same moment passes every gate, so the veto (not the score) is the fix. And no ENTER
+    NOW of the whole day ever prints into a chop: an entry is an impulse with the setup or a pullback at the zone."""
+    from dataclasses import replace
+    m1 = false_sell_day()
+    rec, snap, now = false_sell_setup()
+    ev = orchestrator.evaluate(rec, snap, CFG, now)
+    fin, r = ev["final"], ev["reports"]
+    assert r["momentum"]["momentumBias"] == "CHOP" and r["momentum"]["status"] == "CAUTION", r["momentum"]
+    assert r["priceAction"]["status"] == "PASS" and r["marketStructure"]["status"] == "PASS", (r["priceAction"], r["marketStructure"])
+    assert fin["finalScore"] >= 75 and "reaction" in fin["failedKeys"] and not fin["gatesPassed"], fin
+    assert fin["finalDecision"] == "WAIT" and "a chop is not an entry" in ev["message"], ev["message"]
+    off = orchestrator.evaluate(rec, snap, replace(CFG, no_chop_entry=False), now)["final"]
+    assert off["gatesPassed"] and not off["failedKeys"], off  # without the veto this is the ENTER NOW of 18 Dec
+
+    entries = []
+
+    def spy(original, ctx):
+        out = original(ctx)
+        if out["finalDecision"] == "ENTER NOW":
+            mo = ctx["reports"]["momentum"]
+            entries.append((mo["momentumBias"], ctx["reports"]["riskReward"]["distanceR"],
+                            bool((mo.get("facts") or {}).get("pullback"))))
+        return out
+
+    with patched(final, spy):
+        box2, timeline, _ = replay(m1, [("A", FALSE_SELL)], m1[119][0], m1[-1][0] + MIN, 10, False, 5.0,
+                                   cfg=CFG, symbol="BTCUSD")
+    for bias, dist, pullback in entries:  # every entry of the day is a real reaction, never a chop
+        assert bias != "CHOP" and (bias == "WITH_SETUP" or pullback or (dist is not None and dist <= final.AT_ZONE_R)), \
+            (bias, dist, pullback)
+
+
+def check_real_confirmation_vetoes():
+    """Each new veto alone holds the clean setup back, with its own gate named: a major false-confirmation proof, a
+    HTF obstacle inside the room to TP1, a history without an edge, and a losing day (the cool-down)."""
+    def captor():
+        calls = []
+
+        def spy(original, ctx):
+            out = original(ctx)
+            calls.append(out)
+            return out
+        return calls, spy
+
+    def fake_proof(original, ctx):
+        out = original(ctx)
+        if out["status"] == "NOT_APPLICABLE":
+            return out
+        return {**out, "status": "CAUTION", "score": 60, "recommendation": "WAIT", "hardBlock": False,
+                "riskFlags": ["OPPOSITE_ENGULFING"], "summary": "opposite_engulfing (test)",
+                "facts": {**(out.get("facts") or {}), "majorProofs": ["OPPOSITE_ENGULFING"]}}
+
+    def wall(original, ctx):
+        out = original(ctx)
+        return out if out["status"] == "NOT_APPLICABLE" else {**out, "nearestObstacleR": 0.3}
+
+    def coin_flip(original, ctx):
+        out = original(ctx)
+        return {**out, "analogs": 120, "hitRateTP1": 0.51, "randomBaseline": 0.49, "status": "CAUTION",
+                "score": 52, "recommendation": "WAIT",
+                "summary": "M5: TP1 before SL in 51% of 120 past turns (random 49%), median run 3.2 ATR"}
+
+    for module, patch, key in ((false_confirm, fake_proof, "falseProof"), (htf, wall, "htfObstacle"),
+                               (historian, coin_flip, "histEdge")):
+        calls, spy = captor()
+        with patched(module, patch), patched(final, spy):
+            box, timeline, _ = textbook_run(step=10)
+        assert not entered(box, timeline), (key, timeline)
+        assert any(key in c["failedKeys"] for c in calls), (key, calls[-1]["failedKeys"])
+        rec = next(iter(box["records"].values()))
+        assert (rec.get("why") or {}).get("keys"), (key, rec["why"])  # the gate cost is booked for the monthly report
+
+    # the cool-down: after 2 entries lost today the same 84-score moment needs 85+ and LOW conflict (the third loss of
+    # 18 Dec happened the same way: a fresh 84 that repeated the day's two losses)
+    from dataclasses import replace
+    rec, snap, now = false_sell_setup()
+    cfg = replace(CFG, no_chop_entry=False)  # the reaction veto off: the moment is otherwise a valid entry
+    plain = orchestrator.evaluate(rec, snap, cfg, now)["final"]
+    assert plain["gatesPassed"] and plain["finalScore"] < cfg.enter_score + cfg.cool_down_score, plain
+    cooled = orchestrator.evaluate(rec, snap, cfg, now, None, 2)["final"]
+    assert cooled["finalDecision"] == "WAIT" and "coolDown" in cooled["failedKeys"], cooled
+
+    # a controlled pullback off the extreme is a real reaction; a candle still pressing the extreme is not
+    st = intake.run({"raw": dict(RAW, timestamp=DAY2(15, 0)), "now": DAY2(15, 1), "maxAgeMin": 240})["setup"]
+    g = geo(st)
+    m5 = bars(DAY2(15, 40), [(2006, 2007, 2005, 2006)] * 20, 5 * MIN)
+    lead = [(2009, 2010, 2008, 2009.4), (2009.5, 2011.5, 2009, 2011.4)]
+    assert final.controlled_pullback(g, bars(DAY2(15, 55), lead + [(2011, 2012, 2009, 2009.5)]), m5)
+    assert not final.controlled_pullback(g, bars(DAY2(15, 55), lead + [(2009, 2012, 2008.5, 2011.6)]), m5)
+    assert not final.controlled_pullback(g, bars(DAY2(15, 55), lead + [(2003, 2004, 1999, 2000)]), m5)
 
 
 def check_adverse_htf_veto():
@@ -615,7 +762,8 @@ def check_config():
     logging.getLogger("confirmation").setLevel(logging.ERROR)  # the clamping warnings below are expected
     keys = ("CONFIRMATION_SYSTEM_ENABLED", "CONFIRMATION_MODE", "CONFIRMATION_ENTER_SCORE", "CONFIRMATION_WAIT_SCORE",
             "CONFIRMATION_MIN_CONFIDENCE", "CONFIRMATION_MIN_CORE_SUPPORTERS", "CONFIRMATION_MAX_CONFLICT_LEVEL",
-            "CONFIRMATION_AGENT_INTERVAL_MS",
+            "CONFIRMATION_AGENT_INTERVAL_MS", "CONFIRMATION_NO_CHOP_ENTRY", "CONFIRMATION_MIN_OBSTACLE_R",
+            "CONFIRMATION_MIN_HIST_EDGE", "CONFIRMATION_COOL_DOWN_AFTER",
             "CONFIRMATION_MAX_SETUP_AGE_MINUTES")
     saved = {k: os.environ.pop(k, None) for k in keys}
     try:
@@ -624,11 +772,14 @@ def check_config():
         os.environ.update(CONFIRMATION_SYSTEM_ENABLED="true", CONFIRMATION_MODE="paper", CONFIRMATION_ENTER_SCORE="70",
                           CONFIRMATION_WAIT_SCORE="75", CONFIRMATION_MIN_CORE_SUPPORTERS="4",
                           CONFIRMATION_MAX_CONFLICT_LEVEL="HIGH", CONFIRMATION_AGENT_INTERVAL_MS="5",
+                          CONFIRMATION_NO_CHOP_ENTRY="false", CONFIRMATION_MIN_OBSTACLE_R="0.4",
+                          CONFIRMATION_MIN_HIST_EDGE="0.1", CONFIRMATION_COOL_DOWN_AFTER="3",
                           CONFIRMATION_MAX_SETUP_AGE_MINUTES="abc")
         config.settings.cache_clear()
         c = config.settings()
         assert (c.enabled, c.mode, c.enter_score, c.wait_score, c.min_core_supporters, c.max_conflict, c.interval_ms,
                 c.max_age_min) == (True, "simulation", 70, 60, 4, "MEDIUM", 250, 240), c
+        assert (c.no_chop_entry, c.min_obstacle_r, c.min_hist_edge, c.cool_down_after) == (False, 0.4, 0.1, 3), c
     finally:
         for k, v in saved.items():
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
@@ -845,7 +996,7 @@ def check_supervisor():
     supervisor.gate_costs(box, dict(rec, enterSent=True), True)  # an entry is not held back by a gate
     assert box["gates"] == {"score": [1, 1], "coreSupporters": [1, 1]}, box
     assert "score 1 fitues / 1 humbës" in accountant.month_report(box, "2026-12")
-    assert len(set(final.GATE_KEYS)) == 23
+    assert len(set(final.GATE_KEYS)) == 28
 
 
 def check_facts_and_manipulation():
@@ -1284,6 +1435,8 @@ def main():
     check_real_day()
     check_textbook()
     check_live_acceptance_and_new_m1()
+    check_real_confirmation()
+    check_real_confirmation_vetoes()
     check_quality_rules()
     check_adverse_htf_veto()
     check_inspector()

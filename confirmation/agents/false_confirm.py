@@ -37,7 +37,8 @@ def engulfs(p, b):
 
 def run(ctx):
     t, g, m1, m5, st = ctx["touch"], ctx["geo"], ctx["m1"], ctx["m5"], ctx["setup"]
-    base = dict(proofs=[], points=0, falseConfirmation=False)
+    base = dict(proofs=[], points=0, falseConfirmation=False,
+                facts={"points": 0, "falseConfirmation": False, "majorProofs": []})
     if not t["touched"]:
         return not_applicable(SPEC, "zone not touched yet", **base)
     d = st["digits"]
@@ -104,4 +105,6 @@ def run(ctx):
                   flags=flags, hard_block=fake,
                   summary=("FALSE CONFIRMATION: " if fake else "") + (", ".join(f for _, f, _ in proofs).lower()
                                                                      or ("push holds" if pushes else "no push yet")),
-                  recommendation=rec, proofs=texts, points=points, falseConfirmation=fake)
+                  recommendation=rec, proofs=texts, points=points, falseConfirmation=fake,
+                  facts={"points": points, "falseConfirmation": fake,
+                         "majorProofs": [f for p, f, _ in proofs if p >= 2]})
