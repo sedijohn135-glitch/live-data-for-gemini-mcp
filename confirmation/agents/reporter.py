@@ -87,6 +87,9 @@ def run(ctx):
         body = [title, ""] + ticket + [""] + info + [f"Final score: {fin['finalScore']}/100 · "
                                                     f"Final confidence: {fin['finalConfidence']}/100", "",
                                      "Why confirmed:"] + [f"✅ {x}" for x in reasons] \
+            + ["", "🐋 Shenjat e institucionit (pesha " + f"{(r.get('institution') or {}).get('weight', 0)}):",
+               *([f"• {x}" for x in (r.get("institution") or {}).get("footprints") or []]
+                 or ["• asnjë shenjë e detyrueshme (CONFIRMATION_MIN_FOOTPRINTS=0)"])] \
             + ["", "Kontroll para se të hysh:", *guards, "", "Agent summary:", *rows] \
             + (["", "Specialist board:", *board] if board else []) + ([""] + facts if facts else []) \
             + ["", "Risks:"] + [f"⚠️ {x}" for x in fin["riskNotes"]]

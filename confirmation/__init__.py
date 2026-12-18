@@ -405,6 +405,7 @@ def status_text(root):
              f"core support >= {cfg.min_core_supporters}/5; real confirmation: chop veto "
              f"{'on' if cfg.no_chop_entry else 'off'}, false-proof veto {'on' if cfg.no_false_proof else 'off'}, "
              f"HTF room >= {cfg.min_obstacle_r:g}R, live RR >= {cfg.min_live_rr:g}R to the last TP, "
+             f"institutional weight >= {cfg.min_footprints}, "
              f"history edge +{cfg.min_hist_edge:.0%} on {cfg.min_analogs}+ turns, "
              f"cool-down after {cfg.cool_down_after} lost today):"]
     for rec in box["records"].values():
