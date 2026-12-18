@@ -13,8 +13,8 @@ import confirmation
 import v6
 from confirmation import after, config, orchestrator, state
 from confirmation.agents import (ALL, SPECS, accountant, consensus, false_confirm, feed, final, first30, historian,
-                                 hunter, inspector, intake, invalidation, liquidity, ltf, manager, momentum, news, patterns,
-                                 price_action, risk, session, spread)
+                                 htf, hunter, inspector, intake, invalidation, liquidity, ltf, manager, momentum, news,
+                                 patterns, price_action, risk, session, spread)
 from confirmation.config import Config
 from confirmation.contract import CORE, DERIVED, MIN, NEVER, NY, geo, group, report, validate
 from confirmation.orchestrator import View
@@ -340,6 +340,24 @@ def check_quality_rules():
     assert not entered(box, timeline)
     gated = [rec for rec in box["records"].values() if rec["id"].endswith(":A")]
     assert gated and any("requiredIfvg" in rec.get("why", {}).get("keys", []) for rec in gated), gated
+
+
+def check_adverse_htf_veto():
+    """A failed HTF read with counter-bias and adverse location is a hard entry veto, not one soft board vote."""
+    def adverse_htf(original, ctx):
+        out = original(ctx)
+        location = "PREMIUM" if ctx["setup"]["direction"] == "BUY" else "DISCOUNT"
+        return {**out, "status": "FAIL", "score": 39, "recommendation": "AVOID",
+                "htfBias": "AGAINST_SETUP", "location": location,
+                "summary": f"1 HTF confluence(s), bias against setup, {location.lower()}"}
+
+    for mirror in (False, True):
+        with patched(htf, adverse_htf):
+            box, timeline, _ = textbook_run(mirror, step=10)
+        assert not entered(box, timeline), (mirror, timeline)
+        assert not any(x[3] == "ENTER NOW" for x in timeline), (mirror, timeline)
+        why = [r.get("why", {}).get("keys", []) for r in box["records"].values()]
+        assert any("adverseHTF" in keys for keys in why), (mirror, why)
 
 
 def check_inspector():
@@ -827,7 +845,7 @@ def check_supervisor():
     supervisor.gate_costs(box, dict(rec, enterSent=True), True)  # an entry is not held back by a gate
     assert box["gates"] == {"score": [1, 1], "coreSupporters": [1, 1]}, box
     assert "score 1 fitues / 1 humbës" in accountant.month_report(box, "2026-12")
-    assert len(set(final.GATE_KEYS)) == 22
+    assert len(set(final.GATE_KEYS)) == 23
 
 
 def check_facts_and_manipulation():
@@ -1267,6 +1285,7 @@ def main():
     check_textbook()
     check_live_acceptance_and_new_m1()
     check_quality_rules()
+    check_adverse_htf_veto()
     check_inspector()
     check_board_agents()
     check_follow_agents()

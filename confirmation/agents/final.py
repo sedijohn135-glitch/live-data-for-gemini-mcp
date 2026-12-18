@@ -28,7 +28,9 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "against; Risk/RR PASS; CONFIRMATION_MIN_CORE_SUPPORTERS (default 2) of the 5 core agents supporting; conflict within "
             "CONFIRMATION_MAX_CONFLICT_LEVEL and never HIGH; confidence >= CONFIRMATION_MIN_CONFIDENCE; no major "
             "risk; against the H4 trend only with a confirmed liquidity reclaim, manipulation in favour or confirmed "
-            "CHoCH backed by structure / momentum / LTF; no weak evidence; score >= CONFIRMATION_ENTER_SCORE, or >= "
+            "CHoCH backed by structure / momentum / LTF; a hard HTF veto applies when HTF is FAIL, H4 bias is "
+            "against and the zone is in adverse premium (BUY) / discount (SELL); no weak evidence; score >= "
+            "CONFIRMATION_ENTER_SCORE, or >= "
             "ENTER - 10 when price action and risk/RR support together with structure (or confirmed CHoCH + "
             "momentum / liquidity), invalidation is clean and conflict LOW (not from AVOID); the specialist board "
             "(patterns, HTF, LTF, volatility, manipulation, false confirmation, historian) not against: fewer than 3 "
@@ -81,7 +83,7 @@ def confidence(r, qc, cons):
 
 GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
              "priceAction", "ltf", "structure", "liquidity", "momentum", "riskReward", "coreSupporters", "conflict", "confidence",
-             "majorRisks",
+             "majorRisks", "adverseHTF",
              "h4Trend", "score", "weakEvidence", "board", "alreadySent")
 
 
@@ -105,6 +107,12 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None):
              or (st_f.get("chochConfirmed") and (
                  ms["recommendation"] == "SUPPORT_ENTRY" or mo["recommendation"] == "SUPPORT_ENTRY"
                  or r.get("ltf", {}).get("recommendation") == "SUPPORT_ENTRY"))))
+    htf = r.get("htf", {})
+    direction = (setup or {}).get("direction")
+    adverse_location = ((direction == "BUY" and htf.get("location") == "PREMIUM")
+                        or (direction == "SELL" and htf.get("location") == "DISCOUNT"))
+    adverse_htf = (htf.get("status") == "FAIL" and htf.get("htfBias") == "AGAINST_SETUP"
+                   and adverse_location)
     weak = [i for i in qc["issues"] if "weak_evidence" in i and i.split(":")[0] in core_s]
     b_o = [k for k in BOARD if k in r and stance(r[k]) == "AGAINST" and not r[k]["needsMoreData"]]
     b_s = [k for k in BOARD if k in r and stance(r[k]) == "SUPPORT"]
@@ -144,6 +152,8 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None):
         (cons["conflictLevel"] in allowed, f"conflict {cons['conflictLevel']} between the agents"),
         (conf >= cfg.min_confidence, f"confidence {conf} below {cfg.min_confidence}"),
         (not cons["majorRisks"], "major risks: " + ", ".join(cons["majorRisks"])),
+        (not adverse_htf, "HTF veto: higher-timeframe report FAILS, H4 bias is against and the zone is in adverse "
+         + ("premium for BUY" if (setup or {}).get("direction") == "BUY" else "discount for SELL")),
         (h4_ok, "H4 trend is unknown or against the setup without a liquidity reclaim or confirmed CHoCH"),
         (score >= cfg.enter_score or near, f"score {score} below {cfg.enter_score}"
          + (f" (from {cfg.enter_score - 10} only when price action, risk/RR and structure or CHoCH+momentum support, "
