@@ -183,15 +183,21 @@ def detect_cisd(
     bars: list[Bar],
     side: str,
     after_ms: int,
+    *,
+    disp_def: dict | None = None,
+    require_displacement: bool = False,
 ) -> StructureBreak | None:
     """Change in State of Delivery (CISD): closed body breaks the open of the opposing candle run
     immediately preceding a directional move after `after_ms`.
+    When `require_displacement=True` (Phase 5C Model #19), the breaking candle OR prior directional
+    impulse candle must satisfy `check_displacement_candle(..., disp_def)`!
     """
     want_bull = side.upper() == "LONG"
+    want_dir = "BULLISH" if want_bull else "BEARISH"
     last_opp_open: Decimal | None = None
     last_opp_bar: Bar | None = None
     in_run = False
-    for b in bars:
+    for j, b in enumerate(bars):
         is_opp = b.is_bearish if want_bull else b.is_bullish
         if is_opp:
             if not in_run:
@@ -204,15 +210,22 @@ def detect_cisd(
             continue
         broke = b.close > last_opp_open if want_bull else b.close < last_opp_open
         if broke:
+            disp_ev = None
+            if disp_def:
+                disp_ev = check_displacement_candle(bars, j, want_dir, disp_def)
+                if disp_ev is None and j > 0:
+                    disp_ev = check_displacement_candle(bars, j - 1, want_dir, disp_def)
+            if require_displacement and disp_ev is None:
+                continue
             return StructureBreak(
                 break_type="CISD",
-                direction="BULLISH" if want_bull else "BEARISH",
+                direction=want_dir,
                 reference_swing_id=f"CISD:{last_opp_bar.bar_id}",
                 reference_swing_level=last_opp_open,
                 reference_timeframe=b.tf,
                 break_candle_id=b.bar_id,
                 break_candle_close=b.close,
-                displacement_evidence=None,
+                displacement_evidence=disp_ev,
                 confirmation_timestamp=b.close_ms,
                 post_collection=True,
                 validity="VALID",

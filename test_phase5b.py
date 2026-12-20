@@ -35,7 +35,7 @@ from zf_v6.unified_authority import UnifiedV6Pipeline
 
 BTC_SPEC = SymbolSpec.from_digits("BTCUSD", 2, pip_position=0, tick_size="0.01")
 T_INACTIVE = int(datetime(2026, 12, 16, 11, 30, tzinfo=timezone.utc).timestamp() * 1000)  # 06:30 EST (KZ inactive)
-T_ACTIVE = int(datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc).timestamp() * 1000)     # 09:00 EST (NY AM KZ)
+T_ACTIVE = int(datetime(2026, 12, 16, 13, 0, tzinfo=timezone.utc).timestamp() * 1000)     # 08:00 EST (strict 07:00-09:00 NY!)
 PAPER_CFG = ZFConfig(mode="paper", live_enter_now_enabled=False, paper_dev_profile="paper_c01_c14",
                      require_news_calendar=True, require_spread_baseline=False)
 

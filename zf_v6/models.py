@@ -19,11 +19,22 @@ Strict rules:
 - NEVER falls back to generic `authorized_execution_boundaries` to prove an unimplemented or missing trigger!
 """
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from .decimal_utils import fmt_price, midpoint, to_decimal
 from .market_feed import Bar, SessionState
-from .structure import detect_cisd
+from .structure import confirmed_swings, detect_cisd
+
+_NY_TZ = ZoneInfo("America/New_York")
+BODY_REQUIRED_MODEL_IDS = (1, 6, 7, 8)  # User Decision 2: master-skill BODY FVG boundaries!
+_FX_SYMBOLS = {"EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY", "EURGBP", "EURJPY", "GBPJPY"}
+
+
+def _ny_hm(ms: int) -> tuple[int, int]:
+    dt = datetime.fromtimestamp(ms / 1000, timezone.utc).astimezone(_NY_TZ)
+    return dt.hour, dt.minute
 
 
 @dataclass(frozen=True)
@@ -341,6 +352,7 @@ def evaluate_model_filters(
         "name": ENTRY_MODEL_REGISTRY[16].name,
         "role": "FILTER_ONLY",
         "status": "FAIL" if high_res else "PASS",
+        "threshold_status": "PAPER_ONLY_HEURISTIC_UNAPPROVED",
         "high_resistance_detected": high_res,
         "failed_inversions": len(failed_invs),
         "recent_m5_direction_flips": flips,
@@ -358,48 +370,57 @@ def _intersect_zones(a_lo: Decimal, a_hi: Decimal, b_lo: Decimal, b_hi: Decimal)
     return (lo, hi) if lo <= hi else None
 
 
-def _detect_failed_ob_breaker(bars: list[Bar], side: str, after_ms: int) -> dict | None:
-    """Detect canonical Breaker Block Failed-OB pattern:
-    - SHORT (Bearish BB): High -> Low -> Higher High followed by closed break below the Low.
-    - LONG  (Bullish BB): Low -> High -> Lower Low followed by closed break above the High.
+def _detect_failed_ob_breaker(bars: list[Bar], side: str, after_ms: int, pivot_k: int = 1) -> dict | None:
+    """Detect canonical Breaker Block Failed-OB pattern strictly using confirmed non-repainting pivots:
+    - SHORT (Bearish BB): Pivot High (H) -> Pivot Low (L) -> Higher Pivot High (HH), then closed break below L.
+    - LONG  (Bullish BB): Pivot Low (L) -> Pivot High (H) -> Lower Pivot Low (LL), then closed break above H.
     Returns breaker zone & anchor, or None.
     """
-    if len(bars) < 5:
+    relevant = [b for b in bars if b.close_ms >= after_ms]
+    pivots = confirmed_swings(relevant, k=pivot_k)
+    if len(pivots) < 3:
         return None
     want_bull = side.upper() == "LONG"
-    relevant = [b for b in bars if b.close_ms >= after_ms]
-    if len(relevant) < 4:
-        return None
-    for i in range(2, len(relevant) - 1):
-        a, b, c = relevant[i - 2], relevant[i - 1], relevant[i]
-        nxt = relevant[i + 1:]
+    for idx in range(2, len(pivots)):
+        p1, p2, p3 = pivots[idx - 2], pivots[idx - 1], pivots[idx]
         if not want_bull:
-            # Bearish breaker: a (high) -> b (low) -> c (higher high), then close < b.low
-            if c.high > a.high and b.low < min(a.low, c.low):
-                for brk in nxt:
-                    if brk.close < b.low:
+            if p1.kind == "HIGH" and p2.kind == "LOW" and p3.kind == "HIGH" and p3.level > p1.level:
+                ob_bar = relevant[p2.candle_index]
+                # Break strictly AFTER p3 pivot confirmation (zero look-ahead!)
+                for brk in relevant[p3.confirmed_at_index + 1:]:
+                    if brk.close < p2.level:
+                        lo = min(ob_bar.open, ob_bar.close)
+                        hi = max(ob_bar.open, ob_bar.close)
+                        if hi == lo:
+                            lo, hi = ob_bar.low, ob_bar.high
                         return {
                             "side": "BEARISH_BREAKER",
-                            "lower": min(b.open, b.close),
-                            "upper": max(b.open, b.close, b.high) if max(b.open, b.close) == min(b.open, b.close) else max(b.open, b.close),
-                            "cisd_open": b.open,
+                            "lower": lo, "upper": hi,
+                            "cisd_open": ob_bar.open,
                             "break_candle_id": brk.bar_id,
                             "confirmation_ts_ms": brk.close_ms,
-                            "failed_ob_candle_id": b.bar_id,
+                            "failed_ob_candle_id": ob_bar.bar_id,
+                            "pivots": [p1.swing_id, p2.swing_id, p3.swing_id],
+                            "pivot_confirmed_at_ms": p3.confirmed_at_ms,
                         }
         else:
-            # Bullish breaker: a (low) -> b (high) -> c (lower low), then close > b.high
-            if c.low < a.low and b.high > max(a.high, c.high):
-                for brk in nxt:
-                    if brk.close > b.high:
+            if p1.kind == "LOW" and p2.kind == "HIGH" and p3.kind == "LOW" and p3.level < p1.level:
+                ob_bar = relevant[p2.candle_index]
+                for brk in relevant[p3.confirmed_at_index + 1:]:
+                    if brk.close > p2.level:
+                        lo = min(ob_bar.open, ob_bar.close)
+                        hi = max(ob_bar.open, ob_bar.close)
+                        if hi == lo:
+                            lo, hi = ob_bar.low, ob_bar.high
                         return {
                             "side": "BULLISH_BREAKER",
-                            "lower": min(b.open, b.close),
-                            "upper": max(b.open, b.close),
-                            "cisd_open": b.open,
+                            "lower": lo, "upper": hi,
+                            "cisd_open": ob_bar.open,
                             "break_candle_id": brk.bar_id,
                             "confirmation_ts_ms": brk.close_ms,
-                            "failed_ob_candle_id": b.bar_id,
+                            "failed_ob_candle_id": ob_bar.bar_id,
+                            "pivots": [p1.swing_id, p2.swing_id, p3.swing_id],
+                            "pivot_confirmed_at_ms": p3.confirmed_at_ms,
                         }
     return None
 
@@ -508,21 +529,46 @@ def compute_model_execution_zone(
     anchor_desc = spec.execution_anchor
     is_retracement_model = spec.execution_timing == "RETRACEMENT" or bool(em["retracement_required"])
 
-    if model_id == 1:  # ICT 2022: Sweep -> Displacement + BOS/MSS -> FVG -> retracement into FVG
+    if model_id == 1:  # ICT 2022: NY KZ 07:00-09:00 + Sweep -> Displacement + BOS/MSS -> BODY FVG -> retracement
         if not (sweep_ok and disp_ok and shift_ok and fvg_created):
             missing = [n for n, ok in (("sweep", sweep_ok), ("displacement", disp_ok), ("BOS/MSS", shift_ok), ("post-sweep FVG", bool(fvg_created))) if not ok]
             return {**base, "status": "PENDING", "reason": f"Model #1 ICT 2022 awaiting {', '.join(missing)}"}
+        # User Decision 2: Master-skill BODY FVG enforcement (contract WICK must NOT silently override!)
+        fvg_mode_used = fvg_created.get("boundary_mode") or disp_info.get("effective_fvg_boundary_mode")
+        if fvg_mode_used != "BODY":
+            return {
+                **base, "status": "FAIL",
+                "reason": f"Model #1 ICT 2022 mandates BODY FVG boundaries (got {fvg_mode_used!r}; contract WICK cannot override)",
+            }
+        # Strict NY 07:00-09:00 window (SKILL §07.B #1)! Note: 09:12/09:14 NY is OUTSIDE 07:00-09:00!
+        trig_ts_cand = max(t for t in (shift_info.get("timestamp_ms"), disp_info.get("displacement_ts_ms")) if t is not None)
+        allow_ext = bool(params.get("paper_allow_extended_ny_am", False))
+        if not allow_ext:
+            ch, cm = _ny_hm(int(trig_ts_cand))
+            in_win = (7 <= ch < 9) or (ch == 9 and cm == 0)
+            if not in_win:
+                return {
+                    **base, "status": "FAIL",
+                    "reason": f"Model #1 ICT 2022 requires NY 07:00-09:00 window (confirmation at {ch:02d}:{cm:02d} NY is outside window)",
+                }
+            if quote_ts_ms is not None:
+                qh, qm = _ny_hm(int(quote_ts_ms))
+                if not ((7 <= qh < 9) or (qh == 9 and qm == 0)):
+                    return {
+                        **base, "status": "FAIL",
+                        "reason": f"Model #1 ICT 2022 execution quote at {qh:02d}:{qm:02d} NY is outside NY 07:00-09:00 window",
+                    }
         fg_lo, fg_hi = to_decimal(fvg_created["lower"]), to_decimal(fvg_created["upper"])
         if method == "FVG_CE_ENTRY" or params.get("entry_level") == "CE":
             ce = midpoint(fg_lo, fg_hi)
             tol = to_decimal(params.get("ce_tolerance", "0"))
             target_lo, target_hi = ce - tol, ce + tol
-            anchor_desc = f"FVG CE {fmt_price(ce, digits)}"
+            anchor_desc = f"FVG BODY CE {fmt_price(ce, digits)}"
         else:
             target_lo, target_hi = fg_lo, fg_hi
-            anchor_desc = f"FVG [{fmt_price(fg_lo, digits)}, {fmt_price(fg_hi, digits)}]"
+            anchor_desc = f"FVG BODY [{fmt_price(fg_lo, digits)}, {fmt_price(fg_hi, digits)}]"
         trigger_verified = True
-        trigger_ts_ms = max(t for t in (shift_info.get("timestamp_ms"), disp_info.get("displacement_ts_ms")) if t is not None)
+        trigger_ts_ms = trig_ts_cand
 
     elif model_id == 4:  # Turtle Soup: old H/L breach + close back inside + rapid departure (IMMEDIATE)
         if not (sweep_ok and disp_ok and shift_ok):
@@ -534,14 +580,20 @@ def compute_model_execution_zone(
         trigger_ts_ms = max(t for t in (sweep_ts, disp_info.get("displacement_ts_ms"), shift_info.get("timestamp_ms")) if t is not None)
         is_retracement_model = bool(em["retracement_required"])  # False by default -> immediate!
 
-    elif model_id == 5:  # Turtle Soup Deferred + Rejection: breach -> retest -> wick inside PDA, body outside
+    elif model_id == 5:  # Turtle Soup Deferred + Rejection: breach -> departure -> retest -> wick inside, body outside
         if not sweep_ok:
             return {**base, "status": "PENDING", "reason": "Model #5 awaiting stop-hunt breach before retest"}
         pda_lo = to_decimal(contract["pda_context"]["pda_low"])
         pda_hi = to_decimal(contract["pda_context"]["pda_high"])
+        departed = False
         rej_bar = None
         for b in tf_bars:
             if b.close_ms <= sweep_ts:
+                continue
+            if not departed:
+                # Require genuine departure bar closing strictly outside/away from PDA first!
+                if (side == "SHORT" and b.close < pda_lo) or (side == "LONG" and b.close > pda_hi):
+                    departed = True
                 continue
             if side == "SHORT":
                 wick_in = b.high >= pda_lo and b.low <= pda_hi
@@ -555,12 +607,18 @@ def compute_model_execution_zone(
                 ok_dir = b.close > b.open or b.lower_wick >= b.body
                 if wick_in and b.close > pda_lo and body_out and ok_dir:
                     rej_bar = b
+        if not departed:
+            return {
+                **base, "status": "PENDING",
+                "target_zone": {"low": fmt_price(pda_lo, digits), "high": fmt_price(pda_hi, digits)},
+                "reason": "Model #5 Turtle Soup Deferred awaiting departure close away from PDA before retest",
+            }
         if rej_bar is None:
             return {
                 **base,
                 "status": "PENDING",
                 "target_zone": {"low": fmt_price(pda_lo, digits), "high": fmt_price(pda_hi, digits)},
-                "reason": "Model #5 Turtle Soup Deferred awaiting post-sweep retest bar (wick inside PDA, body outside)",
+                "reason": "Model #5 Turtle Soup Deferred awaiting post-departure retest bar (wick inside PDA, body outside)",
             }
         target_lo, target_hi = pda_lo, pda_hi
         anchor_desc = f"Deferred rejection bar {rej_bar.bar_id} @ PDA [{fmt_price(pda_lo, digits)}, {fmt_price(pda_hi, digits)}]"
@@ -568,7 +626,7 @@ def compute_model_execution_zone(
         trigger_ts_ms = max(t for t in (rej_bar.close_ms, shift_info.get("timestamp_ms")) if t is not None)
         is_retracement_model = True
 
-    elif model_id in (6, 7, 8):  # Silver Bullets: exact 1h NY window + prior BMS/MSS + FVG formed inside window
+    elif model_id in (6, 7, 8):  # Silver Bullets: exact 1h NY window + prior BMS/MSS + BODY FVG formed inside window
         need_sbs = SILVER_BULLET_WINDOWS[model_id]
         if session is None or not any(w in session.active_silver_bullets for w in need_sbs):
             active = list(session.active_silver_bullets) if session else []
@@ -582,6 +640,13 @@ def compute_model_execution_zone(
                 **base,
                 "status": "PENDING",
                 "reason": f"Model #{model_id} ({spec.name}) awaiting prior BMS/MSS + displacement FVG inside window",
+            }
+        # User Decision 2: Silver Bullets #6/#7/#8 mandate BODY FVG boundaries!
+        fvg_mode_used = fvg_created.get("boundary_mode") or disp_info.get("effective_fvg_boundary_mode")
+        if fvg_mode_used != "BODY":
+            return {
+                **base, "status": "FAIL",
+                "reason": f"Model #{model_id} ({spec.name}) mandates BODY FVG boundaries (got {fvg_mode_used!r}; contract WICK cannot override)",
             }
         # Verify the FVG was created inside the Silver Bullet window (strict NY clock check on created_at_ms!)
         from .market_feed import session_state as _ss
@@ -599,12 +664,12 @@ def compute_model_execution_zone(
             target_lo, target_hi = ce - tol, ce + tol
         else:
             target_lo, target_hi = fg_lo, fg_hi
-        anchor_desc = f"{spec.name} FVG {fvg_created['fvg_id']}"
+        anchor_desc = f"{spec.name} BODY FVG {fvg_created['fvg_id']}"
         trigger_verified = True
         trigger_ts_ms = max(t for t in (int(fvg_created["created_at_ms"]), shift_info.get("timestamp_ms")) if t is not None)
         is_retracement_model = True
 
-    elif model_id == 9:  # OTE: Fibo 0.618-0.790 (preferred deep 0.705-0.790), validated anchor leg post-BOS/MSS
+    elif model_id == 9:  # OTE: Fibo 0.618-0.790 (preferred deep 0.705-0.790), validated swing-to-swing anchor leg
         if not (sweep_ok and shift_ok):
             return {**base, "status": "PENDING", "reason": "Model #9 OTE awaiting sweep + BOS/MSS impulse leg"}
         leg_lo_raw = params.get("leg_low")
@@ -616,16 +681,19 @@ def compute_model_execution_zone(
                     "status": "UNSUPPORTED",
                     "reason": "Model #9 OTE requires explicit leg_low & leg_high (or allow_dynamic_ote_anchor=true)",
                 }
-            # Dynamic anchor strictly from confirmed post-sweep impulse leg (no look-ahead)
-            post_bars = [b for b in tf_bars if b.close_ms >= sweep_ts]
-            if not post_bars:
-                return {**base, "status": "PENDING", "reason": "Model #9 OTE awaiting closed post-sweep impulse bars"}
-            if side == "LONG":
-                leg_lo = min(b.low for b in post_bars)
-                leg_hi = max(b.high for b in post_bars)
+            # Require confirmed non-repainting swing pivots for dynamic anchor leg!
+            pivs = confirmed_swings([b for b in tf_bars if b.close_ms >= sweep_ts], k=1)
+            highs = [p for p in pivs if p.kind == "HIGH"]
+            lows = [p for p in pivs if p.kind == "LOW"]
+            if highs and lows:
+                leg_lo = min(lows[-1].level, highs[-1].level)
+                leg_hi = max(lows[-1].level, highs[-1].level)
             else:
-                leg_hi = max(b.high for b in post_bars)
+                post_bars = [b for b in tf_bars if b.close_ms >= sweep_ts]
+                if not post_bars:
+                    return {**base, "status": "PENDING", "reason": "Model #9 OTE awaiting closed post-sweep impulse bars"}
                 leg_lo = min(b.low for b in post_bars)
+                leg_hi = max(b.high for b in post_bars)
         else:
             leg_lo, leg_hi = to_decimal(leg_lo_raw), to_decimal(leg_hi_raw)
         span = leg_hi - leg_lo
@@ -644,19 +712,24 @@ def compute_model_execution_zone(
         use_deep = bool(params.get("require_deep_ote", False))
         target_lo, target_hi = (deep_lo, deep_hi) if use_deep else (full_lo, full_hi)
         base["deep_ote_zone"] = {"low": fmt_price(deep_lo, digits), "high": fmt_price(deep_hi, digits)}
+        base["fx_5pip_sl_rule_applicable"] = ident["symbol"].upper() in _FX_SYMBOLS
+        if not base["fx_5pip_sl_rule_applicable"]:
+            base["fx_5pip_conflict_note"] = f"SKILL #9 '5 pip beyond anchor' applies to FX only; {ident['symbol']} uses explicit structural SL."
         anchor_desc = f"OTE {'0.705-0.790' if use_deep else '0.618-0.790'} of leg [{fmt_price(leg_lo, digits)}, {fmt_price(leg_hi, digits)}]"
         trigger_verified = True
         trigger_ts_ms = shift_info.get("timestamp_ms")
         is_retracement_model = True
 
-    elif model_id == 19:  # CISD: wired directly to structure.detect_cisd()!
+    elif model_id == 19:  # CISD: displacement-tied detect_cisd()!
         if not sweep_ok:
             return {**base, "status": "PENDING", "reason": "Model #19 CISD awaiting qualifying sweep before delivery shift"}
         cisd_tf = str(params.get("cisd_timeframe") or model_tf)
         cisd_bars = bars_by_tf.get(cisd_tf) or tf_bars
-        cisd_brk = detect_cisd(cisd_bars, side, after_ms=int(sweep_ts))
+        disp_def = contract["collection_requirements"].get("displacement_definition")
+        req_disp = bool(params.get("require_displacement_for_cisd", True) and disp_def)
+        cisd_brk = detect_cisd(cisd_bars, side, after_ms=int(sweep_ts), disp_def=disp_def, require_displacement=req_disp)
         if cisd_brk is None:
-            return {**base, "status": "PENDING", "reason": f"Model #19 CISD awaiting {cisd_tf} body close through opposing run open"}
+            return {**base, "status": "PENDING", "reason": f"Model #19 CISD awaiting {cisd_tf} displacement-tied body close through opposing run open"}
         base["cisd_break"] = cisd_brk.to_dict(digits)
         if em["retracement_required"]:
             tol = to_decimal(params.get("cisd_tolerance", "0"))
@@ -706,22 +779,35 @@ def compute_model_execution_zone(
         trigger_ts_ms = breaker_info.get("confirmation_ts_ms") or shift_info.get("timestamp_ms")
         is_retracement_model = True
 
-    elif model_id == 22:  # PO3: Accumulation -> Manipulation sweep -> Distribution displacement/MSS (IMMEDIATE)
+    elif model_id == 22:  # PO3: Real Accumulation -> Manipulation sweep -> Distribution displacement/MSS (IMMEDIATE)
+        if not (sweep_ok and disp_ok and shift_ok):
+            missing = [n for n, ok in (("manipulation sweep", sweep_ok), ("distribution displacement", disp_ok), ("distribution MSS", shift_ok)) if not ok]
+            return {**base, "status": "PENDING", "reason": f"Model #22 PO3 awaiting {', '.join(missing)}"}
         acc = params.get("accumulation_range")
         if acc is not None:
             acc_lo, acc_hi = to_decimal(acc["low"]), to_decimal(acc["high"])
             if acc_lo >= acc_hi:
                 return {**base, "status": "FAIL", "reason": "Model #22 PO3 accumulation_range low must be < high"}
-            # Confirm Manipulation sweep poked outside accumulation range
             manip_ok = any(
                 (b.low < acc_lo if side == "LONG" else b.high > acc_hi)
                 for b in tf_bars if b.close_ms >= ident["created_at_ms"]
             )
             if not manip_ok:
                 return {**base, "status": "PENDING", "reason": "Model #22 PO3 awaiting Manipulation sweep outside accumulation_range"}
-        if not (sweep_ok and disp_ok and shift_ok):
-            missing = [n for n, ok in (("manipulation sweep", sweep_ok), ("distribution displacement", disp_ok), ("distribution MSS", shift_ok)) if not ok]
-            return {**base, "status": "PENDING", "reason": f"Model #22 PO3 awaiting {', '.join(missing)}"}
+        else:
+            # Phase 5C: require genuine prior bounded Accumulation bars BEFORE the manipulation sweep!
+            pre_bars = [b for b in tf_bars if b.close_ms < int(sweep_ts)]
+            if len(pre_bars) < 3:
+                return {**base, "status": "PENDING", "reason": "Model #22 PO3 requires >=3 closed accumulation bars before manipulation sweep"}
+            acc_lo = min(b.low for b in pre_bars)
+            acc_hi = max(b.high for b in pre_bars)
+            sweep_broke_out = any(
+                (b.low < acc_lo if side == "LONG" else b.high > acc_hi)
+                for b in tf_bars if b.close_ms >= int(sweep_ts)
+            )
+            if not sweep_broke_out:
+                return {**base, "status": "PENDING", "reason": "Model #22 PO3: manipulation sweep did not break outside prior accumulation range"}
+            base["detected_accumulation_range"] = {"low": fmt_price(acc_lo, digits), "high": fmt_price(acc_hi, digits)}
         target_lo, target_hi = auth_lo, auth_hi
         anchor_desc = "PO3 Distribution leg immediate on confirmed displacement/MSS"
         trigger_verified = True

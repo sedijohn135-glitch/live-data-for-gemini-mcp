@@ -200,6 +200,9 @@ def _check_sweep(
     }
 
 
+BODY_REQUIRED_MODELS = (1, 6, 7, 8)  # User Decision 2: master-skill BODY FVG rule overrides contract WICK!
+
+
 def _check_displacement(
     bars: list[Bar],
     side: str,
@@ -207,8 +210,13 @@ def _check_displacement(
     disp_def: dict,
     window: tuple[int, int],
     lure_bar_ids: set[str],
+    *,
+    primary_model_id: int | None = None,
 ) -> dict:
-    """Step 2: 1-3 finalized candles after the sweep exhibiting displacement AND leaving an FVG."""
+    """Step 2: 1-3 finalized candles after the sweep exhibiting displacement AND leaving an FVG.
+    User Decision 2: Models #1, #6, #7, #8 mandate BODY FVG boundaries; a contract 'WICK' config
+    MUST NOT silently override them!
+    """
     required_keys = ("atr_period", "min_atr_multiple", "min_body_ratio")
     if any(disp_def.get(k) is None for k in required_keys):
         return {
@@ -220,7 +228,13 @@ def _check_displacement(
             "detail": "C05_DISPLACEMENT_DEFINITION: atr_period, min_atr_multiple, min_body_ratio must be explicit",
         }
     require_fvg = bool(disp_def.get("require_fvg", True))
-    fvg_mode = disp_def.get("fvg_boundary_mode")
+    contract_fvg_mode = disp_def.get("fvg_boundary_mode")
+    fvg_mode = contract_fvg_mode
+    wick_override_blocked = False
+    if primary_model_id in BODY_REQUIRED_MODELS and require_fvg:
+        if contract_fvg_mode == "WICK":
+            wick_override_blocked = True
+        fvg_mode = "BODY"  # Master-skill BODY requirement strictly enforced!
     if require_fvg and fvg_mode not in ("WICK", "BODY"):
         return {
             "status": "CONFLICT_UNRESOLVED",
@@ -240,6 +254,9 @@ def _check_displacement(
         return {
             "status": "PENDING", "confirmed": False, "evidence": None,
             "displacement_ts_ms": None, "fvg_created": None,
+            "contract_fvg_boundary_mode": contract_fvg_mode,
+            "effective_fvg_boundary_mode": fvg_mode,
+            "contract_wick_override_blocked": wick_override_blocked,
             "detail": "awaiting post-sweep candles for displacement",
         }
 
@@ -268,8 +285,12 @@ def _check_displacement(
             "evidence": ev,
             "displacement_ts_ms": bars[idx].close_ms,
             "fvg_created": fvg_found.to_dict() if fvg_found else None,
+            "contract_fvg_boundary_mode": contract_fvg_mode,
+            "effective_fvg_boundary_mode": fvg_mode,
+            "contract_wick_override_blocked": wick_override_blocked,
             "detail": f"displacement confirmed on {bars[idx].bar_id}"
-                      + (f" with {fvg_found.fvg_id}" if fvg_found else ""),
+                      + (f" with {fvg_found.fvg_id} (mode={fvg_mode})" if fvg_found else "")
+                      + ("; contract WICK override blocked per master-skill BODY rule" if wick_override_blocked else ""),
         }
     return {
         "status": "PENDING", "confirmed": False, "evidence": None,
@@ -324,6 +345,7 @@ def evaluate_collection(
             col["displacement_definition"],
             tuple(col["displacement_candle_window"]),
             lures,
+            primary_model_id=contract.get("execution_model", {}).get("primary_entry_model"),
         )
     else:
         disp_res = {

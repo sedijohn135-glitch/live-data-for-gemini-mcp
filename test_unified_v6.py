@@ -33,8 +33,8 @@ from zf_v6.policy import AGENT_OWNERSHIP_MATRIX, export_policy_matrix
 from zf_v6.post_signal import PostSignalMonitor
 from zf_v6.unified_authority import UnifiedV6Pipeline
 
-# Base time: Wednesday 2026-12-16 09:00 EST (14:00 UTC) -> NY AM Kill Zone, NOT NY Lunch
-BASE_DT = datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+# Base time: Wednesday 2026-12-16 08:00 EST (13:00 UTC) -> strictly inside NY AM Model #1 KZ 07:00-09:00 NY!
+BASE_DT = datetime(2026, 12, 16, 13, 0, tzinfo=timezone.utc)
 T0 = int(BASE_DT.timestamp() * 1000)
 # Inactive KZ time: 06:30 EST (11:30 UTC)
 T_INACTIVE_KZ = int(datetime(2026, 12, 16, 11, 30, tzinfo=timezone.utc).timestamp() * 1000)
@@ -99,7 +99,7 @@ def scenario_a_short(
     dynamic_opp_fvg: bool = True,
     boundary_mode: str = "WICK",
     max_spread: str = "25.00",
-    created_at: str = "2026-12-16T09:00:00-05:00",
+    created_at: str = "2026-12-16T08:00:00-05:00",
     valid_until: str = "2026-12-16T17:00:00-05:00",
     conflict_resolutions: dict | None = None,
     sl: str = "47480.00",
@@ -279,7 +279,7 @@ def scenario_b_long(
             "symbol": "BTCUSD",
             "side": "LONG",
             "scenario_priority": 2,
-            "created_at": "2026-12-16T09:00:00-05:00",
+            "created_at": "2026-12-16T08:00:00-05:00",
             "valid_until": "2026-12-16T17:00:00-05:00",
             "scenario_status": "NO_TRADE_CONDITIONAL",
             "original_conviction": "C",
@@ -819,8 +819,8 @@ def test_all_40_scenarios():
             cache.ingest_tick(t_in)
             o_b = pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_in, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS + 100, news_events=[], spread_baseline=10.0)
             assert o_b.should_enqueue_outbox is True
-            # Tick 3: OUTSIDE (46910) BEFORE dispatch!
-            t_out2 = Tick.from_raw("BTCUSD", "46910.00", "46920.00", T0 + 14 * MIN_MS + 200, T0 + 14 * MIN_MS + 200, 3)
+            # Tick 3: OUTSIDE (46890 — strictly below BOTH WICK [46980,47038] and BODY [46905,47040]!) BEFORE dispatch!
+            t_out2 = Tick.from_raw("BTCUSD", "46890.00", "46900.00", T0 + 14 * MIN_MS + 200, T0 + 14 * MIN_MS + 200, 3)
             cache.ingest_tick(t_out2)
             disp = OutboxDispatcher(db, live_test_cfg)
             res = await disp.dispatch_pending(
@@ -988,7 +988,7 @@ def test_all_40_scenarios():
     assert out_lunch.final_decision != "ENTER NOW" and out_lunch.gate_matrix["U08_SESSION_KILL_ZONE"]["status"] == "FAIL"
     db.close()
     out_pl, db, _ = eval_pipe(scenario_a_short(allowed_kzs=["ANY_NON_LUNCH"]), synth_btc_short_bars(T_POST_LUNCH), now_ms=T_POST_LUNCH + 15 * MIN_MS, created_at_override=None) if False else eval_pipe(
-        scenario_a_short(allowed_kzs=["ANY_NON_LUNCH"], created_at="2026-12-16T13:30:00-05:00", valid_until="2026-12-16T17:00:00-05:00"),
+        scenario_a_short(allowed_kzs=["ANY_NON_LUNCH"], created_at="2026-12-16T13:30:00-05:00", valid_until="2026-12-16T17:00:00-05:00", model_params={"paper_allow_extended_ny_am": True}),
         synth_btc_short_bars(T_POST_LUNCH), now_ms=T_POST_LUNCH + 15 * MIN_MS,
     )
     assert out_pl.gate_matrix["U08_SESSION_KILL_ZONE"]["status"] == "PASS"
