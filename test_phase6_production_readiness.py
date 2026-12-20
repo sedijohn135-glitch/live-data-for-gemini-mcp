@@ -482,6 +482,132 @@ def test_6_gemini_v61_draft_payloads_validate():
     print("OK 6.6: Both Scenario A & B execution_json payloads in Gemini draft validate cleanly against v6.1 schema")
 
 
+async def test_7_shadow_same_setup_correlation():
+    """Verify UNIFIED_SHADOW tracks the EXACT SAME setup identity in both legacy confirmation and unified shadow."""
+    snap = _saved_env()
+    sent_tg = []
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            _clear_mode_env()
+            os.environ["DATA_DIR"] = tmp
+            os.environ["OPERATING_MODE"] = "UNIFIED_SHADOW"
+            os.environ["CONFIRMATION_SYSTEM_ENABLED"] = "true"
+            os.environ["CONFIRMATION_MODE"] = "live"
+            confirmation.config.settings.cache_clear()
+
+            cfg = load_config()
+            db, eng, q, cache, outbox, ps, lat = _reset_main_with_db(Path(cfg.db_path), cfg)
+            orig_ct, orig_tg = main.ct, main.telegram
+            fake_ct = CTrader("1_id", "sec", {"access": "a", "refresh": "r"}, "1", lambda t: None)
+            fake_ct.symbols = {"BTCUSD": 1}
+            fake_ct.digits = {1: 2}
+            fake_ct.subscribed = {1}
+            fake_ct.prices = {1: {"bid": 47034.00, "ask": 47036.00}}
+            fake_ct.symbol_specs = {1: {"digits": 2, "pip_position": 0, "tick_size": "0.01", "tick_size_verified": False}}
+            fake_ct.ready.set()
+            main.ct = fake_ct
+
+            async def _fake_tg(txt):
+                sent_tg.append(txt)
+                return True
+            main.telegram = _fake_tg
+
+            main.state["confirm"]["records"].clear()
+            c = scenario_a_short(created_at="2026-12-16T08:00:00-05:00", valid_until="2026-12-16T17:00:00-05:00")
+            # Register via REAL main._run_watch_v6(execution_json=...) in UNIFIED_SHADOW!
+            with mock.patch.object(main, "now_ms", return_value=T_START):
+                with mock.patch.object(main, "_zf_warm_symbol_cache", new=mock.AsyncMock(return_value=None)):
+                    reply = await main._run_watch_v6(symbol="BTCUSD", execution_json=json.dumps(c))
+            assert "Correlated legacy record BTC-SCEN-A-SHORT:v1 registered" in reply, reply
+            assert "legacy confirmation remains sole live Telegram authority" in reply
+
+            # Verify EXACT 1:1 correlation & identical unmodified original levels
+            corr_id = "BTC-SCEN-A-SHORT:v1"
+            assert corr_id in main.state["confirm"]["records"], main.state["confirm"]["records"].keys()
+            leg_rec = main.state["confirm"]["records"][corr_id]
+            zf_row = db.get_setup("BTC-SCEN-A-SHORT", 1)
+            assert zf_row is not None
+            lv = c["original_levels"]
+            st_leg = leg_rec["setup"]
+            assert st_leg["shadowCorrelationId"] == corr_id
+            assert st_leg["zoneLow"] == float(lv["real_zone_low"])
+            assert st_leg["zoneHigh"] == float(lv["real_zone_high"])
+            assert st_leg["entry"] == float(lv["projected_entry"])
+            assert st_leg["stopLoss"] == float(lv["structural_sl"])
+            assert st_leg["takeProfits"] == [float(lv["tp1"]), float(lv["tp2"]), float(lv["tp3"])]
+            assert st_leg["invalidation"] == float(lv["invalidation_level"])
+
+            # Feed identical market event into unified shadow evaluation; simulate legacy decision timestamp too
+            leg_rec["decision"] = "WAIT"
+            leg_rec["decidedAt"] = T_ACTIVE + 60_000
+            bars = _make_bars_confirmed(T_START)
+            cache.warm_from_bars("BTCUSD", bars, T_ACTIVE)
+            cache.set_news([], T_ACTIVE)
+            tick = Tick.from_raw("BTCUSD", "47034.00", "47036.00", T_ACTIVE, T_ACTIVE, 1, event_id="CORR1")
+            await main._zf_evaluate_symbol("BTCUSD", T_ACTIVE, tick=tick, allow_dispatch=True)
+
+            sh_rows = db.list_shadow_comparisons("BTCUSD")
+            assert len(sh_rows) == 1
+            sr = sh_rows[0]
+            assert sr["shadow_id"] == "SHADOW:BTC-SCEN-A-SHORT:v1"
+            assert sr["legacy_watch_id"] == corr_id
+            assert sr["contract_completeness"] == "COMPLETE_V61"
+            assert sr["legacy_decision"] == "WAIT"
+            assert sr["unified_decision"] == "ENTER NOW"
+            assert sr["timing_relation"] == "EARLIER"
+            assert sr["first_conf_ts_ms"] is not None and sr["first_eligible_price"] == "47034.00"
+            assert sent_tg == [], "Shadow engine MUST send ZERO Telegram messages!"
+            assert db.list_post_signals("BTCUSD") == [], "Zero duplicate real accounting in shadow!"
+
+            main.ct, main.telegram = orig_ct, orig_tg
+            db.close()
+    finally:
+        _restore_env(snap)
+    print("OK 6.7: UNIFIED_SHADOW exact 1:1 same-setup correlation (ID, levels, timestamps, zero dup sends/accounting)")
+
+
+def test_8_sqlite_init_failure_resilience():
+    """Corrupt SQLite file must NEVER destroy state.json or crash LEGACY_COMPATIBILITY; must block UNIFIED_PAPER/LIVE."""
+    snap = _saved_env()
+    orig_data, orig_state_file = main.DATA, main.STATE_FILE
+    orig_rt = dict(main._ZF_RUNTIME)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            _clear_mode_env()
+            tmp_p = Path(tmp)
+            state_file = tmp_p / "state.json"
+            original_state = '{"v6": {"watches": {"XAUUSD": {"kept": true}}}}'
+            state_file.write_text(original_state, encoding="utf-8")
+            corrupt_db = tmp_p / "zf_v6.db"
+            corrupt_db.write_bytes(b"THIS IS NOT A VALID SQLITE DATABASE FILE" * 20)
+
+            os.environ["DATA_DIR"] = tmp
+            os.environ["OPERATING_MODE"] = "LEGACY_COMPATIBILITY"
+            confirmation.config.settings.cache_clear()
+            main.DATA = tmp_p
+            main.STATE_FILE = state_file
+            main._ZF_RUNTIME.update({"db": None, "engine": None, "init_error": None, "config": None})
+
+            db, eng, err = main._get_zf_safe()
+            assert db is None and eng is None and err is not None
+            assert "DatabaseError" in err or "not a database" in err
+            # state.json completely untouched!
+            assert state_file.read_text(encoding="utf-8") == original_state
+
+            # UNIFIED_PAPER must explicitly refuse to run without SQLite!
+            os.environ["OPERATING_MODE"] = "UNIFIED_PAPER"
+            main._ZF_RUNTIME.update({"db": None, "engine": None, "init_error": None, "config": None})
+            confirmation.config.settings.cache_clear()
+            db2, eng2, err2 = main._get_zf_safe()
+            assert db2 is None and eng2 is None and err2 is not None
+            assert state_file.read_text(encoding="utf-8") == original_state
+    finally:
+        main.DATA, main.STATE_FILE = orig_data, orig_state_file
+        main._ZF_RUNTIME.update(orig_rt)
+        _restore_env(snap)
+    print("OK 6.8: Corrupt SQLite fails explicitly, leaves state.json intact & blocks unified execution")
+
+
 if __name__ == "__main__":
     test_1_operating_modes_and_backward_compat()
     asyncio.run(test_2_shadow_incomplete_and_parallel_comparison())
@@ -489,4 +615,6 @@ if __name__ == "__main__":
     test_4_back_into_zone_retracement_precision()
     asyncio.run(test_5_telegram_owner_only_diagnostics_no_secrets())
     test_6_gemini_v61_draft_payloads_validate()
+    asyncio.run(test_7_shadow_same_setup_correlation())
+    test_8_sqlite_init_failure_resilience()
     print("\nALL PHASE 6 PRODUCTION-READINESS TESTS PASSED!")

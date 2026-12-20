@@ -121,6 +121,48 @@ def compute_timing_relation(
     return "PENDING", None
 
 
+def legacy_raw_from_v61_contract(contract: dict[str, Any], digits: int) -> dict[str, Any]:
+    """Derive a 1:1 correlated legacy confirmation setup dict from a validated v6.1 contract.
+
+    Copies ONLY the contract's own unmodified identity, original levels, timestamps, and explicit
+    sweep requirement — ZERO fabricated institutional or model conditions.
+    """
+    ident = contract["identity"]
+    lv = contract["original_levels"]
+    col = contract["collection_requirements"]
+    corr_id = f"{ident['setup_id']}:v{ident['setup_version']}"
+    tps = [float(lv["tp1"])]
+    if lv.get("tp2") is not None:
+        tps.append(float(lv["tp2"]))
+    if lv.get("tp3") is not None:
+        tps.append(float(lv["tp3"]))
+    req_sweeps = col.get("required_sweep_levels") or []
+    return {
+        "setupId": corr_id,
+        "shadowCorrelationId": corr_id,
+        "source": "MASTER_V6",
+        "pair": ident["symbol"],
+        "direction": ident["side"],
+        "zoneLow": float(lv["real_zone_low"]),
+        "zoneHigh": float(lv["real_zone_high"]),
+        "entry": float(lv["projected_entry"]),
+        "stopLoss": float(lv["structural_sl"]),
+        "takeProfits": tps,
+        "invalidation": float(lv["invalidation_level"]),
+        "momentumTrigger": None,
+        "legacyContract": False,
+        "notBefore": None,
+        "notAfter": ident.get("valid_until_ms"),
+        "requireMss": True,
+        "requiredSweep": float(req_sweeps[0]) if req_sweeps else None,
+        "requiredIfvgLevel": None,
+        "timestamp": ident["created_at_ms"],
+        "timeframe": "H1",
+        "digits": digits,
+        "name": ident.get("display_label", ""),
+    }
+
+
 def record_unified_shadow_comparison(
     db: ZFDatabase,
     *,

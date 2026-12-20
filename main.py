@@ -57,6 +57,7 @@ from zf_v6.policy import export_policy_matrix as zf_policy_matrix
 from zf_v6.post_signal import PostSignalMonitor
 from zf_v6.shadow import (
     format_shadow_report as zf_format_shadow_report,
+    legacy_raw_from_v61_contract as zf_legacy_raw_from_contract,
     record_incomplete_legacy_shadow as zf_record_incomplete_shadow,
     record_unified_shadow_comparison as zf_record_shadow_comparison,
 )
@@ -1251,6 +1252,8 @@ _ZF_RUNTIME = {
     "latency": None,
     "wakeup": None,
     "last_cache_sync_ms": {},
+    "init_error": None,
+    "config": None,
 }
 
 
@@ -1267,27 +1270,58 @@ def _zf_broker_specs() -> dict[str, dict]:
 
 
 def _get_zf():
+    """Initialize SQLite + UnifiedV6Pipeline lazily or at startup.
+
+    Startup resilience (Section 4):
+    - If SQLite init or migration fails, NEVER corrupts/touches state.json and NEVER silently
+      permits unsafe unified execution.
+    - Sets `_ZF_RUNTIME["init_error"]` explicitly and raises RuntimeError ONLY to unified callers;
+      in LEGACY_COMPATIBILITY / UNIFIED_SHADOW, `main()`, `/health`, and the existing confirmation
+      pipeline keep operating safely!
+    """
     if _ZF_RUNTIME["engine"] is None:
         cfg = zf_load_config(DATA)
-        db = ZFDatabase(cfg.db_path)
-        _ZF_RUNTIME["db"] = db
-        _ZF_RUNTIME["engine"] = UnifiedV6Pipeline(db, cfg)
-        _ZF_RUNTIME["queue"] = OrderedEventQueue(maxsize=cfg.event_queue_maxsize, max_clock_skew_ms=cfg.max_clock_skew_ms)
-        _ZF_RUNTIME["cache"] = EventMarketCache()
-        _ZF_RUNTIME["outbox"] = OutboxDispatcher(db, cfg)
-        _ZF_RUNTIME["post_signal"] = PostSignalMonitor(db)
-        _ZF_RUNTIME["latency"] = LatencyTracker()
-        db_info = db.readiness_info()
-        c_cfg = confirmation.settings()
-        live_check = zf_check_live_readiness(cfg, _zf_broker_specs())
-        log.info(
-            "zf_v6 ready: operating_mode=%s zf_mode=%s live_enter_now=%s allow_legacy_v6=%s "
-            "db_path=%s db_source=%s journal_mode=%s schema_v=%d live_ready=%s blockers=%s",
-            cfg.operating_mode, cfg.mode, cfg.live_enter_now_enabled, c_cfg.allow_legacy_v6,
-            db_info["path"], cfg.db_path_source, db_info["journal_mode"], db_info["schema_version"],
-            live_check["ready"], live_check["blockers"],
-        )
+        _ZF_RUNTIME["config"] = cfg
+        try:
+            db = ZFDatabase(cfg.db_path)
+            eng = UnifiedV6Pipeline(db, cfg)
+            _ZF_RUNTIME["db"] = db
+            _ZF_RUNTIME["engine"] = eng
+            _ZF_RUNTIME["queue"] = OrderedEventQueue(maxsize=cfg.event_queue_maxsize, max_clock_skew_ms=cfg.max_clock_skew_ms)
+            _ZF_RUNTIME["cache"] = EventMarketCache()
+            _ZF_RUNTIME["outbox"] = OutboxDispatcher(db, cfg)
+            _ZF_RUNTIME["post_signal"] = PostSignalMonitor(db)
+            _ZF_RUNTIME["latency"] = LatencyTracker()
+            _ZF_RUNTIME["init_error"] = None
+            db_info = db.readiness_info()
+            c_cfg = confirmation.settings()
+            live_check = zf_check_live_readiness(cfg, _zf_broker_specs())
+            log.info(
+                "zf_v6 ready: operating_mode=%s zf_mode=%s live_enter_now=%s allow_legacy_v6=%s "
+                "db_path=%s db_source=%s journal_mode=%s schema_v=%d live_ready=%s blockers=%s",
+                cfg.operating_mode, cfg.mode, cfg.live_enter_now_enabled, c_cfg.allow_legacy_v6,
+                db_info["path"], cfg.db_path_source, db_info["journal_mode"], db_info["schema_version"],
+                live_check["ready"], live_check["blockers"],
+            )
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            _ZF_RUNTIME["init_error"] = err
+            log.critical(
+                "zf_v6 SQLite init/migration FAILED (state.json untouched; unified engine disabled/fail-closed): "
+                "operating_mode=%s db_path=%s error=%s",
+                cfg.operating_mode, cfg.db_path, err,
+            )
+            raise RuntimeError(f"Unified v6.1 SQLite unavailable ({err})") from exc
     return _ZF_RUNTIME["db"], _ZF_RUNTIME["engine"]
+
+
+def _get_zf_safe():
+    """Return (db, engine, init_error) without crashing callers when unified DB is degraded."""
+    try:
+        db, eng = _get_zf()
+        return db, eng, None
+    except Exception as exc:
+        return None, None, _ZF_RUNTIME.get("init_error") or f"{type(exc).__name__}: {exc}"
 
 
 def _zf_symbol_spec(symbol: str, digits: int) -> SymbolSpec:
@@ -1480,19 +1514,24 @@ async def _zf_evaluate_symbol(
                 tp2=out.evidence["risk"].get("tp2"), tp3=out.evidence["risk"].get("tp3"),
                 now_ms=now, note=f"staged:{init_st}",
             )
-        # UNIFIED_SHADOW: write diagnostic comparison strictly to zf_shadow_comparisons (isolated from trade accounting!)
+        # UNIFIED_SHADOW: exact 1:1 correlated shadow comparison (NO symbol guesswork, isolated from trade accounting!)
         if engine.config.operating_mode == "UNIFIED_SHADOW":
-            leg_records = [
-                r for r in ((state.get("confirm") or {}).get("records") or {}).values()
-                if str((r.get("setup") or {}).get("symbol", "")).upper() == symbol.upper()
-            ]
+            corr_id = f"{out.setup_id}:v{out.setup_version}"
+            records = (state.get("confirm") or {}).get("records") or {}
+            correlated_legacy = records.get(corr_id)
+            if correlated_legacy is None:
+                correlated_legacy = next(
+                    (r for r in records.values()
+                     if (r.get("setup") or {}).get("shadowCorrelationId") == corr_id),
+                    None,
+                )
             zf_record_shadow_comparison(
                 db,
                 setup_id=out.setup_id,
                 setup_version=out.setup_version,
                 symbol=symbol,
                 eval_out=out,
-                legacy_record=leg_records[-1] if leg_records else None,
+                legacy_record=correlated_legacy,
                 now_ms=now,
             )
 
@@ -1621,7 +1660,10 @@ async def zf_v6_event_loop():
     2. Holds dispatch until the end of the batch (`allow_dispatch=False`), then runs full
        dispatch-time safety revalidation ONCE against the latest authoritative post-batch state.
     """
-    _get_zf()
+    _db, _eng, zf_err = _get_zf_safe()
+    if zf_err or _db is None or _eng is None:
+        log.critical("zf_v6_event_loop disabled due to SQLite init/migration error: %s", zf_err)
+        return
     q: OrderedEventQueue = _ZF_RUNTIME["queue"]
     ev = asyncio.Event()
     _ZF_RUNTIME["wakeup"] = ev
@@ -1745,12 +1787,41 @@ async def _run_watch_v6(
         except Exception as e:
             log.warning("zf_v6 initial cache warm %s: %s", name, e)
         ident = contract["identity"]
+        corr_id = f"{ident['setup_id']}:v{ident['setup_version']}"
+        shadow_note = ""
+        # UNIFIED_SHADOW: ALSO register a 1:1 correlated legacy confirmation record using the
+        # contract's EXACT unmodified original levels (zero fabricated rules!) so existing
+        # production confirmation remains the sole live Telegram authority while both engines
+        # track the EXACT SAME setup identity & market events!
+        if engine.config.operating_mode == "UNIFIED_SHADOW":
+            c_cfg = confirmation.settings()
+            if c_cfg.enabled:
+                box = confirmation.ensure_state(state)
+                raw_corr = zf_legacy_raw_from_contract(contract, digits)
+                leg_rec, leg_rep = confirmation.register(box, raw_corr, now, c_cfg)
+                if leg_rec is not None:
+                    leg_rec["setup"]["shadowCorrelationId"] = corr_id
+                    leg_rec["shadowCorrelationId"] = corr_id
+                    save()
+                    shadow_note = (
+                        f" [UNIFIED_SHADOW] Correlated legacy record {corr_id} registered "
+                        f"({leg_rec['state']}); legacy confirmation remains sole live Telegram authority."
+                    )
+                else:
+                    shadow_note = (
+                        f" [UNIFIED_SHADOW] Correlated legacy intake rejected ({leg_rep.get('summary')}); "
+                        "shadow runs paper-only without live authority."
+                    )
+            else:
+                shadow_note = " [UNIFIED_SHADOW] Legacy confirmation disabled; shadow runs paper-only."
         return (
             f"{name}: Unified v6.1 contract registered — {ident['setup_id']} v{ident['setup_version']} "
             f"({ident['side']}, model #{contract['execution_model']['primary_entry_model']} "
             f"{contract['execution_model'].get('primary_entry_model_name', '')}, "
-            f"mode={engine.config.mode}, live_enter_now={engine.config.live_enter_now_enabled}). "
+            f"operating_mode={engine.config.operating_mode}, mode={engine.config.mode}, "
+            f"live_enter_now={engine.config.live_enter_now_enabled}). "
             "Monitoring with unified 32-agent + Supervisor + Zero Float pipeline (no order code)."
+            + shadow_note
         )
     if not (a_side and a_zone_low > 0 and a_zone_high > 0 and a_entry > 0 and a_sl > 0 and a_tp1 > 0):
         raise ValueError("Provide either `execution_json` (preferred v6.0 contract) or full legacy Scenario A levels.")
@@ -1763,16 +1834,20 @@ async def _run_watch_v6(
                                  tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name,
                                  not_before=b_not_before, not_after=b_not_after, require_mss=b_require_mss,
                                  required_sweep=b_required_sweep, required_ifvg_level=b_required_ifvg_level)))
-    db, zf_engine = _get_zf()
-    for slot, d in raw_sc:
-        db.record_legacy_watch(name, slot, d["side"], d, now)
+    zf_db, zf_engine, zf_err = _get_zf_safe()
     out = v6.register(state, name, digits, bid, raw_sc, now)
     watch_rec = v6.ensure_state(state)["watches"][name]
     out += confirmation.on_register(state, name, watch_rec, now)
-    if zf_engine.config.operating_mode == "UNIFIED_SHADOW":
+    if zf_db is not None and zf_engine is not None:
         for slot, d in raw_sc:
-            zf_record_incomplete_shadow(db, name, slot, d, watch_rec.get("id"), now)
-        out += "\n[UNIFIED_SHADOW] Incomplete legacy flat watch logged as SHADOW_CONTRACT_INCOMPLETE (zero fabricated rules)."
+            zf_db.record_legacy_watch(name, slot, d["side"], d, now)
+        if zf_engine.config.operating_mode == "UNIFIED_SHADOW":
+            for slot, d in raw_sc:
+                zf_record_incomplete_shadow(zf_db, name, slot, d, watch_rec.get("id"), now)
+            out += "\n[UNIFIED_SHADOW] Incomplete legacy flat watch logged as SHADOW_CONTRACT_INCOMPLETE (zero fabricated rules)."
+    elif zf_err:
+        log.warning("Legacy watch saved to state.json; zf_v6 SQLite unavailable (%s)", zf_err)
+        out += f"\n[UNIFIED_DB_DEGRADED] Legacy watch preserved in state.json; zf_v6 SQLite unavailable."
     save()
     return out + telegram_note()
 
@@ -2198,7 +2273,30 @@ async def health(request):
         confirm_health["next_step"] = "call watch_v6 or watch_v13 to register a setup"
     else:
         confirm_health["next_step"] = "evaluating registered setups"
-    zf_db, zf_engine = _get_zf()
+    zf_db, zf_engine, zf_err = _get_zf_safe()
+    if zf_err or zf_engine is None or zf_db is None:
+        cfg_fallback = _ZF_RUNTIME.get("config") or zf_load_config(DATA)
+        zf_health = {
+            "status": "UNIFIED_DB_DEGRADED",
+            "operating_mode": cfg_fallback.operating_mode,
+            "mode": "paper",
+            "live_enter_now_enabled": False,
+            "init_error": zf_err,
+            "live_readiness": {"ready": False, "blockers": [f"SQLite init/migration failed: {zf_err}"]},
+            "db_path_source": cfg_fallback.db_path_source,
+            "connected_at_ms": getattr(ct, "connected_at_ms", None),
+            "last_event_ms": getattr(ct, "last_event_ms", None),
+        }
+        return JSONResponse({
+            "status": "ok" if cfg_fallback.operating_mode in ("LEGACY_COMPATIBILITY", "UNIFIED_SHADOW") else "degraded",
+            "operating_mode": cfg_fallback.operating_mode,
+            "ctrader": "connected" if ct.ready.is_set() else "disconnected",
+            "trading": False,
+            "v6_watches": len(v6.ensure_state(state)["watches"]),
+            "v13_setups": len(old.ensure_state(state, "v13")["setups"]),
+            "confirmation": confirm_health,
+            "zf_v6": zf_health,
+        })
     zf_sum = zf_engine.status_summary()
     live_chk = zf_check_live_readiness(zf_engine.config, _zf_broker_specs())
     return JSONResponse({
@@ -2264,7 +2362,13 @@ async def main():
     cid = env("CTRADER_CLIENT_ID")  # not a secret (it appears in OAuth links); the shape explains auth failures
     log.info("cTrader client id %s…%s, %d chars, %s", cid[:6], cid[-3:], len(cid),
              "format ok" if re.fullmatch(r"\d+_[A-Za-z0-9]+", cid) else "UNEXPECTED format (expected 12345_abc…)")
-    _get_zf()  # initialize SQLite migrations & log DB/operating-mode readiness immediately on startup
+    _, _, zf_boot_err = _get_zf_safe()  # initialize SQLite migrations & log readiness immediately (fail-safe for LEGACY_COMPATIBILITY!)
+    if zf_boot_err:
+        boot_cfg = _ZF_RUNTIME.get("config") or zf_load_config(DATA)
+        if boot_cfg.operating_mode in ("UNIFIED_PAPER", "UNIFIED_LIVE"):
+            log.critical("Aborting startup in %s because SQLite initialization failed: %s", boot_cfg.operating_mode, zf_boot_err)
+            raise SystemExit(f"zf_v6 SQLite initialization failed in {boot_cfg.operating_mode}: {zf_boot_err}")
+        log.warning("Continuing in %s with unified engine degraded (state.json untouched): %s", boot_cfg.operating_mode, zf_boot_err)
     app = build_app(secret)
     # access_log off: every request line would print the secret URL into the logs
     port = int(env("PORT") or env("SERVER_PORT") or "8080")   # SERVER_PORT: the port a panel such as Wispbyte assigns
