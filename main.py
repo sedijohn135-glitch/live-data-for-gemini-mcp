@@ -46,9 +46,13 @@ from zf_v6.conflicts import conflict_report as zf_conflict_report
 from zf_v6.contract import export_json_schema as zf_export_schema
 from zf_v6.db import ZFDatabase
 from zf_v6.decimal_utils import SymbolSpec, default_symbol_spec
-from zf_v6.engine import ZeroFloatEngine
+from zf_v6.event_stream import EventMarketCache, LatencyTracker, OrderedEventQueue
 from zf_v6.market_feed import Bar as ZFBar, Tick as ZFTick
 from zf_v6.models import list_model_registry as zf_model_registry
+from zf_v6.outbox import OutboxDispatcher
+from zf_v6.policy import export_policy_matrix as zf_policy_matrix
+from zf_v6.post_signal import PostSignalMonitor
+from zf_v6.unified_authority import UnifiedV6Pipeline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)  # one "Terminating session" line per request
@@ -1229,7 +1233,17 @@ async def v6_step(now):
     await v6.step(state, now, quote, history, v6_trend, confirmation.muted(telegram), save)
 
 
-_ZF_RUNTIME = {"db": None, "engine": None, "queue": None, "pending_symbols": set()}
+_ZF_RUNTIME = {
+    "db": None,
+    "engine": None,
+    "queue": None,
+    "cache": None,
+    "outbox": None,
+    "post_signal": None,
+    "latency": None,
+    "wakeup": None,
+    "last_cache_sync_ms": {},
+}
 
 
 def _get_zf():
@@ -1237,7 +1251,12 @@ def _get_zf():
         cfg = zf_load_config(DATA)
         db = ZFDatabase(cfg.db_path)
         _ZF_RUNTIME["db"] = db
-        _ZF_RUNTIME["engine"] = ZeroFloatEngine(db, cfg)
+        _ZF_RUNTIME["engine"] = UnifiedV6Pipeline(db, cfg)
+        _ZF_RUNTIME["queue"] = OrderedEventQueue(maxsize=cfg.event_queue_maxsize, max_clock_skew_ms=cfg.max_clock_skew_ms)
+        _ZF_RUNTIME["cache"] = EventMarketCache()
+        _ZF_RUNTIME["outbox"] = OutboxDispatcher(db, cfg)
+        _ZF_RUNTIME["post_signal"] = PostSignalMonitor(db)
+        _ZF_RUNTIME["latency"] = LatencyTracker()
     return _ZF_RUNTIME["db"], _ZF_RUNTIME["engine"]
 
 
@@ -1254,80 +1273,195 @@ def _zf_symbol_spec(symbol: str, digits: int) -> SymbolSpec:
 
 
 def _on_spot_event(meta: dict) -> None:
-    """Read-only cTrader SPOT_EVENT listener: wakes the Zero Float engine on tick arrival."""
-    q = _ZF_RUNTIME.get("queue")
-    if q is None:
-        return
+    """Read-only cTrader SPOT_EVENT listener: enqueues EVERY tick in strict chronological order
+    (NO pending_symbols latest-quote coalescing!). Overflow fails closed in OrderedEventQueue."""
+    _get_zf()
+    q: OrderedEventQueue = _ZF_RUNTIME["queue"]
     sid = meta.get("symbolId")
     sym = next((name for name, s in ct.symbols.items() if s == sid), None)
-    if sym and sym not in _ZF_RUNTIME["pending_symbols"]:
-        _ZF_RUNTIME["pending_symbols"].add(sym)
-        try:
-            q.put_nowait(sym)
-        except asyncio.QueueFull:
-            _ZF_RUNTIME["pending_symbols"].discard(sym)
-
-
-async def _zf_evaluate_symbol(symbol: str, now: int) -> None:
-    db, engine = _get_zf()
-    active = db.list_setups(symbol=symbol, active_only=True)
-    if not active:
+    if not sym:
         return
-    digits, bid, ask = await quote(symbol)
-    meta = ct.latest_tick_meta(symbol)
-    tick = None
-    if meta and meta.get("bid") and meta.get("ask"):
-        tick = ZFTick.from_raw(symbol, meta["bid"], meta["ask"], meta.get("timestamp_ms"), meta["received_ms"], meta.get("sequence", 0))
-    elif bid and ask:
-        tick = ZFTick.from_raw(symbol, bid, ask, None, now, 0)
-    # Fetch closed Bid candles across required timeframes; forming bars are explicitly excluded by close_ms <= now
+    bid, ask = meta.get("bid"), meta.get("ask")
+    if not (bid and ask):
+        return
+    q.push_tick(
+        sym,
+        bid,
+        ask,
+        meta.get("timestamp_ms"),
+        meta.get("received_ms") or now_ms(),
+        int(meta.get("sequence") or 0),
+    )
+
+
+async def _zf_warm_symbol_cache(symbol: str, bid: float, now: int) -> None:
+    """Warm & sync the in-memory closed-bar cache BEFORE hot-path tick evaluation."""
+    _, engine = _get_zf()
+    cache: EventMarketCache = _ZF_RUNTIME["cache"]
+    q: OrderedEventQueue = _ZF_RUNTIME["queue"]
     m1_raw = await history(symbol, "M1", 120, bid, now)
     m5_raw = await history(symbol, "M5", 100, bid, now)
     m15_raw = await history(symbol, "M15", 64, bid, now)
-    h1_raw = await history(symbol, "H1", 96, bid, now)
+    h1_raw = await history(symbol, "H1", 240, bid, now)
+    h4_raw = aggregate(h1_raw, "H4")
+    d1_raw = aggregate(h1_raw, "D1")
     bars_by_tf = {
         "M1": [ZFBar.from_tuple("M1", b, now) for b in m1_raw],
         "M5": [ZFBar.from_tuple("M5", b, now) for b in m5_raw],
         "M15": [ZFBar.from_tuple("M15", b, now) for b in m15_raw],
         "H1": [ZFBar.from_tuple("H1", b, now) for b in h1_raw],
-        "H4": [ZFBar.from_tuple("H4", b, now) for b in aggregate(h1_raw, "H4")],
+        "H4": [ZFBar.from_tuple("H4", b, now) for b in h4_raw],
+        "D1": [ZFBar.from_tuple("D1", b, now) for b in d1_raw],
     }
+    cache.warm_from_bars(symbol, bars_by_tf, now)
+    _ZF_RUNTIME["last_cache_sync_ms"][symbol.upper()] = now
+    try:
+        got = await news(now)
+        if got.get("news_status") == "ok" and news_cache.get("events") is not None:
+            cache.set_news(
+                [{"ms": int(t), "title": title} for t, title, _ in news_cache["events"]
+                 if now - 3_600_000 <= t <= now + 3 * 3_600_000],
+                now,
+            )
+        else:
+            cache.set_news(None, now)
+    except Exception:
+        cache.set_news(None, now)
+    q.mark_resynced(symbol)
+
+
+async def _zf_evaluate_symbol(symbol: str, now: int, tick: ZFTick | None = None) -> None:
+    """Hot-path evaluation using strictly the warmed EventMarketCache (ZERO history() calls inside tick path!)."""
+    import time as _time
+    t0 = _time.perf_counter() * 1000.0
+    db, engine = _get_zf()
+    cache: EventMarketCache = _ZF_RUNTIME["cache"]
+    q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+    outbox: OutboxDispatcher = _ZF_RUNTIME["outbox"]
+    ps: PostSignalMonitor = _ZF_RUNTIME["post_signal"]
+    lat: LatencyTracker = _ZF_RUNTIME["latency"]
+
+    active = db.list_setups(symbol=symbol, active_only=True)
+    if not active:
+        return
+    if tick is None:
+        digits, bid, ask = await quote(symbol)
+        meta = ct.latest_tick_meta(symbol)
+        if meta and meta.get("bid") and meta.get("ask"):
+            tick = ZFTick.from_raw(symbol, meta["bid"], meta["ask"], meta.get("timestamp_ms"),
+                                   meta["received_ms"], meta.get("sequence", 0))
+        elif bid and ask:
+            tick = ZFTick.from_raw(symbol, bid, ask, None, now, 0)
+    if tick is not None:
+        cache.ingest_tick(tick)
+    if not cache.is_warmed(symbol) and tick is not None:
+        await _zf_warm_symbol_cache(symbol, float(tick.bid), now)
+
+    bars_by_tf = cache.bars_by_tf(symbol, now)
+    fault = q.fault_for(symbol)
+    reconn = q.is_reconnect_uncertain(symbol)
+    news_ev = cache.get_news()
+    sp_base = cache.get_spread_baseline(symbol)
+
     for row in active:
-        out = engine.evaluate_setup(
+        out = engine.evaluate(
             row["setup_id"], row["setup_version"],
             tick=tick, raw_bars_by_tf=bars_by_tf,
-            connected=ct.ready.is_set(), now_ms=now, persist=True,
+            connected=ct.ready.is_set(), now_ms=now,
+            queue_fault=fault, reconnect_uncertain=reconn,
+            news_events=news_ev, spread_baseline=sp_base,
+            persist=True,
         )
-        if out.should_emit_signal and out.telegram_text and out.signal_record:
-            if await telegram(out.telegram_text):
-                db.mark_signal_delivered(out.signal_record["dedup_key"], now_ms())
+        if out.should_enqueue_outbox and out.outbox_item:
+            ps.record_signal_emitted(
+                setup_id=out.setup_id, setup_version=out.setup_version,
+                symbol=out.symbol, side=out.side, mode=engine.config.mode,
+                reference_alert_price=out.outbox_item["candidate_exec_price"],
+                sl=out.evidence["risk"]["sl"], tp1=out.evidence["risk"]["tp1"],
+                tp2=out.evidence["risk"].get("tp2"), tp3=out.evidence["risk"].get("tp3"),
+                now_ms=now,
+            )
+
+    def _safety_ok(sid: str, sym: str, ver: int) -> tuple[bool, str]:
+        r = db.get_setup(sid, ver)
+        if r is None or r["permanent_invalidation"] or r["engine_status"] in ("INVALIDATED", "CANCELLED", "EXPIRED"):
+            return False, "setup invalidated/cancelled/expired before dispatch"
+        if q.fault_for(sym) or q.is_reconnect_uncertain(sym):
+            return False, "queue fault or reconnect uncertainty before dispatch"
+        return True, "ok"
+
+    await outbox.dispatch_pending(
+        send_fn=telegram,
+        latest_tick_fn=cache.latest_tick,
+        safety_ok_fn=_safety_ok,
+        now_ms_fn=now_ms,
+    )
+    t1 = _time.perf_counter() * 1000.0
+    lat.record(
+        broker_ts_ms=tick.timestamp_ms if tick else None,
+        receive_ts_ms=tick.received_ms if tick else now,
+        process_start_ms=t0,
+        process_done_ms=t1,
+    )
 
 
 async def zf_v6_event_loop():
-    """Event-driven Zero Float evaluation loop: reacts immediately to cTrader SPOT_EVENT ticks."""
-    q: asyncio.Queue = asyncio.Queue(maxsize=256)
-    _ZF_RUNTIME["queue"] = q
+    """Ordered event-driven Unified V6 loop: drains EVERY tick in strict arrival order;
+    refreshes historical bar caches periodically outside the tick hot path."""
+    _get_zf()
+    q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+    ev = asyncio.Event()
+    _ZF_RUNTIME["wakeup"] = ev
+    q.bind_loop_event(ev)
     ct.add_spot_listener(_on_spot_event)
+    was_connected = ct.ready.is_set()
     try:
         while True:
             try:
-                symbol = await asyncio.wait_for(q.get(), timeout=15.0)
-                _ZF_RUNTIME["pending_symbols"].discard(symbol)
-                if ct.ready.is_set():
-                    await _zf_evaluate_symbol(symbol, now_ms())
+                await asyncio.wait_for(ev.wait(), timeout=15.0)
+                ev.clear()
             except TimeoutError:
-                if ct.ready.is_set():
-                    db, _ = _get_zf()
-                    for sym in {r["symbol"] for r in db.list_setups(active_only=True)}:
-                        try:
-                            await _zf_evaluate_symbol(sym, now_ms())
-                        except Exception as e:
-                            log.warning("zf_v6 periodic check %s: %s", sym, e)
-            except Exception as e:
-                log.warning("zf_v6 event error: %s", e)
+                pass
+            now = now_ms()
+            is_conn = ct.ready.is_set()
+            db, _ = _get_zf()
+            active_syms = {r["symbol"] for r in db.list_setups(active_only=True)}
+            if was_connected and not is_conn:
+                q.mark_disconnected(active_syms, now)
+            was_connected = is_conn
+            if not is_conn:
+                continue
+            # Refresh closed-bar cache off the hot path when >= 60s stale
+            for sym in active_syms:
+                last_sync = _ZF_RUNTIME["last_cache_sync_ms"].get(sym, 0)
+                if now - last_sync >= 60_000:
+                    try:
+                        _, bid, _ = await quote(sym)
+                        if bid:
+                            await _zf_warm_symbol_cache(sym, bid, now)
+                    except Exception as e:
+                        log.warning("zf_v6 cache sync %s: %s", sym, e)
+            # Drain queued events strictly in chronological order
+            events = q.drain_all()
+            if not events:
+                for sym in active_syms:
+                    try:
+                        await _zf_evaluate_symbol(sym, now)
+                    except Exception as e:
+                        log.warning("zf_v6 periodic check %s: %s", sym, e)
+                continue
+            for item in events:
+                try:
+                    if item.kind == "TICK" and item.tick is not None:
+                        await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, tick=item.tick)
+                    elif item.kind == "BAR_CLOSE" and item.bar is not None:
+                        _ZF_RUNTIME["cache"].ingest_closed_bar(item.symbol, item.bar)
+                        await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms)
+                except Exception as e:
+                    log.warning("zf_v6 event error %s: %s", item.symbol, e)
     finally:
         ct.remove_spot_listener(_on_spot_event)
-        _ZF_RUNTIME["queue"] = None
+        _ZF_RUNTIME["wakeup"] = None
 
 
 V6_SIDE = Literal["LONG", "SHORT", ""]
@@ -1380,15 +1514,32 @@ async def _run_watch_v6(
         raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
     now = now_ms()
     if execution_json.strip():
+        # Reject mixed legacy flat arguments + execution_json (prevents silent disagreement!)
+        mixed = any([
+            bool(a_side), a_zone_low > 0, a_zone_high > 0, a_entry > 0, a_sl > 0, a_tp1 > 0,
+            bool(b_side), b_zone_low > 0, b_zone_high > 0, b_entry > 0, b_sl > 0, b_tp1 > 0,
+            a_require_mss, a_required_sweep > 0, a_required_ifvg_level > 0,
+            b_require_mss, b_required_sweep > 0, b_required_ifvg_level > 0,
+        ])
+        if mixed:
+            raise ValueError(
+                "Ambiguous watch_v6 call: do NOT mix legacy flat a_*/b_* arguments with execution_json. "
+                "Provide execution_json alone (contract_version='6.1')."
+            )
         db, engine = _get_zf()
         spec = _zf_symbol_spec(name, digits)
         contract = engine.register_contract(execution_json, spec, now)
+        try:
+            await _zf_warm_symbol_cache(name, bid, now)
+        except Exception as e:
+            log.warning("zf_v6 initial cache warm %s: %s", name, e)
         ident = contract["identity"]
         return (
-            f"{name}: Zero Float v6.0 contract registered — {ident['setup_id']} v{ident['setup_version']} "
-            f"({ident['side']}, model #{contract['execution_model']['primary_entry_model']}, "
+            f"{name}: Unified v6.1 contract registered — {ident['setup_id']} v{ident['setup_version']} "
+            f"({ident['side']}, model #{contract['execution_model']['primary_entry_model']} "
+            f"{contract['execution_model'].get('primary_entry_model_name', '')}, "
             f"mode={engine.config.mode}, live_enter_now={engine.config.live_enter_now_enabled}). "
-            "Evaluating event-driven ticks & finalized Bid candles (no order code)."
+            "Monitoring with unified 32-agent + Supervisor + Zero Float pipeline (no order code)."
         )
     if not (a_side and a_zone_low > 0 and a_zone_high > 0 and a_entry > 0 and a_sl > 0 and a_tp1 > 0):
         raise ValueError("Provide either `execution_json` (preferred v6.0 contract) or full legacy Scenario A levels.")
@@ -1446,6 +1597,7 @@ async def _run_v6_contract_schema() -> str:
         "schema": zf_export_schema(),
         "models": zf_model_registry(),
         "conflicts": zf_conflict_report(),
+        "policy_matrix": zf_policy_matrix(),
     }, ensure_ascii=False, indent=2)
 
 
@@ -1707,11 +1859,15 @@ async def health(request):
         "confirmation": confirm_health,
         "zf_v6": {
             "mode": zf_sum["mode"],
+            "policy_version": zf_sum["policy_version"],
+            "contract_version": zf_sum["contract_version"],
             "live_enter_now_enabled": zf_sum["live_enter_now_enabled"],
             "db_schema_version": zf_sum["db_schema_version"],
             "active_setups": sum(
                 1 for s in zf_sum["setups"] if s["engine_status"] in ("WATCHING", "CONFIRMED_AWAITING_ENTRY")
             ),
+            "queue": _ZF_RUNTIME["queue"].metrics() if _ZF_RUNTIME.get("queue") else {},
+            "latency": _ZF_RUNTIME["latency"].summary() if _ZF_RUNTIME.get("latency") else {},
             "connected_at_ms": getattr(ct, "connected_at_ms", None),
             "last_event_ms": getattr(ct, "last_event_ms", None),
         },
