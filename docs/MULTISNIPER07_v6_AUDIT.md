@@ -24,7 +24,7 @@ Generated for repository `sedijohn135-glitch/live-data-for-gemini-mcp` (baseline
 | **Module 05: Non-repainting structure + 7 provenance fields** | Phase 8 | `v6.py:_mss_displacement` scanned anywhere w/o post-sweep/FVG/provenance | `PARTIALLY_IMPLEMENTED` | `zf_v6/structure.py` (`confirmed_swings`, `detect_structure_events`, `detect_cisd`, 7-field provenance) |
 | **Opposing FVG / body-close IFVG lifecycle** | Phase 9 | `v6.py` checked unordered closes; SELL-side flip bug in `confirmation/agents/price_action.py:55` | `PARTIALLY_IMPLEMENTED` | `zf_v6/fvg.py` (`FRESH`/`PARTIALLY_MITIGATED`/`FULLY_MITIGATED`/`INVERTED`/`FAILED_INVERSION`/`RECLAIMED`, Type 4 check) + fixed `price_action.py` SELL flip |
 | **Module 06: Single real PDA zone & breaker precedence** | Phase 10 | Only zone low/high in `v6.py` | `MISSING` | `zf_v6/pda.py` |
-| **Module 07: 22-model registry & 3-part separation** | Phase 11 | None | `MISSING` | `zf_v6/models.py` (15 `SUPPORTED`, 5 `NEEDS_CLARIFICATION`, 2 `UNSUPPORTED`; `MISSED_ENTRY` guard) |
+| **Module 07: 22-model registry & 3-part separation** | Phase 11 | None | `MISSING` | `zf_v6/models.py` (10 `IMPLEMENTED`, 10 `NEEDS_CLARIFICATION`, 2 `FILTER_ONLY`; `MISSED_ENTRY` guard; see §3) |
 | **Zero Float atomic gate evaluation** | Phase 12 | `confirmation/agents/final.py` added 60s hold + new M1 + 0.5 ATR live acceptance | `CONFLICTING` | `zf_v6/engine.py` evaluates all 30 gates atomically with zero extra momentum/candle/delay |
 | **SL/TP/RR exact Decimal & ADDITIONS 3 dynamic SL** | Phase 13 | Float arithmetic, Bid-only RR, no BTC/XAU dynamic SL checks | `PARTIALLY_IMPLEMENTED` | `zf_v6/decimal_utils.py`, `zf_v6/risk.py` (BTCUSD `$50-$150` / max `1.2%`; XAUUSD `10-20` / `25-30` pip w/ C13) |
 | **ADDITIONS 3 Rule 4 permanent M5/M15 invalidation** | Phase 14 | `v6.py` & `invalidation.py` checked M5 only; no same-ts race guard | `PARTIALLY_IMPLEMENTED` | `zf_v6/engine.py:_evaluate_invalidation`, gate `29_no_same_ts_invalidation_race`, `POST_CONFIRM_INVALIDATED` |
@@ -56,9 +56,13 @@ All 14 conflicts are encoded verbatim in `zf_v6/conflicts.py`. None are resolved
 
 ## 3. 22-Model Registry Classification (`zf_v6/models.py`)
 
-- **SUPPORTED (15):** #1 (FVG/OB + Sweep), #4 (OTE), #5 (FVG Fill), #6 (Turtle Soup), #7 (Liquidity Sweep + MSS), #8 (IFVG), #9 (BPR), #12 (Unicorn), #13 (Power of 3 / AMD), #17 (ICT 2022 Mentorship), #18 (Silver Bullet), #19 (Stop Hunt + Displacement), #20 (CISD), #21 (IOFED), #22 (Suspension Block).
-- **NEEDS_CLARIFICATION (5 — fail-closed):** #2 (Order Block Continuation), #3 (Breaker Block Model), #10 (Propulsion Block Entry), #11 (Mitigation Block Entry), #14 (Judas Swing Entry).
-- **UNSUPPORTED (2 — market condition filters, not entry triggers):** #15 (Low Resistance Liquidity Run), #16 (High Resistance Conditions).
+Current inventory, cross-checked against `skill/master-v6/SKILL.md` §07.B and `zf_v6/models.py`:
+
+- **IMPLEMENTED (10):** #1 ICT 2022; #4 Turtle Soup; #5 Turtle Soup Deferred + Rejection; #6 London Silver Bullet; #7 AM Silver Bullet; #8 PM Silver Bullet; #9 OTE; #19 CISD; #20 Breaker Block; #22 Power of 3 (PO3).
+- **NEEDS_CLARIFICATION (10 — fail-closed):** #2 Market Anchor Buy/Sell ATH; #3 ICT Price Action Model 2 Amplified; #10 IOFED; #11 Smart Money Three-Stage Staging ATH; #12 Opening Range First Presented FVG AM; #13 Opening Range First Presented FVG PM; #14 NY Lunch Macro to PM Continuation; #17 Venom; #18 Judas Swing Entry; #21 Suspension Block Inversion.
+- **FILTER_ONLY (2 — context/avoidance filters, never standalone entry triggers):** #15 Low Resistance Liquidity Run; #16 High Resistance Conditions.
+
+`IMPLEMENTED` describes code support and does not imply operator approval, broker-data verification, production validation, or live readiness. The registry and model behavior tests remain the source of truth; the inventory above is not a separate approval list.
 
 ## 4. Cutover Checklist Before Enabling Live `ENTER NOW`
 

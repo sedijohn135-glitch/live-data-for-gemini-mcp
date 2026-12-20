@@ -8,6 +8,7 @@ import asyncio
 import json
 import tempfile
 from datetime import datetime, timezone
+from unittest import mock
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -22,7 +23,9 @@ from old import flip
 from zf_v6.conditions import FAIL, PENDING, UNKNOWN, evaluate_condition, validate_condition
 from zf_v6.config import ZFConfig
 from zf_v6.conflicts import STRATEGY_CONFLICTS
+from zf_v6.collection import evaluate_collection
 from zf_v6.contract import export_json_schema, parse_and_validate_contract
+from zf_v6.structure import StructureBreak
 from zf_v6.db import ZFDatabase
 from zf_v6.decimal_utils import SymbolSpec, to_decimal
 from zf_v6.engine import ZeroFloatEngine
@@ -183,7 +186,7 @@ def base_short_contract(
             "displacement_candle_window": [1, 3],
             "structure_shift_definition": {"require_displacement": True},
             "mss_reference_rule": {"swing_mode": "EXPLICIT_LEVEL", "explicit_level": "1999.80", "explicit_swing_id": "SWING_LOW_1999_80"},
-            "mss_timeframes": mss_tfs or ["M1"],
+            "mss_timeframes": mss_tfs or ["M1", "M5"],
             "mss_timeframe_operator": mss_op,
         },
         "pda_context": {
@@ -528,6 +531,110 @@ def test_19_edge_scenarios():
     print("OK: all 19+ edge scenarios, post-confirm invalidation, SQLite restart & replay honesty passed")
 
 
+def test_collection_conflicts_and_ordering():
+    bars = make_clean_short_bars()
+
+    # C03 resolution must resolve an UNRESOLVED operator and agree with its declared timeframe set.
+    c03 = parse_and_validate_contract(
+        base_short_contract(mss_op="UNRESOLVED", mss_tfs=["M1", "M5"]), XAU_SPEC
+    )
+    resolved = evaluate_collection(c03, bars, htf_aligned=True)
+    assert resolved["structure_shift"]["status"] == "PASS", resolved["structure_shift"]
+    assert resolved["authorized"] and resolved["status"] == "PASS", resolved
+
+    mismatch = parse_and_validate_contract(
+        base_short_contract(mss_op="ALL_OF", mss_tfs=["M1", "M5"]), XAU_SPEC
+    )
+    rejected = evaluate_collection(mismatch, bars, htf_aligned=True)
+    assert rejected["status"] == "CONFLICT_UNRESOLVED" and not rejected["authorized"]
+    assert "conflicts with mss_timeframe_operator" in rejected["structure_shift"]["detail"]
+
+    no_c03_res = base_short_contract()["conflict_resolutions"].copy()
+    no_c03_res.pop("C03_MSS_TIMEFRAME_OP")
+    duplicate_tf = parse_and_validate_contract(
+        base_short_contract(mss_op="ALL_OF", mss_tfs=["M1", "M1"], conflict_resolutions=no_c03_res), XAU_SPEC
+    )
+    duplicate = evaluate_collection(duplicate_tf, bars, htf_aligned=True)
+    assert duplicate["status"] == "CONFLICT_UNRESOLVED" and not duplicate["authorized"]
+    assert "unique list" in duplicate["structure_shift"]["detail"]
+
+    # The only allowed C14 resolution is mandatory and the chronology is Sweep -> Displacement -> Shift.
+    no_c14_res = base_short_contract()["conflict_resolutions"].copy()
+    no_c14_res.pop("C14_MODULE_03_VS_05_ORDER")
+    missing_c14 = parse_and_validate_contract(base_short_contract(conflict_resolutions=no_c14_res), XAU_SPEC)
+    blocked = evaluate_collection(missing_c14, bars, htf_aligned=True)
+    assert blocked["status"] == "CONFLICT_UNRESOLVED" and not blocked["authorized"]
+    assert "C14_MODULE_03_VS_05_ORDER" in blocked["reason"]
+
+    out_of_order_bars = make_clean_short_bars()
+    # A valid post-sweep MSS/displacement candle comes first, but it does not leave the required FVG;
+    # the later displacement/FVG satisfies Step 2. The former code incorrectly authorized this ordering.
+    out_of_order_bars["M1"][12] = mk_bar("M1", 12, "1999.50", "2000.20", "1999.35", "1999.45")
+    out_of_order_bars["M1"].append(mk_bar("M1", 13, "1999.40", "1999.40", "1998.45", "1998.50"))
+    out_of_order = evaluate_collection(parse_and_validate_contract(base_short_contract(), XAU_SPEC),
+                                       out_of_order_bars, htf_aligned=True)
+    assert out_of_order["steps_met"] == 3, out_of_order
+    assert out_of_order["structure_shift"]["timestamp_ms"] < out_of_order["displacement"]["displacement_ts_ms"]
+    assert not out_of_order["order_ok"] and not out_of_order["authorized"]
+    assert out_of_order["status"] == "FAIL" and out_of_order["order_policy"]["status"] == "FAIL"
+
+    # For M1 AND M5, a late M5 shift cannot hide an earlier M1 shift that preceded displacement.
+    all_of_raw = base_short_contract(mss_op="UNRESOLVED", mss_tfs=["M1", "M5"])
+    all_of_raw["conflict_resolutions"]["C03_MSS_TIMEFRAME_OP"] = "M1_AND_M5"
+    all_of = parse_and_validate_contract(all_of_raw, XAU_SPEC)
+    clean = evaluate_collection(parse_and_validate_contract(base_short_contract(), XAU_SPEC), bars, htf_aligned=True)
+    disp_ts = clean["displacement"]["displacement_ts_ms"]
+    assert disp_ts is not None, clean["displacement"]
+
+    def mixed_timeframe_shifts(tf_bars, **_kwargs):
+        tf = tf_bars[0].tf
+        event = StructureBreak(
+            break_type="MSS", direction="BEARISH", reference_swing_id=f"TEST-{tf}",
+            reference_swing_level=Decimal("1999.80"), reference_timeframe=tf,
+            break_candle_id=f"TEST-{tf}-BREAK", break_candle_close=Decimal("1999.00"),
+            displacement_evidence={"test": True},
+            confirmation_timestamp=disp_ts - 1 if tf == "M1" else disp_ts + 1,
+            post_collection=True, validity="VALID",
+        )
+        return {"valid_mss": [event]}
+
+    with mock.patch("zf_v6.collection.detect_structure_events", side_effect=mixed_timeframe_shifts):
+        mixed_order = evaluate_collection(all_of, bars, htf_aligned=True)
+    assert mixed_order["steps_met"] == 3 and not mixed_order["order_ok"], mixed_order
+    assert mixed_order["order_policy"]["status"] == "FAIL" and not mixed_order["authorized"], mixed_order
+
+    # C05 numeric/FVG thresholds are explicit; missing fields no longer fall through to permissive defaults.
+    for key in ("require_fvg", "min_fvg_size"):
+        raw = base_short_contract()
+        raw["collection_requirements"]["displacement_definition"].pop(key)
+        result = evaluate_collection(parse_and_validate_contract(raw, XAU_SPEC), bars, htf_aligned=True)
+        assert result["status"] == "CONFLICT_UNRESOLVED" and not result["authorized"]
+        assert key in result["displacement"]["detail"]
+
+    # A C06 generic resolution cannot silently replace the missing approach pivot width with k=2.
+    no_pivot = base_short_contract()
+    no_pivot["collection_requirements"]["mss_reference_rule"] = {"swing_mode": "APPROACH_EXTREME_SWING"}
+    approach_bars = make_clean_short_bars()
+    approach_bars["M1"][6] = mk_bar("M1", 6, "2000.00", "2000.20", "1999.70", "2000.05")
+    result = evaluate_collection(parse_and_validate_contract(no_pivot, XAU_SPEC), approach_bars, htf_aligned=True)
+    assert result["status"] == "CONFLICT_UNRESOLVED" and not result["authorized"]
+    assert "requires explicit pivot_k" in result["structure_shift"]["detail"]
+
+    # C08 timeframe and doji thresholds must match the sweep bars and be explicit.
+    wrong_tf = base_short_contract()
+    wrong_tf["collection_requirements"]["shadow_delta_requirement"]["timeframe"] = "M5"
+    result = evaluate_collection(parse_and_validate_contract(wrong_tf, XAU_SPEC), bars, htf_aligned=True)
+    assert result["status"] == "CONFLICT_UNRESOLVED" and not result["authorized"]
+    assert "must match sweep_timeframe" in result["sweep"]["detail"]
+
+    no_doji_threshold = base_short_contract()
+    no_doji_threshold["collection_requirements"]["shadow_delta_requirement"].pop("doji_min_wick_size")
+    result = evaluate_collection(parse_and_validate_contract(no_doji_threshold, XAU_SPEC), bars, htf_aligned=True)
+    assert result["status"] == "CONFLICT_UNRESOLVED" and not result["authorized"]
+    assert "doji_min_wick_size" in result["sweep"]["detail"]
+    print("OK: C03/C14 policy application, chronology, and explicit C05/C06/C08 fail-closed checks")
+
+
 def test_btcusd_dynamic_sl_and_legacy_blocking():
     # BTCUSD dynamic SL check ($50 min, $150 standard, up to 1.2% w/ sl_override_reason)
     btc = base_short_contract(setup_id="BTC-SL")
@@ -616,6 +723,7 @@ if __name__ == "__main__":
     test_contract_validation_and_schema()
     test_dst_aware_sessions()
     test_19_edge_scenarios()
+    test_collection_conflicts_and_ordering()
     test_btcusd_dynamic_sl_and_legacy_blocking()
     test_confirmation_sell_side_flip_bug_fixes()
     print("ALL ZF_V6 TESTS PASSED!")

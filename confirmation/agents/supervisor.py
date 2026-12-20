@@ -204,20 +204,21 @@ def snapshot(ev, rec=None):
 
 
 def gate_costs(box, rec, worked):
-    """A touched setup stayed out and the market answered: each gate that held it back blocked a winner or a loser
-    (box['gates'][key] = [winners blocked, losers blocked])."""
-    if rec.get("enterSent") or not rec.get("why"):
+    """Record a gate's counterfactual cost only with a contemporaneous dispatch-eligibility proof.
+
+    A later TP1/SL on an unentered setup cannot show that a gate was wrong; current legacy records do not contain
+    such a proof, so this stays deliberately fail-closed.
+    """
+    if rec.get("enterSent") or not rec.get("dispatchEligibleAtDecision") or not rec.get("why"):
         return
     for k in rec["why"].get("keys", []):
         box.setdefault("gates", {}).setdefault(k, [0, 0])[not worked] += 1
 
 
 def post_mortem(rec, worked, box=None, now=None):
-    """The market answered against the decision (ENTER NOW and the SL first, or no entry and TP1 first): who was
-    wrong and who was right, in their own words, and the cause (PAKUJDESI, RRETHANË, MAKINË); writes the blame into
-    the workers' files when `box` is given. -> text or None."""
+    """Attribute a dispatched ENTER NOW outcome only; a later no-entry TP1/SL is not evidence of worker error."""
     why, entered, st = rec.get("why"), bool(rec.get("enterSent")), rec["setup"]
-    if not why or entered == bool(worked):
+    if not entered or not why or entered == bool(worked):
         return None
     yes = [(k, w) for k, (s, w) in why["words"].items() if s == "SUPPORT"]
     no = [(k, w) for k, (s, w) in why["words"].items() if s == "AGAINST"]

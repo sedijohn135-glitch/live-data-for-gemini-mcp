@@ -104,7 +104,7 @@ def confidence(r, qc, cons):
                  - {"LOW": 0, "MEDIUM": 5, "HIGH": 15}[cons["conflictLevel"]])
 
 
-GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
+GATE_KEYS = ("quality", "hardBlock", "preEntrySL", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
              "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "institution", "magnets",
              "resumption", "riskReward", "liveRR",
              "falseProof", "htfObstacle", "histEdge", "coreSupporters", "conflict", "confidence", "majorRisks",
@@ -205,6 +205,8 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, 
                           + (f"; {qc['issues'][0]}" if qc["issues"] else "") + ")"),
         (not blocks, "blocked by " + ", ".join(f"{k} ({', '.join(r[k]['riskFlags']) or r[k]['summary']})"
                                               for k in blocks)),
+        (not bool(r["invalidation"].get("preEntrySLTouched")),
+         "the protective SL was touched before entry; do not dispatch ENTER NOW for this setup"),
         (zt["touchQuality"] in OK_TOUCH and zt["status"] != "FAIL", f"zone interaction: {zt['summary']}"),
         (window_ok, "outside the setup's explicit entry time window"),
         (sweep_ok, "setup's required liquidity level has not been swept and reclaimed after the zone touch"),

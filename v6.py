@@ -10,6 +10,7 @@ IMPORTANT (Phase 2 / Phase 3 upgrade):
   `REAL CONFIRMATION — ENTER NOW`.
 - All executable REAL CONFIRMATION logic lives exclusively in the `zf_v6` Zero Float Live Execution Engine.
 """
+import math
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -69,7 +70,15 @@ def scenario(slot, side, zone_low, zone_high, entry, sl, tps, invalidation, name
                          + ("SL < entry < TP1 < TP2 < TP3" if s > 0 else "SL > entry > TP1 > TP2 > TP3"))
     if not (sl < zone_low if s > 0 else sl > zone_high):
         raise ValueError(f"Scenario {slot}: the SL must be beyond the zone")
-    inv = invalidation or sl
+    if invalidation is None:
+        raise ValueError(f"Scenario {slot}: explicitly provide invalidation; pass 0 to use the SL")
+    try:
+        invalidation_value = float(invalidation)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ValueError(f"Scenario {slot}: invalidation must be a finite non-negative price") from e
+    if isinstance(invalidation, bool) or not math.isfinite(invalidation_value) or invalidation_value < 0:
+        raise ValueError(f"Scenario {slot}: invalidation must be a finite non-negative price")
+    inv = sl if invalidation_value == 0 else invalidation_value
     if (entry - inv) * s <= 0:
         raise ValueError(f"Scenario {slot}: the invalidation must be on the SL side of the entry")
     if bid and (bid - inv) * s <= 0:
@@ -82,14 +91,17 @@ def scenario(slot, side, zone_low, zone_high, entry, sl, tps, invalidation, name
     if before_ms is not None and after_ms is not None and before_ms >= after_ms:
         raise ValueError(f"Scenario {slot}: not_after must be later than not_before")
     return {"slot": slot, "side": side, "name": (name or "").strip()[:80], "zone": [zone_low, zone_high],
-            "entry": entry, "sl": sl, "tps": tps, "inv": inv, "not_before": before_ms, "not_after": after_ms,
+            "entry": entry, "sl": sl, "tps": tps, "inv": inv,
+            "invalidation_input": invalidation_value,
+            "invalidation_source": "SL_DEFAULT" if invalidation_value == 0 else "EXPLICIT",
+            "not_before": before_ms, "not_after": after_ms,
             "require_mss": bool(require_mss), "required_sweep": required_sweep or None,
             "required_ifvg_level": required_ifvg_level or None, "ifvg_confirmed": False,
             "sweep_breached": False, "sweep_confirmed": False, "mss_confirmed": False,
             "confirm_m1": [], "confirm_m5": [],
             "contract_version": LEGACY_CONTRACT_VERSION, "non_executable": True,
             "trigger": None,
-            "status": "waiting", "touch_t": None, "touch_px": None, "trend": None}
+            "status": "waiting", "touch_t": None, "touch_px": None, "sl_touched_at": None, "trend": None}
 
 
 def _append_closed(history, new, limit):
@@ -137,10 +149,20 @@ def advance(sc, m1, m5, bid, now, created, until, m15=()):
     """
     s = 1 if sc["side"] == "LONG" else -1
     near = sc["zone"][1] if s > 0 else sc["zone"][0]
-    for b in list(m5) + list(m15):                      # ADDITIONS 3 Rule 4: closed M5/M15 beyond invalidation
-        if b[0] >= created and (b[4] - sc["inv"]) * s < 0:
-            sc["status"], sc["end_px"] = "cancelled", b[4]
-            return "cancelled"
+    # Ignore a partial M1 candle that opened before this watch existed: its wick may predate registration.
+    m1 = [b for b in m1 if b[0] >= created and b[0] + MIN <= now]
+    m5 = [b for b in m5 if b[0] + 5 * MIN > created and b[0] + 5 * MIN <= now]
+    m15 = [b for b in m15 if b[0] + 15 * MIN > created and b[0] + 15 * MIN <= now]
+    breaches = []
+    for tf, bars, span in (("M5", m5, 5 * MIN), ("M15", m15, 15 * MIN)):
+        for b in bars:
+            close_ms = b[0] + span
+            if (close_ms > created and close_ms <= now and (b[4] - sc["inv"]) * s < 0):
+                breaches.append((close_ms, tf, b))
+    if breaches:
+        close_ms, tf, bar = min(breaches, key=lambda item: item[0])
+        sc.update(status="cancelled", end_px=bar[4], end_tf=tf, end_t=close_ms)
+        return "cancelled"
     if sc["status"] in ACTIVE and sc.get("not_after") is not None and now > sc["not_after"]:
         sc["status"] = "expired"
         return "expired"
@@ -161,12 +183,15 @@ def advance(sc, m1, m5, bid, now, created, until, m15=()):
     for b in m1:                                         # post-touch monitoring only (NO legacy 0.5R entry!)
         if b[0] < max(sc["touch_t"], eligible_from):
             continue
-        if ((b[3] if s > 0 else b[2]) - sc["sl"]) * s <= 0:
-            sc["status"], sc["end_px"] = "cancelled", sc["sl"]
-            return "cancelled"
-        if ((b[2] if s > 0 else b[3]) - sc["tps"][0]) * s >= 0:
-            sc["status"] = "tp1_first"
-            return "tp1_first"
+        if ((b[3] if s > 0 else b[2]) - sc["sl"]) * s <= 0 and not sc.get("sl_touched_at"):
+            # A protective SL excursion before any valid entry is evidence, not thesis invalidation.
+            sc["sl_touched_at"] = b[0] + MIN
+        # The first-touch candle is sequence-ambiguous: its high/low may have printed before the zone touch.
+        if b[0] > sc["touch_t"] and ((b[2] if s > 0 else b[3]) - sc["tps"][0]) * s >= 0:
+            if sc.get("sl_touched_at") is None:
+                sc.update(status="tp1_first", end_t=b[0] + MIN)
+                return "tp1_first"
+            # The no-entry price path already touched the protective SL; a later TP1 is not a missed winner.
     if sc["status"] == "touched" and now >= until:
         sc["status"] = "expired"
         return "expired"
@@ -187,12 +212,18 @@ def text(symbol, sc, event, digits, now):
             plan,
         ])
     if event == "cancelled":
-        return f"⛔ {head}\nU ANULUA para hyrjes: çmimi kaloi invalidimin / SL-në ({f(sc.get('end_px', sc['sl']))}) · {stamp(now)}"
+        when = sc.get("end_t") or now
+        tf = sc.get("end_tf") or "M5/M15"
+        return (f"⛔ {head}\nU ANULUA para hyrjes: qiriri {tf} u mbyll përtej Invalid "
+                f"{f(sc['inv'])} (close {f(sc.get('end_px', sc['inv']))}) · {stamp(when)}. "
+                "Kërkohet analizë e re; skenari i vjetër nuk riaktivizohet.")
     reason = {
-        "tp1_first": f"çmimi arriti TP1 {f(sc['tps'][0])} pa sinjal hyrjeje",
+        "tp1_first": f"TP1 {f(sc['tps'][0])} u prek pas zonës pa hyrje të vlefshme. Rezultat hipotetik pas vendimit; "
+                       "nuk është trade/P&L real dhe nuk provon se hyrja ishte e vlefshme, e dërguar apo e ekzekutuar",
         "expired": "skenari u mbyll pa konfirmim të strukturuar (valid_until / afati i skenarit)",
     }.get(event, f"mbyllje ({event})")
-    return f"⚪ {head}\nMbyllet: {reason} · {stamp(now)}"
+    when = sc.get("end_t") if event == "tp1_first" else None
+    return f"⚪ {head}\nMbyllet: {reason} · {stamp(when or now)}"
 
 
 def register(root, symbol, digits, bid, raw, now):

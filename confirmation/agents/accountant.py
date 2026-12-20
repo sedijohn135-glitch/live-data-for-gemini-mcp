@@ -1,6 +1,5 @@
-"""Accountant: one process, the books. Pays each worker's ledger (right / wrong against the market's answer), counts
-the setup scoreboard (won, lost, missed, avoided, realised R, closed trades) and keeps daily and monthly books in
-Tirana time (Europe/Tirane)."""
+"""Accountant: one process, the books. Tracks dispatched ENTER NOW alert price paths and hypothetical no-entry price
+outcomes in Tirana-time books. These are candle-based models, not verified broker fills or real P&L."""
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -10,30 +9,33 @@ TIRANA = ZoneInfo("Europe/Tirane")
 SPEC = Spec(
     name="AccountantAgent", key="accountant",
     role="One process, the books: pays each worker's ledger and counts total, daily and monthly results (Tirana time).",
-    prompt="""You are the Accountant Agent. Your one process is keeping the factory's books once the market answers:
-for every setup whose outcome is known (TP1 before the SL, or the SL first) you credit or debit each worker's ledger
-from the stance it took at the decision, and you count the entered winners and losers, the missed winners, the avoided
-losers, and the realised R of closed trades in the all-time scoreboard and in the daily and monthly books on Tirana
-time (Europe/Tirane). You never judge a setup before the market answers and you never touch a decision or an order.""",
+    prompt="""You are the Accountant Agent. Track the candle-based price path after a dispatched ENTER NOW alert using the
+alert quote, and keep separate no-entry price-path outcomes in the all-time, daily and monthly books on Tirana time
+(Europe/Tirane). A dispatched alert is not a verified broker fill: none of these modeled paths are actual trades or
+real P/L. A later TP1 on a no-entry path does not by itself make WAIT wrong or prove entry eligibility. Attribute worker
+accuracy only to dispatched ENTER NOW alert outcomes. Never judge a setup before the market answers, change a decision,
+or touch an order.""",
     inputs=("box", "now"),
     forbidden=NEVER + ("judge a setup before the market answers", "change a worker's past stance"),
-    scoring="No opinion on setups: counts exact pieces. Entered: [TP1 before SL, SL first]; skipped (touched without "
-            "an entry): [TP1 first (missed), SL first (avoided)]; r = realised R of closed trades, closed = count. "
-            "Ledger per worker: [right, wrong] where SUPPORT on a winner or AGAINST on a loser is right. Daily key "
+    scoring="No opinion on setups: counts dispatched ENTER NOW alert-path outcomes from the alert quote and separate "
+            "hypothetical no-entry price outcomes. These are modeled candle paths, not verified broker fills or real P/L. "
+            "A no-entry TP1/SL outcome cannot alone prove WAIT wrong or entry eligibility; worker attribution requires a "
+            "dispatched ENTER NOW alert. Daily key "
             "YYYY-MM-DD and monthly key YYYY-MM in Europe/Tirane. Production per month: setups registered, ENTER "
             "NOW sent. At the Tirana month change the closed month's report goes to the owner once.",
     output={"day": "YYYY-MM-DD (Europe/Tirane)", "month": "YYYY-MM (Europe/Tirane)",
-            "today": "{entered, skipped, r, closed}", "thisMonth": "{entered, skipped, r, closed}",
-            "total": "{entered, skipped, r, closed}", "winRatePct": "int or null",
+            "today": "{ENTER NOW alert outcomes, no-entry paths, modeled R, closed alert paths}",
+            "thisMonth": "{ENTER NOW alert outcomes, no-entry paths, modeled R, closed alert paths}",
+            "total": "{ENTER NOW alert outcomes, no-entry paths, modeled R, closed alert paths}",
+            "winRatePct": "modeled alert-path percentage or null",
             "excursion": "{n, mae, maeP90, mfe} or null"},
     recommendations=("NO_OPINION",),
 )
 
 
 def new_score():
-    """What the market answered, per setup: entered = ENTER NOW [TP1 before the SL, the SL first], skipped = touched
-    without an entry [TP1 first (a missed winner), the SL first (an avoided loser)]; r = the realised R of the closed
-    trades (1/n at each TP, the rest at the stop), closed = how many."""
+    """`entered` means a dispatched ENTER NOW alert, not a confirmed fill; `r`/`closed` track its modeled price path.
+    `skipped` records no-entry outcomes only: it proves neither entry eligibility, worker error, nor real P/L."""
     return {"entered": [0, 0], "skipped": [0, 0], "r": 0.0, "closed": 0}
 
 
@@ -57,7 +59,7 @@ def _books(box, ms):
 
 
 def pay(box, rec, worked, now=None):
-    """The market answered: each worker's stance at the decision is right or wrong (once per setup)."""
+    """Record an outcome once; attribute worker stances only when ENTER NOW was dispatched."""
     if rec.get("paid"):
         return
     rec["paid"] = True
@@ -65,28 +67,28 @@ def pay(box, rec, worked, now=None):
     bucket = "entered" if rec.get("enterSent") else "skipped"
     for sc in _books(box, t):
         sc[bucket][not worked] += 1
-    for k, stance in (rec.get("board") or {}).items():
-        if stance != "NEUTRAL":
-            box.setdefault("ledger", {}).setdefault(k, [0, 0])[(stance == "SUPPORT") != worked] += 1
+    if rec.get("enterSent"):
+        for k, stance in (rec.get("board") or {}).items():
+            if stance != "NEUTRAL":
+                box.setdefault("ledger", {}).setdefault(k, [0, 0])[(stance == "SUPPORT") != worked] += 1
 
 
 def losses_today(box, now):
-    """How many ENTER NOWs lost today (Tirana date): the Final Decision Agent's cool-down reads this number."""
+    """How many modeled ENTER NOW alert paths hit SL today (Tirana date); not verified user losses or broker fills."""
     return ((box.get("daily") or {}).get(day_key(now)) or new_score())["entered"][1]
 
 
 def daily_guard(box, now):
-    """The daily guard: 2+ ENTER NOW lost today (Tirana date) -> a risk note for the next ENTER NOW."""
+    """After 2+ modeled alert paths hit SL today, add a caution to the next ENTER NOW alert."""
     lost = losses_today(box, now)
     if lost < 2:
         return ""
-    return f"\n\n⚠️ ROJA DITORE: sot kanë humbur {lost} ENTER NOW. Kujdes me rrezikun; vendimi është yti."
+    return (f"\n\n⚠️ ROJA DITORE: rruga e modeluar e çmimit pas {lost} alarmeve ENTER NOW arriti SL. "
+            "Kjo nuk verifikon mbushje ose humbje reale; kujdes me rrezikun, vendimi është yti.")
 
 
 def excursion(box, mae, mfe, mode="-"):
-    """A closed trade's worst excursion against the entry (MAE) and best (MFE) in R, per entry mode (A: the free way,
-    B: the pull-back consumed) and overall. The books that answer the owner's question: how much drawdown an ENTER NOW
-    really took, and how much of it was given back before the target."""
+    """MAE/MFE of the modeled price path after an ENTER NOW alert, measured from its alert quote, not a broker fill."""
     store = box.setdefault("mm", {})
     for k in {mode or "-", "all"}:
         row = store.setdefault(k, {"n": 0, "mae": [], "mfe": []})
@@ -104,7 +106,7 @@ def _pct(xs, q):
 
 
 def excursion_stats(box, key="all"):
-    """(n, mean MAE, p90 MAE, mean MFE) of one book, or None when no trade closed yet."""
+    """(n, mean MAE, p90 MAE, mean MFE) of modeled alert paths, or None when none closed."""
     row = (box.get("mm") or {}).get(key)
     if not row or not row["n"]:
         return None
@@ -113,12 +115,13 @@ def excursion_stats(box, key="all"):
 
 
 def excursion_line(box):
-    """The owner's line for the monthly report: the drawdown an entry really took, per entry mode."""
+    """Modeled MAE/MFE from alert quotes; never claim the human's actual fill or drawdown."""
     total = excursion_stats(box)
     if total is None:
         return ""
     n, mae, p90, mfe = total
-    out = f"📉 Drawdown pas hyrjes: {mae:+.2f}R mesatarisht (p90 {p90:+.2f}R), MFE {mfe:+.2f}R — {n} trade të mbyllura."
+    out = (f"📉 Rruga e modeluar pas alarmit ENTER NOW (jo mbushje brokeri/P&L real): MAE {mae:+.2f}R "
+           f"mesatarisht (p90 {p90:+.2f}R), MFE {mfe:+.2f}R — {n} rrugë të mbyllura.")
     parts = []
     for mode, name in (("A", "Hyrje A"), ("B", "Hyrje B")):
         got = excursion_stats(box, mode)
@@ -128,7 +131,7 @@ def excursion_line(box):
 
 
 def close_trade(box, r_val, now):
-    """A followed trade closed: add its realised R to the all-time, daily and monthly books."""
+    """Close a modeled alert-price path and add its estimated R (not realized broker P/L) to the books."""
     for sc in _books(box, now):
         sc.update(r=round(sc["r"] + r_val, 2), closed=sc["closed"] + 1)
 
@@ -151,18 +154,20 @@ def month_report(box, month, money_per_r=0.0, costs=0.0, bench=(), now=None):
     extra = (f", {tch} të prekura" if tch else "") + (f", {oth} vendime të tjera" if oth else "")
     (won, lost), (missed, avoided) = sc["entered"], sc["skipped"]
     lines = [f"📒 RAPORTI I MUAJIT {month}",
-             f"Prodhimi: {reg} setupe të regjistruara{extra}, {ent} ENTER NOW të dërguara.",
-             f"ENTER NOW: {won} fituan (TP1 para SL-së), {lost} humbën (SL-ja e para)"
-             + (f", {round(100 * won / (won + lost))}% fitore." if won + lost else "."),
-             f"Pa hyrje: {missed} fitues të humbur, {avoided} humbës të shmangur.",
-             f"Tregtime të mbyllura: {sc['closed']}, gjithsej {sc['r']:+.2f}R."]
+             f"Prodhimi: {reg} setupe të regjistruara{extra}, {ent} alarme ENTER NOW të dërguara.",
+             f"ENTER NOW (rrugë e modeluar nga kuota e alarmit; jo mbushje e verifikuar): "
+             f"TP1 para SL-së {won}, SL-ja e para {lost}"
+             + (f", hit-rate i modeluar {round(100 * won / (won + lost))}%." if won + lost else "."),
+             f"Pa hyrje (rrugë çmimi hipotetike; jo trade/P&L real): TP1 {missed}, SL {avoided}; "
+             "nuk provon se hyrja ishte e vlefshme ose se WAIT ishte gabim.",
+             f"Rrugë alarmi të mbyllura: {sc['closed']}; R e modeluar {sc['r']:+.2f} (jo P&L real)."]
     line = excursion_line(box)
     if line:
         lines.append(line)
     if money_per_r:
         gross = sc["r"] * money_per_r
-        lines.append(f"Paratë: {sc['r']:+.2f}R × {money_per_r:g} = {gross:+.2f}"
-                     + (f"; kostot e muajit {costs:g}; fitimi {gross - costs:+.2f}." if costs else "."))
+        lines.append(f"Vlerë orientuese e rrugës së modeluar (jo P&L real): {sc['r']:+.2f}R × {money_per_r:g} = {gross:+.2f}"
+                     + (f"; kostot e supozuara {costs:g}; diferenca orientuese {gross - costs:+.2f}." if costs else "."))
     led = sorted(((k, r, w) for k, (r, w) in (box.get("ledger") or {}).items() if r + w >= 5),
                  key=lambda x: -x[1] / (x[1] + x[2]))
     best = led[:3]
@@ -207,8 +212,9 @@ def run(ctx):
     this_month = (box.get("monthly") or {}).get(month) or new_score()
     won, lost = total["entered"]
     wr = round(100 * won / (won + lost)) if won + lost else None
-    summary = (f"{day} ({month} Tiranë): ENTER NOW {won}/{won + lost}"
-               + (f" ({wr}%)" if wr is not None else "") + f", {total['r']:+.2f}R")
+    summary = (f"{day} ({month} Tiranë): ENTER NOW alert paths {won}/{won + lost}"
+               + (f" ({wr}% modeled)" if wr is not None else "")
+               + f", {total['r']:+.2f}R modeled from alert quotes (not broker P&L)")
     got = excursion_stats(box)
     return report(SPEC, "PASS", 100, 100, evidence_for=[summary], summary=summary, recommendation="NO_OPINION",
                   day=day, month=month, today=today, thisMonth=this_month, total=total, winRatePct=wr,

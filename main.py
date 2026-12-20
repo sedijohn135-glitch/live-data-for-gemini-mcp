@@ -1729,7 +1729,7 @@ async def _run_watch_v6(
     a_tp1: Annotated[float, Field(ge=0, description="Legacy Scenario A TP1")] = 0.0,
     a_tp2: Annotated[float, Field(ge=0, description="Legacy Scenario A TP2; 0 = none")] = 0.0,
     a_tp3: Annotated[float, Field(ge=0, description="Legacy Scenario A TP3; 0 = none")] = 0.0,
-    a_invalidation: Annotated[float, Field(ge=0, description="Legacy Scenario A invalidation; 0 = the SL")] = 0.0,
+    a_invalidation: Annotated[float | None, Field(ge=0, description="Legacy Scenario A invalidation; explicitly pass 0 to use the SL. Omission is rejected.")] = None,
     a_name: Annotated[str, Field(max_length=80, description="Legacy Scenario A display label (never parsed)")] = "",
     b_side: Annotated[V6_SIDE, Field(description="Legacy Scenario B side; '' when none")] = "",
     b_zone_low: Annotated[float, Field(ge=0)] = 0.0,
@@ -1739,7 +1739,7 @@ async def _run_watch_v6(
     b_tp1: Annotated[float, Field(ge=0)] = 0.0,
     b_tp2: Annotated[float, Field(ge=0)] = 0.0,
     b_tp3: Annotated[float, Field(ge=0)] = 0.0,
-    b_invalidation: Annotated[float, Field(ge=0)] = 0.0,
+    b_invalidation: Annotated[float | None, Field(ge=0, description="Explicitly pass 0 to use Scenario B's SL. Omission is rejected.")] = None,
     b_name: Annotated[str, Field(max_length=80)] = "",
     a_not_before: Annotated[str, Field(max_length=40, description="Optional earliest valid entry time, ISO-8601 with NY UTC offset")]= "",
     a_not_after: Annotated[str, Field(max_length=40, description="Optional latest valid entry time, ISO-8601 with NY UTC offset")]= "",
@@ -1782,6 +1782,16 @@ async def _run_watch_v6(
         db, engine = _get_zf()
         spec = _zf_symbol_spec(name, digits)
         contract = engine.register_contract(execution_json, spec, now)
+        submitted = json.loads(execution_json)
+        submitted_levels = submitted.get("original_levels") if isinstance(submitted, dict) else {}
+        stored_levels = contract["original_levels"]
+        log.info(
+            "watch_v6 structured registration setup=%s version=%s invalidation_input=%s invalidation_stored=%s "
+            "timeframes=%s operator=%s",
+            contract["identity"]["setup_id"], contract["identity"]["setup_version"],
+            (submitted_levels or {}).get("invalidation_level"), stored_levels["invalidation_level"],
+            stored_levels["invalidation_timeframes"], stored_levels["invalidation_operator"],
+        )
         try:
             await _zf_warm_symbol_cache(name, bid, now)
         except Exception as e:
@@ -1825,6 +1835,10 @@ async def _run_watch_v6(
         )
     if not (a_side and a_zone_low > 0 and a_zone_high > 0 and a_entry > 0 and a_sl > 0 and a_tp1 > 0):
         raise ValueError("Provide either `execution_json` (preferred v6.0 contract) or full legacy Scenario A levels.")
+    if a_invalidation is None:
+        raise ValueError("Scenario A: `a_invalidation` must be explicitly supplied; pass 0 to use the SL.")
+    if b_side and b_invalidation is None:
+        raise ValueError("Scenario B: `b_invalidation` must be explicitly supplied; pass 0 to use the SL.")
     raw_sc = [("A", dict(side=a_side, zone_low=a_zone_low, zone_high=a_zone_high, entry=a_entry, sl=a_sl,
                          tps=[a_tp1, a_tp2, a_tp3], invalidation=a_invalidation, name=a_name,
                          not_before=a_not_before, not_after=a_not_after, require_mss=a_require_mss,
@@ -1837,6 +1851,12 @@ async def _run_watch_v6(
     zf_db, zf_engine, zf_err = _get_zf_safe()
     out = v6.register(state, name, digits, bid, raw_sc, now)
     watch_rec = v6.ensure_state(state)["watches"][name]
+    for slot, raw in raw_sc:
+        stored = next(sc for sc in watch_rec["scenarios"] if sc["slot"] == slot)
+        log.info(
+            "watch_v6 legacy registration setup=%s slot=%s invalidation_input=%s invalidation_stored=%s source=%s",
+            watch_rec["id"], slot, raw["invalidation"], stored["inv"], stored["invalidation_source"],
+        )
     out += confirmation.on_register(state, name, watch_rec, now)
     if zf_db is not None and zf_engine is not None:
         for slot, d in raw_sc:

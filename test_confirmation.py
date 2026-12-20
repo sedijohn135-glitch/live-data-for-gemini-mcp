@@ -108,6 +108,44 @@ def check_intake_and_view():
     ok = intake.run({"raw": raw, "now": now, "maxAgeMin": 240})
     assert not ok["rejected"] and not validate(ok, intake.SPEC), ok
     assert ok["setup"]["symbol"] == "XAUUSD" and ok["setup"]["direction"] == "BUY", ok["setup"]
+    assert ok["setup"]["invalidation"] == 3695 and ok["setup"]["invalidationInput"] == 0
+    assert ok["setup"]["invalidationSource"] == "SL_DEFAULT"
+    missing_inv = intake.run({"raw": {k: v for k, v in raw.items() if k != "invalidation"},
+                              "now": now, "maxAgeMin": 240})
+    assert missing_inv["rejected"] and "invalidation" in missing_inv["missingFields"], missing_inv
+    beyond_sl = intake.run({"raw": {**raw, "invalidation": 3680}, "now": now, "maxAgeMin": 240})
+    assert not beyond_sl["rejected"] and beyond_sl["setup"]["invalidation"] == 3680, beyond_sl
+    assert any("beyond the protective SL" in warning for warning in beyond_sl["warnings"]), beyond_sl
+    for bad in (dict(invalidation=float("nan")), dict(invalidation=float("inf")), dict(invalidation=True),
+                dict(invalidation=10**1000), dict(stopLoss=True), dict(zoneLow=10**1000),
+                dict(takeProfits=[float("nan")]), dict(takeProfits=[True]), dict(takeProfits=[10**1000])):
+        rep = intake.run({"raw": {**raw, **bad}, "now": now, "maxAgeMin": 240})
+        assert rep["rejected"] and rep["status"] == "BLOCK", (bad, rep)
+    sc = v6.scenario("A", digits=2, bid=3720, side="LONG", zone_low=3708, zone_high=3715, entry=3712,
+                     sl=3695, tps=[3745], invalidation=3680, name="")
+    v6_raw = confirmation.from_v6("XAUUSD", {"id": "XAUUSD-explicit", "created": now, "digits": 2}, sc)
+    v6_rec, v6_rep = confirmation.register({"records": {}, "outbox": []}, v6_raw, now, CFG)
+    assert v6_rec and v6_rec["setup"]["invalidation"] == 3680, (v6_rec, v6_rep)
+    assert v6_rec["setup"]["invalidationInput"] == 3680 and v6_rec["setup"]["invalidationSource"] == "EXPLICIT"
+
+    # The registration journal preserves the operator input, normalized stored level, and default/explicit source.
+    saved_journal, intake_events = confirmation.JOURNAL, []
+    try:
+        confirmation.JOURNAL = SimpleNamespace(write=lambda event, **fields: intake_events.append((event, fields)))
+        explicit_box, zero_box = {"records": {}, "outbox": []}, {"records": {}, "outbox": []}
+        explicit_rec, _ = confirmation.register(explicit_box, dict(raw, setupId="X:PROV-EXPLICIT", invalidation=3680),
+                                                 now, CFG)
+        zero_rec, _ = confirmation.register(zero_box, dict(raw, setupId="X:PROV-ZERO", invalidation=0), now, CFG)
+    finally:
+        confirmation.JOURNAL = saved_journal
+    provenance = {fields["setupId"]: fields for event, fields in intake_events if event == "intake"}
+    assert explicit_rec and zero_rec
+    assert (provenance["X:PROV-EXPLICIT"]["invalidationInput"],
+            provenance["X:PROV-EXPLICIT"]["invalidationStored"],
+            provenance["X:PROV-EXPLICIT"]["invalidationSource"]) == (3680, 3680.0, "EXPLICIT"), provenance
+    assert (provenance["X:PROV-ZERO"]["invalidationInput"], provenance["X:PROV-ZERO"]["invalidationStored"],
+            provenance["X:PROV-ZERO"]["invalidationSource"]) == (0, 3695.0, "SL_DEFAULT"), provenance
+
     for bad in (dict(stopLoss=3710), dict(zoneLow=3716), dict(direction="up"), dict(timestamp=now + 5 * MIN),
                 dict(timestamp=now - 300 * MIN), dict(takeProfits=[3700]), dict(stopLoss=None)):
         rep = intake.run({"raw": {**raw, **bad}, "now": now, "maxAgeMin": 240})
@@ -149,6 +187,192 @@ def check_state_machine():
             pass
 
 
+def check_invalidation_semantics():
+    """Pre-entry SL and zone-edge observations are non-terminal; only a closed M5/M15 explicit breach invalidates."""
+    t = DAY2(12, 0)
+    buy_raw = dict(RAW, timestamp=t, invalidation=1992)
+    buy = intake.run({"raw": buy_raw, "now": t, "maxAgeMin": 240})["setup"]
+    touch = {"touched": True, "touchTime": t}
+
+    def evaluate(setup, *, now, m1=(), m5=(), m15=(), bid=2004):
+        return invalidation.run({"setup": setup, "geo": geo(setup), "touch": touch,
+                                 "m1": list(m1), "m5": list(m5), "m15": list(m15),
+                                 "bid": bid, "now": now, "maxAgeMin": 240})
+
+    sl_touch = evaluate(buy, now=t + 5 * MIN,
+                        m1=bars(t, [(2002, 2005, 1991, 1998)]),
+                        m5=bars(t, [(2002, 2005, 1990, 1996)], 5 * MIN))
+    assert sl_touch["status"] == "CAUTION" and not sl_touch["invalidated"], sl_touch
+    assert sl_touch["preEntrySLTouched"] and sl_touch["preEntrySLTs"] == t + MIN, sl_touch
+    assert not validate(sl_touch, invalidation.SPEC), validate(sl_touch, invalidation.SPEC)
+
+    zone_edge = evaluate(buy, now=t + 5 * MIN, m5=bars(t, [(2002, 2005, 1990, 1996)], 5 * MIN))
+    assert zone_edge["status"] == "CAUTION" and not zone_edge["invalidated"]
+    assert not zone_edge["preEntrySLTouched"] and zone_edge["invalidationType"] is None, zone_edge
+
+    forming_sl = evaluate(buy, now=t + 30_000, m1=bars(t, [(2002, 2005, 1991, 1998)]),
+                          m5=bars(t, [(2002, 2005, 1990, 1991)], 5 * MIN))
+    assert not forming_sl["invalidated"] and not forming_sl["preEntrySLTouched"], forming_sl
+    forming_m5 = evaluate(buy, now=t + 4 * MIN, m5=bars(t, [(2002, 2005, 1990, 1991)], 5 * MIN))
+    assert not forming_m5["invalidated"], forming_m5
+    partial_pre_registration = evaluate(
+        buy, now=t + MIN, m1=bars(t - MIN, [(2002, 2005, 1991, 1998)])
+    )
+    assert not partial_pre_registration["preEntrySLTouched"], partial_pre_registration
+
+    m5_breach = evaluate(buy, now=t + 5 * MIN, m5=bars(t, [(1995, 1997, 1989, 1991)], 5 * MIN))
+    assert m5_breach["invalidated"] and m5_breach["invalidationType"] == "CLOSE_BEYOND_INVALIDATION", m5_breach
+    assert m5_breach["invalidationTs"] == t + 5 * MIN and m5_breach["invalidationTimeframe"] == "M5", m5_breach
+    m15_breach = evaluate(buy, now=t + 15 * MIN, m15=bars(t, [(1995, 1997, 1989, 1991)], 15 * MIN))
+    assert m15_breach["invalidated"] and m15_breach["invalidationType"] == "CLOSE_BEYOND_INVALIDATION", m15_breach
+    assert m15_breach["invalidationTs"] == t + 15 * MIN and m15_breach["invalidationTimeframe"] == "M15", m15_breach
+
+    sell_raw = dict(RAW, timestamp=t, direction="SELL", zoneLow=1996, zoneHigh=2000, entry=1998,
+                    stopLoss=2008, takeProfits=[1975, 1955], invalidation=2008)
+    sell = intake.run({"raw": sell_raw, "now": t, "maxAgeMin": 240})["setup"]
+    sell_bar = bars(t, [(2000, 2010, 1998, 2009)], 5 * MIN)
+    short_breach = evaluate(sell, now=t + 5 * MIN, m5=[flip(sell_bar[0], -1)])
+    assert short_breach["invalidated"] and short_breach["invalidationTimeframe"] == "M5", short_breach
+
+
+def check_btcusd_incident_regressions():
+    """Reported BTCUSD SELL levels: zone-edge closes are only adverse evidence; one post-registration M5/M15
+    body-close beyond the explicit level invalidates once, survives restart without a duplicate alert, and never
+    manufactures an entry."""
+    import json
+    from confirmation.market import snapshot as market_snapshot
+
+    t = DAY2(12, 0)
+    raw = {"setupId": "BTC:INCIDENT", "source": "MASTER_V6", "pair": "BTCUSD", "direction": "SELL",
+           "zoneLow": 46947.24, "zoneHigh": 47174.93, "entry": 47062.41, "stopLoss": 47480.00,
+           "takeProfits": [46129.13, 45535.87, 45036.87], "invalidation": 47452.93,
+           "timestamp": t, "timeframe": "M5", "digits": 2}
+
+    def registered(setup_id):
+        box = state.ensure_state({})
+        rec, rep = confirmation.register(box, dict(raw, setupId=setup_id), t, CFG)
+        assert rec and not rep["rejected"], rep
+        return box, rec
+
+    def m1_rows(start, count, ohlc):
+        return [b for i in range(count) for b in bars(start + i * MIN, [ohlc])]
+
+    def snap(now, bid, m1=(), m5=(), m15=()):
+        return market_snapshot("BTCUSD", now, 2, bid, bid + 0.25, list(m1), list(m5), False, None,
+                               [0.25] * 30, [], m15=list(m15))
+
+    # Six fully closed M5 bodies settle above the zone's upper edge but remain below the explicit invalidation.
+    box, rec = registered("BTC:EDGE-SIX")
+    edge_m1, edge_m5 = [], []
+    for i in range(6):
+        opened = t + i * 5 * MIN
+        edge_m1.extend(m1_rows(opened, 5, (47180, 47210, 47170, 47200)))
+        edge_m5.extend(bars(opened, [(47180, 47220, 47170, 47200)], 5 * MIN))
+    edge_close = t + 30 * MIN
+    assert len(edge_m5) == 6 and all(47174.93 < b[4] < 47452.93 for b in edge_m5), edge_m5
+    edge_snap = snap(edge_close, 47200, edge_m1, edge_m5)
+    edge_ev = orchestrator.evaluate(rec, edge_snap, CFG, edge_close)
+    edge_inv = edge_ev["reports"]["invalidation"]
+    assert edge_inv["status"] == "CAUTION" and not edge_inv["invalidated"] \
+        and edge_inv["invalidationType"] is None, edge_inv
+    assert edge_ev["final"]["finalDecision"] == "WAIT" and not edge_ev["final"]["gatesPassed"], edge_ev["final"]
+    confirmation.step(box, {"BTCUSD": edge_snap}, CFG, edge_close)
+    assert rec["decision"] == "WAIT" and rec["state"] not in state.TERMINAL and not rec["enterSent"], rec
+
+    # A later retracement is re-evaluated by the live decision path; it does not turn the earlier edge observations
+    # into a permanent invalidation or an entry.
+    recovery_m1 = edge_m1 + m1_rows(edge_close, 5, (47200, 47210, 47140, 47150))
+    recovery_m5 = edge_m5 + bars(edge_close, [(47200, 47210, 47140, 47150)], 5 * MIN)
+    recovery_close = edge_close + 5 * MIN
+    recovery_snap = snap(recovery_close, 47150, recovery_m1, recovery_m5)
+    recovery_ev = orchestrator.evaluate(rec, recovery_snap, CFG, recovery_close)
+    assert not recovery_ev["reports"]["invalidation"]["invalidated"]
+    assert recovery_ev["final"]["finalDecision"] == "WAIT", recovery_ev["final"]
+    confirmation.step(box, {"BTCUSD": recovery_snap}, CFG, recovery_close)
+    assert rec["state"] not in state.TERMINAL and rec["decision"] == "WAIT" and not rec["enterSent"], rec
+
+    # Exactly one closed M5 body after registration crosses the explicit level (but stays below protective SL).
+    breach_open = recovery_close
+    breach_m1 = recovery_m1 + [b for i in range(5) for b in bars(
+        breach_open + i * MIN, [(47150 if i == 0 else 47460, 47470, 47140 if i == 0 else 47450, 47460)])]
+    breach_m5 = recovery_m5 + bars(breach_open, [(47150, 47470, 47140, 47460)], 5 * MIN)
+    breach_close = breach_open + 5 * MIN
+    breach_snap = snap(breach_close, 47460, breach_m1, breach_m5)
+    breach_ev = orchestrator.evaluate(rec, breach_snap, CFG, breach_close)
+    breach = breach_ev["reports"]["invalidation"]
+    # A direct agent run must use the same normalized, fully-closed BUY-term inputs as the orchestrator. In
+    # particular, raw SELL OHLC cannot be compared directly against the signed Geo invalidation level.
+    direct_data = orchestrator.build_data(rec, breach_snap, CFG, breach_close)
+    zone_touch = breach_ev["reports"]["zoneTouch"]
+    direct_data["touch"] = {k: zone_touch.get(k) for k in
+                             ("touched", "touchTime", "touchPrice", "visitStart", "touchCount", "touchQuality")}
+    direct_invalidation = orchestrator.call(invalidation, direct_data)
+    assert direct_invalidation == breach, (direct_invalidation, breach)
+    assert breach["invalidated"] and breach["invalidationType"] == "CLOSE_BEYOND_INVALIDATION", breach
+    assert (breach["invalidationTimeframe"], breach["invalidationTs"]) == ("M5", breach_close), breach
+    assert not breach["preEntrySLTouched"] and breach_ev["final"]["finalDecision"] == "INVALIDATED", breach_ev["final"]
+    confirmation.step(box, {"BTCUSD": breach_snap}, CFG, breach_close)
+    assert rec["state"] == "INVALIDATED" and not rec["enterSent"], rec
+    assert rec.get("follow") is None or rec["follow"]["mode"] in ("hunt", "outcome"), rec.get("follow")
+    invalidation_alerts = [text for _, text in box["outbox"]
+                           if text.startswith("🔴 MULTI-AGENT CONFIRMATION — INVALIDATED")]
+    assert len(invalidation_alerts) == 1, invalidation_alerts
+
+    # A persisted terminal record is not evaluated into a second invalidation message after restart.
+    restored = confirmation.ensure_state({"confirm": json.loads(json.dumps(box))})
+    restored_rec = restored["records"][rec["id"]]
+    restart_now = breach_close + 1_000
+    restart_snap = snap(restart_now, 47460, breach_m1, breach_m5)
+    confirmation.step(restored, {"BTCUSD": restart_snap}, CFG, restart_now)
+    duplicate_alerts = [text for _, text in restored["outbox"]
+                        if text.startswith("🔴 MULTI-AGENT CONFIRMATION — INVALIDATED")]
+    assert restored_rec["state"] == "INVALIDATED" and not restored_rec["enterSent"] and len(duplicate_alerts) == 1, \
+        (restored_rec, duplicate_alerts)
+
+    # The same exact level is honored by one closed M15 body; an M15 wick or a forming close is not enough.
+    _, m15_rec = registered("BTC:M15-CLOSE")
+    m15_m1 = m1_rows(t, 14, (47200, 47210, 47190, 47200)) \
+        + bars(t + 14 * MIN, [(47200, 47470, 47190, 47460)])
+    m15_close = t + 15 * MIN
+    m15_snap = snap(m15_close, 47460, m15_m1, (), bars(t, [(47200, 47470, 47190, 47460)], 15 * MIN))
+    m15_ev = orchestrator.evaluate(m15_rec, m15_snap, CFG, m15_close)
+    m15_inv = m15_ev["reports"]["invalidation"]
+    assert m15_inv["invalidated"] and m15_inv["invalidationTimeframe"] == "M15" \
+        and m15_inv["invalidationTs"] == m15_close, m15_inv
+    assert m15_ev["final"]["finalDecision"] == "INVALIDATED", m15_ev["final"]
+
+    _, wick_rec = registered("BTC:WICK-ONLY")
+    wick_m1 = m1_rows(t, 4, (47200, 47210, 47190, 47200)) \
+        + bars(t + 4 * MIN, [(47200, 47470, 47190, 47210)])
+    wick_m5 = bars(t, [(47200, 47470, 47190, 47210)], 5 * MIN)
+    wick_ev = orchestrator.evaluate(wick_rec, snap(t + 5 * MIN, 47210, wick_m1, wick_m5), CFG, t + 5 * MIN)
+    wick_inv = wick_ev["reports"]["invalidation"]
+    assert wick_m5[0][2] > 47452.93 > wick_m5[0][4]
+    assert not wick_inv["invalidated"] and wick_inv["invalidationType"] is None \
+        and wick_ev["final"]["finalDecision"] != "INVALIDATED", (wick_inv, wick_ev["final"])
+
+    # The still-forming M1 has already wicked through the protective SL and the M5/M15 close fields are beyond
+    # invalidation; none are eligible until their candle actually closes.
+    _, forming_rec = registered("BTC:FORMING")
+    forming_now = t + 3 * MIN + 30_000
+    forming_m1 = m1_rows(t, 3, (47200, 47210, 47190, 47200)) \
+        + bars(t + 3 * MIN, [(47200, 47500, 47190, 47480)])
+    forming_m5 = bars(t, [(47200, 47500, 47190, 47480)], 5 * MIN)
+    forming_m15 = bars(t, [(47200, 47500, 47190, 47480)], 15 * MIN)
+    forming_ev = orchestrator.evaluate(forming_rec, snap(forming_now, 47480, forming_m1, forming_m5, forming_m15),
+                                       CFG, forming_now)
+    forming_inv = forming_ev["reports"]["invalidation"]
+    assert not forming_inv["invalidated"] and not forming_inv["preEntrySLTouched"] \
+        and forming_inv["invalidationType"] is None, forming_inv
+
+    # An M1 opened before registration and closing at registration cannot supply pre-entry SL evidence.
+    _, partial_rec = registered("BTC:PRE-REGISTRATION-M1")
+    partial = bars(t - MIN, [(47200, 47500, 47190, 47480)])
+    partial_ev = orchestrator.evaluate(partial_rec, snap(t + 30_000, 47480, partial), CFG, t + 30_000)
+    partial_inv = partial_ev["reports"]["invalidation"]
+    assert not partial_inv["invalidated"] and not partial_inv["preEntrySLTouched"], partial_inv
+
+
 def check_dedup():
     t0, fin = DAY4(15, 24), lambda d, s: {"finalDecision": d, "finalScore": s}  # noqa: E731
     rec = {"touch": {"t": t0}, "lastKey": "WAIT/low", "pending": None, "lastSent": t0, "sent": 1}
@@ -163,7 +387,7 @@ def check_dedup():
 
 
 def check_real_day():
-    """Recorded BTC-like price action: a failed LTF alignment is a hard entry veto, even if later candles recover."""
+    """Recorded price action: LTF vetoes entry; a stop-hunt setup needs post-invalidation reclaim evidence."""
     m1, seen, original = load(DEMO_CSV), [], orchestrator.evaluate
 
     def checked(rec, snap, cfg, now, staff=None, daily=0):
@@ -188,9 +412,11 @@ def check_real_day():
             assert ends == {"A": "MISSED_MOVE", "B": "INVALIDATED"}, (trend, ends)
             assert not [x for x in timeline if x[1].endswith(":A") and x[3] == "ENTER NOW"], timeline
             born = {k.split(":")[-1]: r for k, r in box["records"].items() if k.endswith(DERIVED)}
-            assert "A-RT" in born and "B-SH" in born, born
-            hunt = next(t for _, t in box["outbox"] if "STOP HUNT I KAPUR" in t)
-            assert "Provat nga tregu live:" in hunt and hunt.count("✅ ") >= 3 and "Setup i ri " in hunt, hunt
+            assert "A-RT" in born and "B-SH" not in born, born
+            b_rec = next(r for k, r in box["records"].items() if k.endswith(":B"))
+            assert b_rec["state"] == "INVALIDATED" and b_rec["follow"]["mode"] == "hunt", b_rec
+            # The sample ends at the invalidation close; without later reclaim candles, deriving -SH is unsupported.
+            assert not any("STOP HUNT I KAPUR" in text for _, text in box["outbox"])
             texts = [text for _, text in box["outbox"]]
             assert any("MISSED MOVE" in text for text in texts), texts
     finally:
@@ -247,10 +473,12 @@ def check_live_acceptance_and_new_m1():
 
     cfg = Config(enabled=True, mode="simulation", allow_legacy_v6=True)
     for mirror in (False, True):
-        calls = []
+        calls, gate_contexts = [], []
         def spy(original, ctx):
             out = original(ctx)
             calls.append((ctx["now"], dict(ctx["memory"]), ctx["m1"][-1][0], out["finalDecision"], out["gatesPassed"]))
+            if out["gatesPassed"]:
+                gate_contexts.append(dict(ctx))
             # Acceptance must be an additional gate, never a new standalone entry.
             if out["gatesPassed"]:
                 no_move = dict(ctx)
@@ -272,6 +500,14 @@ def check_live_acceptance_and_new_m1():
         assert len(entries) == 1 and next(iter(box["records"].values()))["enterSent"]
         t, memory, last_bar, _, _ = entries[0]
         assert t - memory["gateSince"] >= cfg.hold_ms and last_bar > memory["gateBar"]
+        assert gate_contexts, "a passing context is needed to exercise the pre-entry SL veto"
+        candidate = gate_contexts[0]
+        reports = dict(candidate["reports"])
+        reports["invalidation"] = {**reports["invalidation"], "invalidated": False,
+                                   "preEntrySLTouched": True, "preEntrySLTs": t}
+        blocked = final.run({**candidate, "reports": reports})
+        assert blocked["finalDecision"] == "WAIT" and "preEntrySL" in blocked["failedKeys"], blocked
+        assert not reports["invalidation"]["invalidated"]  # no permanent invalidation transition
 
     # A failed condition resets both the timer and the candle marker, including for persisted records.
     box = state.ensure_state({})
@@ -515,7 +751,7 @@ def check_hybrid_gates():
 
 
 def check_excursion():
-    """MAE / MFE: what an entry really took against it and gave back, per entry mode, in the books and on the message."""
+    """Modeled alert-quote MAE / MFE, never broker fills or actual P&L, in the books and on the message."""
     from confirmation.agents import accountant as acc
     box = {}
     for mae, mfe, mode in ((-0.1, 0.8, "A"), (-0.4, 1.2, "B"), (-0.2, 1.0, "B")):
@@ -523,9 +759,10 @@ def check_excursion():
     assert acc.excursion_stats(box) == (3, -0.23, -0.4, 1.0), acc.excursion_stats(box)
     assert acc.excursion_stats(box, "B") == (2, -0.3, -0.4, 1.1)
     line = acc.excursion_line(box)
-    assert "Drawdown pas hyrjes" in line and "Hyrje A: -0.10R / +0.80R (1)" in line and "Hyrje B:" in line, line
+    assert "Rruga e modeluar pas alarmit ENTER NOW" in line and "jo mbushje brokeri/P&L real" in line
+    assert "Hyrje A: -0.10R / +0.80R (1)" in line and "Hyrje B:" in line, line
     assert acc.excursion_line({}) == "" and acc.excursion_stats({}) is None
-    assert "📉 Drawdown pas hyrjes" in acc.month_report(box, "2026-12")  # the owner's monthly line
+    assert "📉 Rruga e modeluar pas alarmit ENTER NOW" in acc.month_report(box, "2026-12")  # owner's monthly line
 
     # The followed trade records both excursions and prints them when it closes.
     t = DAY2(15, 0)
@@ -543,6 +780,102 @@ def check_excursion():
     assert acc.excursion_stats(box2, "B")[0] == 1, box2.get("mm")
 
 
+def check_post_decision_candle_boundaries():
+    """Ignore decision-minute/forming candles; classify only whole later M1 bars and resolve intra-bar ties conservatively."""
+    from v6 import stamp
+
+    t, decision = DAY2(15, 0), DAY2(15, 0) + 30_000
+    st = intake.run({"raw": dict(RAW, setupId="X:O", timestamp=t - MIN),
+                     "now": decision, "maxAgeMin": 240})["setup"]
+    first_open = after._first_wholly_post_decision_m1_open(decision)
+    assert first_open == t + MIN
+
+    def outcome_record(setup_id="X:O"):
+        setup = dict(st, setupId=setup_id)
+        return {"setup": setup, "follow": {"mode": "outcome", "since": decision,
+                                             "until": decision + after.OUTCOME_MS, "seen": first_open - MIN,
+                                             "after_open_ms": first_open, "quiet": False},
+                "decision": "WAIT", "state": "WAITING_FOR_CONFIRMATION", "updated": decision,
+                "enterSent": False, "board": {"priceAction": "SUPPORT"}}
+
+    crossed_before_decision = bars(t, [(2002, 2026, 1990, 2025)])  # TP1 and SL both touched in the decision minute
+    safe = bars(first_open, [(2002, 2010, 2001, 2005)])
+    no_entry_box, no_entry = {}, outcome_record()
+    assert not after.outcome(no_entry_box, no_entry, {"m1": crossed_before_decision + safe}, t + 2 * MIN)
+    forming = bars(t + 2 * MIN, [(2002, 2026, 2000, 2025)])
+    assert not after.outcome(no_entry_box, no_entry, {"m1": crossed_before_decision + safe + forming},
+                              t + 2 * MIN + 30_000)
+    assert no_entry["follow"] is not None and not no_entry.get("paid")
+    hypothetical = after.outcome(no_entry_box, no_entry, {"m1": crossed_before_decision + safe + forming},
+                                 t + 3 * MIN)
+    assert hypothetical and "REZULTAT HIPOTETIK" in hypothetical[0][1]
+    wording = hypothetical[0][1]
+    assert "nuk e bën WAIT gabim" in wording
+    assert wording.splitlines()[-1] == (
+        "Rezultat hipotetik pas vendimit: nuk provon se hyrja ishte e vlefshme, e dërguar apo e ekzekutuar. "
+        "Nuk është trade/P&L real dhe, më vete, nuk e bën WAIT gabim."
+    ), wording
+    assert no_entry["decision"] == "WAIT" and not no_entry["enterSent"] and no_entry["paid"]
+    for book in (no_entry_box["score"], no_entry_box["daily"][accountant.day_key(t + 3 * MIN)],
+                 no_entry_box["monthly"][accountant.month_key(t + 3 * MIN)]):
+        assert book["skipped"] == [1, 0] and book["entered"] == [0, 0]
+        assert book["r"] == 0.0 and book["closed"] == 0, book
+    no_entry_report = accountant.month_report(no_entry_box, accountant.month_key(t + 3 * MIN))
+    assert "rrugë çmimi hipotetike; jo trade/P&L real" in no_entry_report
+    assert "nuk provon se hyrja ishte e vlefshme ose se WAIT ishte gabim" in no_entry_report
+    assert not no_entry_box.get("ledger") and not no_entry_box.get("gates") and not no_entry_box.get("mm"), no_entry_box
+
+    ambiguous_box, ambiguous = {}, outcome_record("X:AMB")
+    both_after = bars(first_open, [(2002, 2026, 1990, 2025)])
+    message = after.outcome(ambiguous_box, ambiguous, {"m1": both_after}, t + 2 * MIN)
+    assert "SL 1992.00 u prek" in message[0][1] and "para TP1 2025.00" in message[0][1], message
+    assert ambiguous_box["score"]["skipped"] == [0, 1] and not ambiguous_box.get("ledger"), ambiguous_box
+
+    trade_box = state.ensure_state({})
+    trade_rec, _ = confirmation.register(trade_box, dict(RAW, setupId="X:T", timestamp=t - MIN), t - MIN, CFG)
+    entry = {"px": 2002.0, "t": decision, "sl": 1992.0}
+    trade_rec["enterSent"] = True
+    trade_rec["follow"] = {"mode": "trade", "until": decision + after.FOLLOW,
+                            "seen": first_open - MIN, "after_open_ms": first_open,
+                            "m5": 0, "notes": 0, "noteAt": 0, "flags": [], "warned": False,
+                            "legs": [], "fcDone": True,
+                            "trade": {"side": "BUY", "digits": 2, "tps": [2025.0, 2045.0], "stop": 1992.0,
+                                      "hit": 0, "status": "open", "at": None, "best": 2002.0,
+                                      "mae": 0.0, "mfe": 0.0, "entryMode": "A",
+                                      "entry": entry}}
+    assert not after.trade(trade_box, trade_rec, {"m1": crossed_before_decision + safe, "m5": [],
+                                                  "bid": 2005.0, "ask": 2005.1}, t + 2 * MIN)
+    trade_forming = bars(t + 2 * MIN, [(2002, 2026, 1990, 2025)])
+    assert not after.trade(trade_box, trade_rec, {"m1": crossed_before_decision + safe + trade_forming, "m5": [],
+                                                  "bid": 2005.0, "ask": 2005.1}, t + 2 * MIN + 30_000)
+    closed = after.trade(trade_box, trade_rec, {"m1": crossed_before_decision + safe + trade_forming, "m5": [],
+                                                "bid": 2005.0, "ask": 2005.1}, t + 3 * MIN)
+    assert trade_rec["follow"]["mode"] == "hunt" and trade_rec["follow"]["from"] == t + 2 * MIN
+    assert stamp(t + 3 * MIN) in closed[0][1] and "SL U PREK" in closed[0][1], closed
+    assert after.ALERT_PATH_NOTE in closed[0][1], closed
+
+    # The M1 candle that proves the modeled SL event must remain in the hunt context and mark SL as taken.
+    hunt_input = {}
+
+    def end_hunt(_original, ctx):
+        hunt_input["m1"] = list(ctx["m1"])
+        return {"trapDetected": False, "dead": True, "deadReason": "test: stop path already closed"}
+
+    with patched(hunter, end_hunt):
+        hunt_message = after.hunt(trade_box, trade_rec,
+                                  {"m1": crossed_before_decision + safe + trade_forming, "m5": []}, t + 4 * MIN)
+    assert any(b[0] == t + 2 * MIN for b in hunt_input["m1"]), hunt_input
+    assert after.ALERT_PATH_NOTE in hunt_message[0][1], hunt_message
+    assert trade_rec["follow"] is None, trade_rec["follow"]
+
+    unentered_hunt = outcome_record("X:NH")
+    unentered_hunt["follow"] = {"mode": "hunt", "from": first_open, "until": t + after.HUNT_MS,
+                                 "seen": 0, "why": "explicit invalidation"}
+    with patched(hunter, end_hunt):
+        hypothetical_hunt = after.hunt({}, unentered_hunt, {"m1": safe, "m5": []}, t + 2 * MIN)
+    assert after.NO_ENTRY_PATH_NOTE in hypothetical_hunt[0][1], hypothetical_hunt
+
+
 def check_quality_rules():
     """Each quality rule alone keeps the same clean setup from ENTER NOW."""
     touched = lambda ctx: ctx["touch"]["touched"]  # noqa: E731
@@ -553,8 +886,10 @@ def check_quality_rules():
     cases = {
         "hard invalidation": (invalidation, lambda o, c: {
             **o(c), "status": "BLOCK", "score": 0, "confidence": 95, "hardBlock": True, "invalidated": True,
-            "invalidationType": "SL_TOUCHED", "reason": "test: SL touched", "evidenceAgainst": ["test: SL touched"],
-            "recommendation": "INVALIDATE"} if touched(c) else o(c)),
+            "invalidationType": "CLOSE_BEYOND_INVALIDATION", "invalidationTs": c["now"],
+            "invalidationTimeframe": "M5", "reason": "test: explicit M5 close",
+            "evidenceAgainst": ["test: explicit M5 close"], "recommendation": "INVALIDATE"}
+            if touched(c) else o(c)),
         "price action fails": (price_action, lambda o, c: {
             **o(c), "status": "FAIL", "score": 20, "recommendation": "AVOID",
             "evidenceAgainst": ["test: no reaction"]} if touched(c) else o(c)),
@@ -591,6 +926,49 @@ def check_quality_rules():
     assert not entered(box, timeline)
     gated = [rec for rec in box["records"].values() if rec["id"].endswith(":A")]
     assert gated and any("requiredIfvg" in rec.get("why", {}).get("keys", []) for rec in gated), gated
+
+
+def check_spread_wait_then_re_evaluation():
+    """The real abnormal-spread gate waits, then the same unmodified setup is re-evaluated and may enter only after
+    the spread normalizes and every other legitimate gate and hold condition passes."""
+    import confirmation.simulate as simulator
+
+    original_snapshot = simulator.snapshot
+    recovery_at = DAY2(15, 18)
+    observations = []
+
+    def scheduled_snapshot(*args, **kwargs):
+        snap = original_snapshot(*args, **kwargs)
+        if snap["now"] < recovery_at:
+            snap["ask"], snap["spread"] = snap["bid"] + 1.25, 1.25  # 5x the stable 0.25 baseline
+        return snap
+
+    def observe(original, ctx):
+        out = original(ctx)
+        sp = ctx["reports"]["spread"]
+        observations.append((ctx["now"], sp["status"], tuple(sp["riskFlags"]),
+                             ctx["reports"]["zoneTouch"]["touched"], out["finalDecision"],
+                             tuple(out["failedKeys"])))
+        return out
+
+    simulator.snapshot = scheduled_snapshot
+    try:
+        m1 = textbook()
+        with patched(final, observe):
+            box, timeline, _ = replay(m1, [("A", BUY)], DAY2(14, 45), m1[-1][0] + MIN,
+                                      step_s=1, trend=True, spread=0.25, cfg=CFG)
+    finally:
+        simulator.snapshot = original_snapshot
+
+    abnormal = [x for x in observations if x[1] == "BLOCK"]
+    touched_block = [x for x in abnormal if x[3]]
+    assert abnormal and all("ABNORMAL_SPREAD" in x[2] and x[4] != "ENTER NOW" for x in abnormal), abnormal[:3]
+    assert touched_block and any("hardBlock" in x[5] for x in touched_block), touched_block[:3]
+    recovered = [x for x in observations if x[0] >= recovery_at and x[1] == "PASS"]
+    entries = [x for x in observations if x[4] == "ENTER NOW"]
+    rec = next(iter(box["records"].values()))
+    assert recovered and len(entries) == 1 and entries[0][0] >= recovery_at, (recovered[:3], entries)
+    assert rec["state"] == "CONFIRMED_ENTRY" and rec["enterSent"] and timeline, (rec, timeline)
 
 
 FALSE_SELL = dict(side="SHORT", zone_low=45628.48, zone_high=45897.42, entry=45849.06, sl=46465.00,
@@ -1007,7 +1385,7 @@ def check_session():
     accountant.pay(box, r2, False, t2)
     assert box["daily"]["2026-11-30"]["entered"] == [1, 0] and box["daily"]["2026-12-01"]["skipped"] == [0, 1], box
     assert box["monthly"]["2026-11"]["r"] == 1.5 and box["monthly"]["2026-12"]["skipped"] == [0, 1], box
-    assert box["ledger"] == {"priceAction": [2, 0], "htf": [0, 1]}, box["ledger"]
+    assert box["ledger"] == {"priceAction": [1, 0], "htf": [0, 1]}, box["ledger"]  # skipped outcomes do not score workers
     acc = accountant.run({"box": box, "now": t2})
     assert acc["month"] == "2026-12" and acc["winRatePct"] == 100 and not validate(acc, accountant.SPEC), acc
     # First 30 Min & Hunter validate against their own SPECs
@@ -1152,7 +1530,7 @@ def check_hooks():
 def check_no_execution():
     """The package can only read: no broker / network module, no order API anywhere in it."""
     allowed = {"argparse", "asyncio", "bisect", "collections", "csv", "dataclasses", "datetime", "functools", "json",
-               "logging", "os", "pathlib", "re", "statistics", "zoneinfo", "core", "old", "v6", "v13"}
+               "logging", "math", "os", "pathlib", "re", "statistics", "zoneinfo", "core", "old", "v6", "v13"}
     for path in PKG.rglob("*.py"):
         text = path.read_text()
         for node in ast.walk(ast.parse(text)):
@@ -1231,12 +1609,13 @@ def check_smt():
 
 
 def check_daily_guard():
-    """2+ ENTER NOW lost today (Tirana) put a risk note on the next ENTER NOW; the decision stays the same."""
+    """2+ modeled ENTER NOW alert paths hitting SL today (Tirana) add a caveat; the decision stays the same."""
     now, day = DAY2(15, 0), accountant.day_key(DAY2(15, 0))
     box = {"daily": {day: {"entered": [3, 1], "skipped": [0, 0], "r": 0.0, "closed": 0}}}
     assert accountant.daily_guard(box, now) == "" == accountant.daily_guard({}, now)
     box["daily"][day]["entered"][1] = 2
-    assert "ROJA DITORE: sot kanë humbur 2 ENTER NOW" in accountant.daily_guard(box, now)
+    assert "ROJA DITORE: rruga e modeluar e çmimit pas 2 alarmeve ENTER NOW arriti SL" in accountant.daily_guard(box, now)
+    assert "nuk verifikon mbushje ose humbje reale" in accountant.daily_guard(box, now)
     assert accountant.daily_guard(box, now + 24 * 60 * MIN) == ""  # a new day starts clean
     real, state.daily_guard = state.daily_guard, lambda box, now: "\nGUARD"
     try:
@@ -1249,7 +1628,7 @@ def check_daily_guard():
 
 
 def check_month_report():
-    """The accountant's monthly report: production, the market's answer, R, money; once at the Tirana month change."""
+    """The accountant's monthly report: alert-path outcomes, modeled R/value, and one Tirana month-end report."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -1263,8 +1642,9 @@ def check_month_report():
     cfg = Config(money_per_r=50, monthly_costs=40)
     assert accountant.month_end(box, t, cfg) is None  # the first look opens the book: no report
     text = accountant.month_end(box, t + 3_600_000, cfg)  # 1 January, 00:30 in Tirana
-    for part in ("RAPORTI I MUAJIT 2026-12", "2 setupe", "1 ENTER NOW", "1 fituan", "100% fitore", "+1.50R",
-                 "+75.00", "fitimi +35.00", "priceAction 8/10"):
+    for part in ("RAPORTI I MUAJIT 2026-12", "2 setupe", "1 alarme ENTER NOW", "TP1 para SL-së 1",
+                 "hit-rate i modeluar 100%", "+1.50R", "jo P&L real", "+75.00", "diferenca orientuese +35.00",
+                 "priceAction 8/10"):
         assert part in text, (part, text)
     assert "htf" not in text and accountant.month_end(box, t + 3_660_000, cfg) is None  # once; 2 cases: too few
     assert "Paratë" not in accountant.month_report(box, "2026-12")  # no money per R set: R only
@@ -1290,18 +1670,24 @@ def check_supervisor():
                  "edhe MAKINË"):
         assert part in text, (part, text)
     assert "htf" not in text and supervisor.post_mortem(rec, True) is None  # a right call needs no explanation
+    post_box, post_time = {"outbox": []}, DAY2(15, 0)
+    after.pay(post_box, dict(rec, decision="ENTER NOW", paid=False), False, post_time)
+    assert after.ALERT_PATH_NOTE in post_box["outbox"][-1][1], post_box
     rec["enterSent"] = False
-    text = supervisor.post_mortem(rec, True)  # stayed out, and TP1 came first
-    assert "MAKINË: e mbajtën jashtë score 78 < 85" in text and "edhe RRETHANË" in text, text
+    assert supervisor.post_mortem(rec, True) is None  # a later no-entry TP1 is not worker error
     assert supervisor.post_mortem(rec, False) is None
-    ev["final"]["failedKeys"] = ["score", "coreSupporters"]  # gate costs: what held a touched setup back
+    ev["final"]["failedKeys"] = ["score", "coreSupporters"]  # a price path alone cannot price these gates
     rec["why"], box = supervisor.snapshot(ev), {}
     supervisor.gate_costs(box, rec, True)
     supervisor.gate_costs(box, rec, False)
-    supervisor.gate_costs(box, dict(rec, enterSent=True), True)  # an entry is not held back by a gate
+    assert not box.get("gates")  # no contemporaneous dispatch-eligibility proof
+    verified = dict(rec, dispatchEligibleAtDecision=True)
+    supervisor.gate_costs(box, verified, True)
+    supervisor.gate_costs(box, verified, False)
+    supervisor.gate_costs(box, dict(verified, enterSent=True), True)  # an entry is not held back by a gate
     assert box["gates"] == {"score": [1, 1], "coreSupporters": [1, 1]}, box
     assert "score 1 fitues / 1 humbës" in accountant.month_report(box, "2026-12")
-    assert len(set(final.GATE_KEYS)) == 32
+    assert len(set(final.GATE_KEYS)) == 33
 
 
 def check_facts_and_manipulation():
@@ -1435,11 +1821,11 @@ def check_spot_checks():
 
 
 def check_phase5_discipline_and_blame():
-    """Phase 5: PAKUJDESI cause + blame in worker files; 3+ warnings in 7 days -> PROBATION and removal proposal;
-    monthly report includes staff weights/warnings/statuses, gate costs and proposals."""
+    """Only dispatched-entry outcomes can blame workers; 3+ warnings in 7 days -> PROBATION and removal proposal;
+    monthly report includes staff weights/warnings/statuses, verified gate costs and proposals."""
     from confirmation.agents import supervisor as sv
     box, t0 = state.ensure_state({}), DAY2(15, 0)
-    # 1) PAKUJDESI in post_mortem + blame written into box['files'][worker]
+    # 1) A no-entry TP1 path stays hypothetical; it does not create worker blame or ledger credit.
     ev = {"final": {"board": {"priceAction": "SUPPORT", "momentum": "AGAINST"}, "failedGates": ["score 74 < 85"],
                     "failedKeys": ["score"]},
           "reports": {"priceAction": {"summary": "rejection wick"}, "momentum": {"summary": "chop"}}}
@@ -1447,10 +1833,12 @@ def check_phase5_discipline_and_blame():
            "decision": "WAIT", "enterSent": False, "board": ev["final"]["board"],
            "defects": {"momentum": "status FAIL disagrees with SUPPORT_ENTRY"}}
     rec["why"] = sv.snapshot(ev, rec)
-    after.pay(box, rec, True, t0)  # stayed out, TP1 came first -> momentum was wrong AND careless
-    pm = box["outbox"][-1][1]
-    assert "PAKUJDESI: momentum" in pm and "edhe MAKINË" in pm, pm
-    assert box["files"]["momentum"]["blames"] == 1 and box["files"]["momentum"]["blame"][0][2] == "PAKUJDESI", box
+    after.pay(box, rec, True, t0)  # later TP1 is a hypothetical no-entry path
+    assert not box["outbox"] and not box.get("ledger"), box
+    assert box["score"]["skipped"] == [1, 0], box["score"]
+    assert not box.get("files", {}).get("momentum", {}).get("blames", 0), box.get("files")
+    assert not box.get("gates")  # no-entry price action is not gate-cost proof
+    sv.gate_costs(box, {**rec, "dispatchEligibleAtDecision": True}, True)  # synthetic verified-gate report sample
     # 2) 3+ warnings in 7 days -> PROBATION (half vote & half weight), walls immune; 3 more -> proposal; >7d -> ACTIVE
     for i in range(3):
         sv.warn(box, "htf", t0 + i * MIN, f"S:{i}", "quoted price outside candle range")
@@ -1732,6 +2120,8 @@ def main():
     check_specs()
     check_intake_and_view()
     check_state_machine()
+    check_invalidation_semantics()
+    check_btcusd_incident_regressions()
     check_dedup()
     check_session()
     check_config()
@@ -1747,7 +2137,9 @@ def main():
     check_magnets()
     check_hybrid_gates()
     check_excursion()
+    check_post_decision_candle_boundaries()
     check_quality_rules()
+    check_spread_wait_then_re_evaluation()
     check_adverse_htf_veto()
     check_inspector()
     check_board_agents()

@@ -566,9 +566,13 @@ async def check_http():
             assert "XAUUSD" not in main.state["v11_alarms"]
             # v6: the analysis' Scenario A / B, followed by the server (Bid 2650.12)
             a = {"a_side": "LONG", "a_zone_low": 2630, "a_zone_high": 2640, "a_entry": 2635, "a_sl": 2620,
-                 "a_tp1": 2670, "a_tp2": 2700, "a_required_ifvg_level": 2645}
+                 "a_tp1": 2670, "a_tp2": 2700, "a_invalidation": 0, "a_required_ifvg_level": 2645}
             b = {"b_side": "SHORT", "b_zone_low": 2660, "b_zone_high": 2668, "b_entry": 2664, "b_sl": 2675,
-                 "b_tp1": 2640}
+                 "b_tp1": 2640, "b_invalidation": 0}
+            missing_inv = dict(a)
+            missing_inv.pop("a_invalidation")
+            bad = await client.call_tool("watch_v6", {"symbol": "XAUUSD", **missing_inv})
+            assert bad.is_error and "a_invalidation" in bad.content[0].text and "explicitly supplied" in bad.content[0].text, bad.content[0].text
             bad = await client.call_tool("watch_v6", {"symbol": "XAUUSD", **a, "a_sl": 2636})
             assert bad.is_error and "SL < entry" in bad.content[0].text, bad.content[0].text
             bad = await client.call_tool("watch_v6", {"symbol": "XAUUSD", **a, "a_sl": 2631, "a_entry": 2633})

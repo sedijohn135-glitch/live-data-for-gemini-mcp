@@ -70,13 +70,14 @@ async def check_real_day():
     assert "ZONA U PREK 3708.00–3715.00" in sent[0] and "Skenari A" in sent[0] and "10:23 NY" in sent[0], sent[0]
     assert "legacy_v0" in sent[0] and "nuk lëshon REAL CONFIRMATION" in sent[0], sent[0]
     assert not any("HYR TANI" in x or "REAL CONFIRMATION — ENTER NOW" in x for x in sent), sent
-    assert "TP1 3745.00 pa sinjal hyrjeje" in sent[1], sent[1]
+    assert ("TP1 3745.00 u prek pas zonës pa hyrje të vlefshme. Rezultat hipotetik pas vendimit; "
+            "nuk është trade/P&L real dhe nuk provon se hyrja ishte e vlefshme, e dërguar apo e ekzekutuar") in sent[1], sent[1]
     assert "Skenari B" in sent[2] and "ZONA U PREK" in sent[2] and "14:09 NY" in sent[2], sent[2]
-    assert "U ANULUA" in sent[3] and "16:37 NY" in sent[3], sent[3]
+    assert "U ANULUA" in sent[3] and "16:55 NY" in sent[3], sent[3]
     assert not state["v6"]["watches"]
     # Regardless of H4 trend flag, legacy_v0 NEVER emits HYR TANI or against_trend!
     _, sent = await run(m1, [A], UTC(15, 11), UTC(17, 0), trend=False)
-    assert len(sent) == 2 and "ZONA U PREK" in sent[0] and "TP1 3745.00 pa sinjal hyrjeje" in sent[1], sent
+    assert len(sent) == 2 and "ZONA U PREK" in sent[0] and "nuk është trade/P&L real" in sent[1], sent
     assert not any("HYR TANI" in x or "against_trend" in x for x in sent), sent
 
 
@@ -122,12 +123,28 @@ async def check_endings():
     spike = [(t0 + 20 * MIN, 3712, 3746, 3711, 3720, 100.0)]
     m1 = flat(t0, 10, 3740) + flat(t0 + 10 * MIN, 10, 3712) + spike + flat(t0 + 21 * MIN, 10, 3720)
     _, sent = await run(m1, [A], t0 + 2 * MIN, t0 + 30 * MIN)
-    assert len(sent) == 2 and "arriti TP1 3745.00 pa sinjal hyrjeje" in sent[1], sent
-    # an M5 close beyond the invalidation before any entry -> ANULUA
+    assert len(sent) == 2 and "nuk është trade/P&L real" in sent[1], sent
+    # A pre-entry SL touch is a risk fact, not thesis invalidation; later TP1 cannot be misreported as TP1-first.
+    sl_then_tp1 = (flat(t0, 10, 3740) + flat(t0 + 10 * MIN, 1, 3712)
+                   + [(t0 + 11 * MIN, 3712, 3716, 3694, 3700, 100.0),
+                      (t0 + 12 * MIN, 3700, 3746, 3699, 3720, 100.0)]
+                   + flat(t0 + 13 * MIN, 10, 3720))
+    sl_state, sl_sent = await run(sl_then_tp1, [A], t0 + 2 * MIN, t0 + 25 * MIN)
+    sl_scenario = sl_state["v6"]["watches"]["XAUUSD"]["scenarios"][0]
+    assert len(sl_sent) == 1 and "ZONA U PREK" in sl_sent[0], sl_sent
+    assert sl_scenario["status"] == "touched" and sl_scenario["sl_touched_at"] == t0 + 12 * MIN, sl_scenario
+    # An M5 close beyond the invalidation before any entry -> ANULUA at the candle close.
     inv = ("A", dict(A[1], invalidation=3700))
     m1 = flat(t0, 10, 3740) + flat(t0 + 10 * MIN, 5, 3712) + flat(t0 + 15 * MIN, 10, 3699, wick=0.2)
     _, sent = await run(m1, [inv], t0 + 2 * MIN, t0 + 25 * MIN)
     assert len(sent) == 2 and "U ANULUA" in sent[1] and "3699.00" in sent[1], sent
+
+    m15_setup = v6.scenario("A", digits=2, bid=3710, side="LONG", zone_low=3708, zone_high=3715,
+                            entry=3712, sl=3695, tps=[3745], invalidation=3700, name="")
+    m15_event = v6.advance(m15_setup, [], [], 3710, t0 + 15 * MIN, t0, t0 + 60 * MIN,
+                           m15=[(t0, 3710, 3720, 3690, 3699, 100.0)])
+    assert m15_event == "cancelled" and m15_setup["end_tf"] == "M15" \
+        and m15_setup["end_t"] == t0 + 15 * MIN, m15_setup
 
 
 async def check_rules_and_state():
@@ -145,7 +162,19 @@ async def check_rules_and_state():
         raise AssertionError("a Bid beyond the invalidation was accepted")
     except ValueError as e:
         assert "already beyond the invalidation" in str(e)
+    for invalidation, expected in ((None, "explicitly provide invalidation"), (-1, "finite non-negative price"),
+                                   (float("nan"), "finite non-negative price"),
+                                   (float("inf"), "finite non-negative price"),
+                                   (True, "finite non-negative price")):
+        try:
+            v6.register({}, "XAUUSD", 2, 3730.0,
+                        [("A", dict(A[1], invalidation=invalidation))], 0)
+            raise AssertionError(f"invalid invalidation {invalidation!r} was accepted")
+        except ValueError as e:
+            assert expected in str(e), (invalidation, str(e))
     text = v6.register(state, "XAUUSD", 2, 3730.0, [A, B], 0)
+    sc_a = state["v6"]["watches"]["XAUUSD"]["scenarios"][0]
+    assert (sc_a["inv"], sc_a["invalidation_input"], sc_a["invalidation_source"]) == (3695, 0, "SL_DEFAULT"), sc_a
     assert "legacy_v0 NON-EXECUTABLE" in text and "0.5R trigger & H4-only auth removed" in text, text
     assert "HYR TANI" not in text, text
     # the JSON state survives a restart; junk from older versions is dropped

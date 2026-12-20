@@ -48,6 +48,8 @@ def from_v6(symbol, watch, sc):
     return {"setupId": f"{watch['id']}:{sc['slot']}", "source": "MASTER_V6", "pair": symbol, "direction": sc["side"],
             "zoneLow": sc["zone"][0], "zoneHigh": sc["zone"][1], "entry": sc["entry"], "stopLoss": sc["sl"],
             "takeProfits": list(sc["tps"]), "invalidation": sc["inv"], "momentumTrigger": None,
+            "invalidationInput": sc.get("invalidation_input"),
+            "invalidationSource": sc.get("invalidation_source"),
             "legacyContract": bool(sc.get("contract_version") == "legacy_v0" or sc.get("non_executable")),
             "notBefore": sc.get("not_before"), "notAfter": sc.get("not_after"), "requireMss": sc.get("require_mss", False),
             "requiredSweep": sc.get("required_sweep"), "requiredIfvgLevel": sc.get("required_ifvg_level"),
@@ -81,7 +83,17 @@ def register(box, raw, now, cfg):
     """The Setup Intake Agent's check; a valid setup becomes a record waiting for its zone.
     -> (record or None, report)."""
     rep = intake.run(View({"raw": raw, "now": now, "maxAgeMin": cfg.max_age_min}, intake.SPEC.inputs))
-    JOURNAL.write("intake", setupId=raw.get("setupId"), status=rep["status"], summary=rep["summary"])
+    normalized = rep.get("setup") or {}
+    invalidation_input = normalized.get("invalidationInput")
+    if invalidation_input is None:
+        invalidation_input = raw.get("invalidationInput")
+    if invalidation_input is None:
+        invalidation_input = raw.get("invalidation")
+    JOURNAL.write(
+        "intake", setupId=raw.get("setupId"), status=rep["status"], summary=rep["summary"],
+        invalidationInput=invalidation_input, invalidationStored=normalized.get("invalidation"),
+        invalidationSource=normalized.get("invalidationSource") or raw.get("invalidationSource"),
+    )
     if rep["rejected"]:
         return None, rep
     rec = state.new_record(rep, now)
@@ -329,9 +341,18 @@ def step(box, snaps, cfg, now):
         LAST[rec["id"]] = {"t": now, "verdicts": state.verdicts(ev), "failed": fin["failedGates"]}
         if out:
             changed = True
-            JOURNAL.write("decision", setupId=rec["id"], **out, reasons=fin["mainReasons"], failed=fin["failedGates"],
-                          agents=state.verdicts(ev), inspector=ev["inspection"]["summary"],
-                          message=ev["message"] if out["notified"] else None)
+            inv = ev["reports"]["invalidation"]
+            JOURNAL.write(
+                "decision", setupId=rec["id"], **out, reasons=fin["mainReasons"], failed=fin["failedGates"],
+                agents=state.verdicts(ev), inspector=ev["inspection"]["summary"],
+                invalidationInput=rec["setup"].get("invalidationInput"),
+                invalidationStored=rec["setup"].get("invalidation"),
+                invalidationSource=rec["setup"].get("invalidationSource"),
+                invalidationEvent={k: inv.get(k) for k in
+                                   ("invalidated", "invalidationType", "invalidationTs", "invalidationTimeframe", "reason",
+                                    "preEntrySLTouched", "preEntrySLTs")},
+                message=ev["message"] if out["notified"] else None,
+            )
     for rec in [r for r in box["records"].values() if r.get("follow")]:
         snap = snaps.get(rec["setup"]["pair"])
         if snap is None:
@@ -421,7 +442,7 @@ def status_text(root):
              f"HTF room >= {cfg.min_obstacle_r:g}R, live RR >= {cfg.min_live_rr:g}R to the last TP, "
              f"institutional weight >= {cfg.min_footprints}, "
              f"history edge +{cfg.min_hist_edge:.0%} on {cfg.min_analogs}+ turns, "
-             f"cool-down after {cfg.cool_down_after} lost today):"]
+             f"cool-down after {cfg.cool_down_after} modeled alert paths hit SL today):"]
     for rec in box["records"].values():
         st, d = rec["setup"], rec["setup"]["digits"]
         line = f"- {rec['id']} {st['direction']} zone {st['zoneLow']:.{d}f}-{st['zoneHigh']:.{d}f}: {rec['state']}"
@@ -435,23 +456,25 @@ def status_text(root):
         fol = rec.get("follow")
         if fol:
             tr = fol.get("trade") or {}
-            line += " · following: " + {"trade": f"the trade ({tr.get('status')}, {tr.get('hit')} TP hit, stop "
-                                                 f"{tr.get('stop')})",
+            line += " · following: " + {"trade": f"modeled alert-price path ({tr.get('status')}, {tr.get('hit')} TP hit, "
+                                                 f"stop {tr.get('stop')}; broker fill unknown)",
                                         "hunt": f"stop-hunt watch until {stamp(fol['until'])}",
-                                        "outcome": "what the market does next (TP1 or the SL first)"}[fol["mode"]]
+                                        "outcome": "hypothetical post-decision price path (TP1/SL; not trade/P&L)"}[fol["mode"]]
         lines.append(line)
     sc = box["score"]
     (won, lost), (missed, avoided) = sc["entered"], sc["skipped"]
     if won + lost + missed + avoided:
-        lines.append(f"Results (the market's answer): ENTER NOW {won + lost} decided: TP1 before the SL {won}, the SL "
-                     f"first {lost}" + (f" ({won / (won + lost):.0%} win rate)" if won + lost else "")
-                     + f", {sc['closed']} closed trade(s) {sc['r']:+.2f}R · touched without an entry "
-                     f"{missed + avoided}: TP1 came first {missed} (missed), the SL first {avoided} (avoided)")
+        lines.append("Results (closed-candle price paths from alert quotes; broker fills/real P&L unknown): "
+                     f"ENTER NOW alerts {won + lost}: modeled TP1-before-SL {won}, SL-first {lost}"
+                     + (f" ({won / (won + lost):.0%} modeled hit-rate)" if won + lost else "")
+                     + f"; {sc['closed']} alert paths closed, modeled {sc['r']:+.2f}R. "
+                     + f"No-entry paths {missed + avoided}: hypothetical TP1 {missed}, SL {avoided}; "
+                     "these do not prove entry eligibility or make WAIT wrong.")
     if box["ledger"]:
-        lines.append("Agents' record (stance at the decision vs the market's answer, right/total): " + ", ".join(
+        lines.append("Agent record (only dispatched ENTER NOW alerts vs modeled price paths, right/total): " + ", ".join(
             f"{k} {r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())))
     if box.get("gates"):
-        lines.append("Gates that held touched setups back (winners/losers blocked): " + ", ".join(
+        lines.append("Verified gates' counterfactual costs against modeled paths (winners/losers blocked): " + ", ".join(
             f"{k} {w}/{lo}" for k, (w, lo) in sorted(box["gates"].items(), key=lambda x: -x[1][0])))
     odd = {k: f for k, f in supervisor.sheet(box, cfg.bench).items()
            if f["status"] != "ACTIVE" or f["weight"] != 1 or f["warnings"]}

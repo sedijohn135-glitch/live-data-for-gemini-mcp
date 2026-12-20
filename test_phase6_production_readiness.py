@@ -3,7 +3,8 @@
 Covers:
 1. Safe in-place upgrade path (LEGACY_COMPATIBILITY, UNIFIED_SHADOW, UNIFIED_PAPER, UNIFIED_LIVE).
 2. Existing Railway env-var compatibility (unset OPERATING_MODE -> LEGACY_COMPATIBILITY keeps PR #35 alerts alive!).
-3. UNIFIED_SHADOW isolation, zero duplicate broker subscriptions, zero live delivery, and honest
+3. UNIFIED_SHADOW isolation, zero duplicate broker subscriptions, zero live delivery from the unified shadow engine,
+   deliberate preservation of the legacy confirmation route as the sole live Telegram authority, and honest
    SHADOW_CONTRACT_INCOMPLETE logging without fabricating missing strategy definitions.
 4. DATA_DIR -> <DATA_DIR>/zf_v6.db derivation, ZF_V6_DB_PATH override, non-interference with state.json,
    migration 005, restart recovery & duplicate suppression.
@@ -29,6 +30,7 @@ import re
 import tempfile
 import unittest.mock as mock
 from decimal import Decimal
+from types import SimpleNamespace
 from pathlib import Path
 
 import confirmation
@@ -167,6 +169,47 @@ def test_1_operating_modes_and_backward_compat():
     print("OK 6.1: Operating modes, PR #35 backward compatibility, UNIFIED_LIVE fail-closed & DATA_DIR/DB isolation")
 
 
+async def test_2_shadow_legacy_confirmation_delivery():
+    """UNIFIED_SHADOW keeps the configured legacy confirmation sender live by design; this test uses only a fake Telegram."""
+    snap = _saved_env()
+    try:
+        _clear_mode_env()
+        os.environ["OPERATING_MODE"] = "UNIFIED_SHADOW"
+        os.environ["CONFIRMATION_SYSTEM_ENABLED"] = "true"
+        os.environ["CONFIRMATION_MODE"] = "live"
+        confirmation.config.settings.cache_clear()
+        cfg = confirmation.settings()
+        assert cfg.enabled and cfg.mode == "live" and cfg.allow_legacy_v6 is True, cfg
+
+        text = "🟢 REAL CONFIRMATION — ENTER NOW\nPair: BTCUSD\nSetup ID: SHADOW-SEND-TEST"
+        delivered = []
+
+        async def fake_telegram(message):
+            delivered.append(message)
+            return True
+
+        deps = SimpleNamespace(telegram=fake_telegram, now=lambda: T_START, save=lambda: None)
+        box = {"outbox": [[T_START, text]]}
+        sleep_calls = 0
+
+        async def one_send_cycle(_seconds):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls > 1:
+                raise asyncio.CancelledError
+
+        with mock.patch.object(asyncio, "sleep", new=one_send_cycle):
+            try:
+                await confirmation.send_loop(deps, cfg, box)
+            except asyncio.CancelledError:
+                pass
+        assert delivered == [text], delivered
+        assert box["outbox"] == [], box
+    finally:
+        _restore_env(snap)
+    print("OK: UNIFIED_SHADOW intentionally preserves the legacy confirmation Telegram sender (fake transport only)")
+
+
 async def test_2_shadow_incomplete_and_parallel_comparison():
     snap = _saved_env()
     sent_tg = []
@@ -207,6 +250,7 @@ async def test_2_shadow_incomplete_and_parallel_comparison():
                 symbol="BTCUSD",
                 a_side="SHORT", a_zone_low=46947.24, a_zone_high=47174.93,
                 a_entry=47062.41, a_sl=47480.00, a_tp1=46129.13, a_tp2=45535.87, a_tp3=45036.87,
+                a_invalidation=47452.93,
             )
             assert "SHADOW_CONTRACT_INCOMPLETE" in reply
             assert len(main.state["confirm"]["records"]) == 1, "Legacy confirmation route MUST remain active in UNIFIED_SHADOW!"
@@ -217,7 +261,8 @@ async def test_2_shadow_incomplete_and_parallel_comparison():
             # Zero shadow rows leaked into production post-signal accounting!
             assert db.list_post_signals("BTCUSD") == []
 
-            # Complete v6.1 contract in UNIFIED_SHADOW runs in parallel, writes shadow comparison, sends ZERO Telegram!
+            # Complete v6.1 contract runs in the paper-only unified shadow path, writes diagnostics, sends ZERO Telegram.
+            # The separate live-capable legacy confirmation sender is covered by test_2_shadow_legacy_confirmation_delivery.
             c = scenario_a_short(created_at="2026-12-16T08:00:00-05:00", valid_until="2026-12-16T17:00:00-05:00")
             eng.register_contract(c, BTC_SPEC, T_START)
             bars = _make_bars_confirmed(T_START)
@@ -225,7 +270,7 @@ async def test_2_shadow_incomplete_and_parallel_comparison():
             cache.set_news([], T_ACTIVE)
             tick = Tick.from_raw("BTCUSD", "47034.00", "47036.00", T_ACTIVE, T_ACTIVE, 1, event_id="SH1")
             await main._zf_evaluate_symbol("BTCUSD", T_ACTIVE, tick=tick, allow_dispatch=True)
-            assert sent_tg == [], "UNIFIED_SHADOW MUST NEVER emit live Telegram alerts!"
+            assert sent_tg == [], "The unified shadow evaluation must never emit live Telegram alerts!"
             assert db.list_post_signals("BTCUSD") == [], "UNIFIED_SHADOW must stay isolated from zf_post_signal!"
             comp_rows = [r for r in db.list_shadow_comparisons("BTCUSD") if r["contract_completeness"] == "COMPLETE_V61"]
             assert len(comp_rows) == 1 and comp_rows[0]["unified_decision"] == "ENTER NOW"
@@ -243,7 +288,7 @@ async def test_2_shadow_incomplete_and_parallel_comparison():
             db.close()
     finally:
         _restore_env(snap)
-    print("OK 6.2: UNIFIED_SHADOW incomplete contract honesty, zero live send, accounting isolation & rollback")
+    print("OK 6.2: UNIFIED_SHADOW incomplete contract honesty, zero unified send, accounting isolation & rollback")
 
 
 async def test_3_entry_precision_batch_leakage_and_10500_ticks():
@@ -556,14 +601,14 @@ async def test_7_shadow_same_setup_correlation():
             assert sr["unified_decision"] == "ENTER NOW"
             assert sr["timing_relation"] == "EARLIER"
             assert sr["first_conf_ts_ms"] is not None and sr["first_eligible_price"] == "47034.00"
-            assert sent_tg == [], "Shadow engine MUST send ZERO Telegram messages!"
+            assert sent_tg == [], "The unified shadow evaluator must send ZERO Telegram messages!"
             assert db.list_post_signals("BTCUSD") == [], "Zero duplicate real accounting in shadow!"
 
             main.ct, main.telegram = orig_ct, orig_tg
             db.close()
     finally:
         _restore_env(snap)
-    print("OK 6.7: UNIFIED_SHADOW exact 1:1 same-setup correlation (ID, levels, timestamps, zero dup sends/accounting)")
+    print("OK 6.7: UNIFIED_SHADOW exact 1:1 correlation; unified shadow path has zero sends and accounting")
 
 
 def test_8_sqlite_init_failure_resilience():
@@ -610,6 +655,7 @@ def test_8_sqlite_init_failure_resilience():
 
 if __name__ == "__main__":
     test_1_operating_modes_and_backward_compat()
+    asyncio.run(test_2_shadow_legacy_confirmation_delivery())
     asyncio.run(test_2_shadow_incomplete_and_parallel_comparison())
     asyncio.run(test_3_entry_precision_batch_leakage_and_10500_ticks())
     test_4_back_into_zone_retracement_precision()

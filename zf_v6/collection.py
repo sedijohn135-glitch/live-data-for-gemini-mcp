@@ -23,6 +23,34 @@ from .market_feed import Bar
 from .structure import check_displacement_candle, detect_structure_events, find_approach_swing
 
 
+def _shadow_delta_config_error(sd_req: dict) -> str | None:
+    """C08 must be specified explicitly; never invent a timeframe or doji threshold."""
+    if not isinstance(sd_req, dict):
+        return "C08_SHADOW_DELTA_TIMEFRAME: shadow_delta_requirement must be an object"
+    required = sd_req.get("required", True)
+    if not isinstance(required, bool):
+        return "C08_SHADOW_DELTA_TIMEFRAME: required must be a boolean"
+    if not required:
+        return None
+    required_keys = (
+        "timeframe", "min_wick_to_body_ratio", "doji_body_epsilon",
+        "doji_min_wick_size", "doji_min_wick_range_share",
+    )
+    missing = [key for key in required_keys if sd_req.get(key) is None]
+    if missing:
+        return "C08_SHADOW_DELTA_TIMEFRAME: explicit parameters required: " + ", ".join(missing)
+    try:
+        min_ratio = to_decimal(sd_req["min_wick_to_body_ratio"])
+        doji_body_eps = to_decimal(sd_req["doji_body_epsilon"])
+        doji_min_wick = to_decimal(sd_req["doji_min_wick_size"])
+        doji_min_wick_share = to_decimal(sd_req["doji_min_wick_range_share"])
+    except ValueError as exc:
+        return f"C08_SHADOW_DELTA_TIMEFRAME: invalid numeric parameter: {exc}"
+    if min_ratio < 0 or doji_body_eps < 0 or doji_min_wick < 0 or not Decimal("0") <= doji_min_wick_share <= Decimal("1"):
+        return "C08_SHADOW_DELTA_TIMEFRAME: ratios/thresholds must be non-negative and doji wick share must be within 0..1"
+    return None
+
+
 def evaluate_shadow_delta(bar: Bar, side: str, sd_req: dict) -> dict:
     """Evaluate Shadow Delta rejection wick strictly from explicit contract definition (no hidden defaults).
 
@@ -30,30 +58,21 @@ def evaluate_shadow_delta(bar: Bar, side: str, sd_req: dict) -> dict:
     For LONG  (SSL sweep): lower wick is the rejection wick.
     Handles zero-body / near-zero-body doji candles safely without ZeroDivisionError.
     """
-    required = bool(sd_req.get("required", True))
+    required = sd_req.get("required", True) if isinstance(sd_req, dict) else True
+    config_error = _shadow_delta_config_error(sd_req)
+    if config_error:
+        return {"status": "CONFLICT_UNRESOLVED", "ratio": None, "is_doji": False, "detail": config_error}
     if not required:
         return {"status": "NOT_APPLICABLE", "ratio": None, "is_doji": False, "detail": "shadow delta not required"}
 
-    min_ratio = sd_req.get("min_wick_to_body_ratio")
-    doji_body_eps = sd_req.get("doji_body_epsilon")
-    doji_min_wick = sd_req.get("doji_min_wick_size")
-    doji_min_wick_share = sd_req.get("doji_min_wick_range_share")
-    if min_ratio is None or doji_body_eps is None:
-        return {
-            "status": "CONFLICT_UNRESOLVED",
-            "ratio": None,
-            "is_doji": False,
-            "detail": "C08_SHADOW_DELTA_TIMEFRAME: min_wick_to_body_ratio and doji_body_epsilon must be specified",
-        }
-
+    min_ratio = to_decimal(sd_req["min_wick_to_body_ratio"])
+    eps = to_decimal(sd_req["doji_body_epsilon"])
+    min_w = to_decimal(sd_req["doji_min_wick_size"])
+    min_sh = to_decimal(sd_req["doji_min_wick_range_share"])
     wick = bar.upper_wick if side.upper() == "SHORT" else bar.lower_wick
     body = bar.body
-    eps = to_decimal(doji_body_eps)
-    min_r = to_decimal(min_ratio)
 
     if body <= eps:
-        min_w = to_decimal(doji_min_wick) if doji_min_wick is not None else Decimal("0")
-        min_sh = to_decimal(doji_min_wick_share) if doji_min_wick_share is not None else Decimal("0.5")
         wick_share = (wick / bar.range) if bar.range > 0 else Decimal("0")
         ok = wick >= min_w and wick > 0 and wick_share >= min_sh
         return {
@@ -67,14 +86,14 @@ def evaluate_shadow_delta(bar: Bar, side: str, sd_req: dict) -> dict:
         }
 
     ratio = wick / body
-    ok = ratio >= min_r
+    ok = ratio >= min_ratio
     return {
         "status": "PASS" if ok else "FAIL",
         "ratio": str(ratio.quantize(Decimal("0.01"))),
         "is_doji": False,
         "wick": str(wick),
         "body": str(body),
-        "detail": f"wick/body={ratio:.2f} (min {min_r})",
+        "detail": f"wick/body={ratio:.2f} (min {min_ratio})",
     }
 
 
@@ -85,6 +104,7 @@ def _check_sweep(
     min_ts_ms: int,
     sd_req: dict,
     rej_def: dict,
+    sweep_timeframe: str,
 ) -> dict:
     """Step 1: Verify BSL sweep (SHORT) or SSL sweep (LONG) + rejection/Shadow Delta on finalized bars.
 
@@ -94,7 +114,43 @@ def _check_sweep(
       - shadow_delta (directional wick >= min_ratio * body)
     """
     require_close_back = bool(rej_def.get("require_close_back", True))
-    sd_tf_check = sd_req.get("timeframe")
+    sd_tf_check = sd_req.get("timeframe") if isinstance(sd_req, dict) else None
+    sd_config_error = _shadow_delta_config_error(sd_req)
+    if sd_config_error:
+        return {
+            "status": "CONFLICT_UNRESOLVED", "confirmed": False,
+            "wick_penetration_confirmed": False, "wick_penetration_bar_id": None,
+            "rejection_close_back_confirmed": False, "rejection_bar_id": None,
+            "sweep_idx": None, "sweep_bar": None, "sweep_level": None,
+            "sweep_extreme": None, "sweep_ts_ms": None,
+            "shadow_delta": {"status": "CONFLICT_UNRESOLVED", "detail": sd_config_error},
+            "detail": sd_config_error,
+        }
+    if sd_req.get("required", True) and sd_tf_check != sweep_timeframe:
+        detail = (
+            f"C08_SHADOW_DELTA_TIMEFRAME: declared timeframe {sd_tf_check!r} must match "
+            f"sweep_timeframe {sweep_timeframe!r}; cross-timeframe shadow-delta validation is unsupported"
+        )
+        return {
+            "status": "CONFLICT_UNRESOLVED", "confirmed": False,
+            "wick_penetration_confirmed": False, "wick_penetration_bar_id": None,
+            "rejection_close_back_confirmed": False, "rejection_bar_id": None,
+            "sweep_idx": None, "sweep_bar": None, "sweep_level": None,
+            "sweep_extreme": None, "sweep_ts_ms": None,
+            "shadow_delta": {"status": "CONFLICT_UNRESOLVED", "detail": detail},
+            "detail": detail,
+        }
+    if sd_req.get("required", True) and any(b.tf != sd_tf_check for b in bars):
+        detail = f"C08_SHADOW_DELTA_TIMEFRAME: sweep bars do not match declared timeframe {sd_tf_check!r}"
+        return {
+            "status": "CONFLICT_UNRESOLVED", "confirmed": False,
+            "wick_penetration_confirmed": False, "wick_penetration_bar_id": None,
+            "rejection_close_back_confirmed": False, "rejection_bar_id": None,
+            "sweep_idx": None, "sweep_bar": None, "sweep_level": None,
+            "sweep_extreme": None, "sweep_ts_ms": None,
+            "shadow_delta": {"status": "CONFLICT_UNRESOLVED", "detail": detail},
+            "detail": detail,
+        }
     saw_wick_only: tuple[Bar, Decimal] | None = None
     saw_close_back: tuple[Bar, Decimal, dict] | None = None
     for idx, b in enumerate(bars):
@@ -201,6 +257,90 @@ def _check_sweep(
 
 
 BODY_REQUIRED_MODELS = (1, 6, 7, 8)  # User Decision 2: master-skill BODY FVG rule overrides contract WICK!
+_C03_MSS_POLICIES = {
+    "M1_OR_M5": ({"M1", "M5"}, "ANY_OF"),
+    "M1_AND_M5": ({"M1", "M5"}, "ALL_OF"),
+    "M1_ONLY": ({"M1"}, "ANY_OF"),
+    "M5_ONLY": ({"M5"}, "ANY_OF"),
+    "M5_OR_M15": ({"M5", "M15"}, "ANY_OF"),
+}
+
+
+def _effective_mss_timeframe_policy(timeframes: list[str], operator: str, resolution: str | None) -> tuple[str | None, str | None]:
+    """Apply an explicit C03 resolution and reject disagreement with the contract's timeframe fields."""
+    if not timeframes or len(set(timeframes)) != len(timeframes):
+        return None, "C03_MSS_TIMEFRAME_OP: mss_timeframes must be a non-empty unique list"
+    if resolution is None:
+        if operator == "UNRESOLVED":
+            return None, "C03_MSS_TIMEFRAME_OP unresolved: specify an operator or explicit conflict resolution"
+        if operator not in ("ANY_OF", "ALL_OF"):
+            return None, f"C03_MSS_TIMEFRAME_OP unsupported operator: {operator!r}"
+        return operator, None
+    policy = _C03_MSS_POLICIES.get(resolution)
+    if policy is None:
+        return None, f"C03_MSS_TIMEFRAME_OP unsupported resolution: {resolution}"
+    expected_tfs, expected_operator = policy
+    if len(timeframes) != len(expected_tfs) or set(timeframes) != expected_tfs:
+        return None, (
+            f"C03_MSS_TIMEFRAME_OP {resolution} requires mss_timeframes={sorted(expected_tfs)}, "
+            f"got {timeframes}"
+        )
+    if operator not in ("UNRESOLVED", expected_operator):
+        return None, f"C03_MSS_TIMEFRAME_OP {resolution} conflicts with mss_timeframe_operator={operator}"
+    return expected_operator, None
+
+
+def _mss_reference_config(mss_rule: dict) -> tuple[str | None, int, Decimal | None, str | None]:
+    """Resolve only reference modes actually implemented; never substitute the implicit pivot_k=2 default."""
+    if not isinstance(mss_rule, dict):
+        return "C06_MSS_SWING_DEFINITION: mss_reference_rule must be an object", 2, None, None
+    mode = mss_rule.get("swing_mode")
+    raw_k = mss_rule.get("pivot_k", 2)
+    if not isinstance(raw_k, int) or isinstance(raw_k, bool) or raw_k < 1:
+        return "C06_MSS_SWING_DEFINITION: pivot_k must be a positive explicit integer", 2, None, None
+    if mode == "EXPLICIT_LEVEL":
+        if mss_rule.get("explicit_level") is None:
+            return "C06_MSS_SWING_DEFINITION: EXPLICIT_LEVEL requires explicit_level", raw_k, None, None
+        try:
+            level = to_decimal(mss_rule["explicit_level"])
+        except ValueError as exc:
+            return f"C06_MSS_SWING_DEFINITION: invalid explicit_level: {exc}", raw_k, None, None
+        if level <= 0:
+            return "C06_MSS_SWING_DEFINITION: explicit_level must be > 0", raw_k, None, None
+        raw_id = mss_rule.get("explicit_swing_id", "EXPLICIT_CONTRACT_SWING")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return "C06_MSS_SWING_DEFINITION: explicit_swing_id must be a non-empty string", raw_k, None, None
+        return None, raw_k, level, raw_id.strip()
+    if mode == "APPROACH_EXTREME_SWING":
+        if "pivot_k" not in mss_rule:
+            return "C06_MSS_SWING_DEFINITION: APPROACH_EXTREME_SWING requires explicit pivot_k", 2, None, None
+        if mss_rule.get("explicit_level") is not None:
+            return "C06_MSS_SWING_DEFINITION: APPROACH_EXTREME_SWING cannot also set explicit_level", raw_k, None, None
+        return None, raw_k, None, None
+    return f"C06_MSS_SWING_DEFINITION: unsupported or missing swing_mode {mode!r}", raw_k, None, None
+
+
+def _displacement_config_error(disp_def: dict) -> str | None:
+    """C05 requires every quantitative displacement/FVG parameter to be explicitly supplied."""
+    if not isinstance(disp_def, dict):
+        return "C05_DISPLACEMENT_DEFINITION: displacement_definition must be an object"
+    required_keys = ("atr_period", "min_atr_multiple", "min_body_ratio", "require_fvg", "min_fvg_size")
+    missing = [key for key in required_keys if key not in disp_def or disp_def.get(key) is None]
+    if missing:
+        return "C05_DISPLACEMENT_DEFINITION: explicit parameters required: " + ", ".join(missing)
+    if not isinstance(disp_def["atr_period"], int) or isinstance(disp_def["atr_period"], bool) or disp_def["atr_period"] < 1:
+        return "C05_DISPLACEMENT_DEFINITION: atr_period must be a positive integer"
+    if not isinstance(disp_def["require_fvg"], bool):
+        return "C05_DISPLACEMENT_DEFINITION: require_fvg must be an explicit boolean"
+    try:
+        min_atr_multiple = to_decimal(disp_def["min_atr_multiple"])
+        min_body_ratio = to_decimal(disp_def["min_body_ratio"])
+        min_fvg = to_decimal(disp_def["min_fvg_size"])
+    except ValueError as exc:
+        return f"C05_DISPLACEMENT_DEFINITION: invalid numeric parameter: {exc}"
+    if min_atr_multiple <= 0 or not Decimal("0") <= min_body_ratio <= Decimal("1") or min_fvg < 0:
+        return "C05_DISPLACEMENT_DEFINITION: min_atr_multiple must be >0, min_body_ratio in 0..1, min_fvg_size >=0"
+    return None
 
 
 def _check_displacement(
@@ -217,17 +357,14 @@ def _check_displacement(
     User Decision 2: Models #1, #6, #7, #8 mandate BODY FVG boundaries; a contract 'WICK' config
     MUST NOT silently override them!
     """
-    required_keys = ("atr_period", "min_atr_multiple", "min_body_ratio")
-    if any(disp_def.get(k) is None for k in required_keys):
+    config_error = _displacement_config_error(disp_def)
+    if config_error:
         return {
-            "status": "CONFLICT_UNRESOLVED",
-            "confirmed": False,
-            "evidence": None,
-            "displacement_ts_ms": None,
-            "fvg_created": None,
-            "detail": "C05_DISPLACEMENT_DEFINITION: atr_period, min_atr_multiple, min_body_ratio must be explicit",
+            "status": "CONFLICT_UNRESOLVED", "confirmed": False, "evidence": None,
+            "displacement_ts_ms": None, "fvg_created": None, "detail": config_error,
         }
-    require_fvg = bool(disp_def.get("require_fvg", True))
+    min_fvg = to_decimal(disp_def["min_fvg_size"])
+    require_fvg = disp_def["require_fvg"]
     contract_fvg_mode = disp_def.get("fvg_boundary_mode")
     fvg_mode = contract_fvg_mode
     wick_override_blocked = False
@@ -244,7 +381,6 @@ def _check_displacement(
             "fvg_created": None,
             "detail": "C07_FVG_BOUNDARY_BODY_VS_WICK: displacement_definition.fvg_boundary_mode must be 'WICK' or 'BODY'",
         }
-    min_fvg = to_decimal(disp_def.get("min_fvg_size", "0"))
     want_dir = "BEARISH" if side == "SHORT" else "BULLISH"
     want_fvg_side = "BEAR" if side == "SHORT" else "BULL"
 
@@ -323,7 +459,7 @@ def evaluate_collection(
     sweep_levels = [to_decimal(x) for x in col["required_sweep_levels"]]
     sweep_res = _check_sweep(
         sweep_bars, side, sweep_levels, ident["created_at_ms"],
-        col["shadow_delta_requirement"], col["rejection_definition"],
+        col["shadow_delta_requirement"], col["rejection_definition"], sweep_tf,
     )
 
     # Track max favorable sweep extreme across bars after sweep confirmation for SL checks
@@ -359,21 +495,26 @@ def evaluate_collection(
     mss_tfs = list(col["mss_timeframes"])
     mss_rule = col["mss_reference_rule"]
     c03_res = resolve_conflict(resolutions, "C03_MSS_TIMEFRAME_OP")
-    c06_res = resolve_conflict(resolutions, "C06_MSS_SWING_DEFINITION")
+    mss_op, c03_error = _effective_mss_timeframe_policy(mss_tfs, mss_op, c03_res)
+    c06_error, pivot_k, explicit_lvl, explicit_id = _mss_reference_config(mss_rule)
+    c14_res = resolve_conflict(resolutions, "C14_MODULE_03_VS_05_ORDER")
+    c14_error = None if c14_res == "NON_CIRCULAR_SHIFT_COMPLETES_COLLECTION_THEN_VALIDATES_DELIVERY" else (
+        "C14_MODULE_03_VS_05_ORDER unresolved: explicit Sweep -> Displacement -> post-sweep Shift policy required"
+    )
 
     shift_by_tf: dict[str, dict] = {}
-    if mss_op == "UNRESOLVED" and c03_res is None:
+    if c03_error:
         shift_status = "CONFLICT_UNRESOLVED"
         shift_confirmed = False
         shift_ts = None
         winning_break = None
-        shift_detail = "C03_MSS_TIMEFRAME_OP unresolved: specify AND/OR across M1/M5 MSS timeframes"
-    elif "pivot_k" not in mss_rule and mss_rule.get("swing_mode") != "EXPLICIT_LEVEL" and c06_res is None:
+        shift_detail = c03_error
+    elif c06_error:
         shift_status = "CONFLICT_UNRESOLVED"
         shift_confirmed = False
         shift_ts = None
         winning_break = None
-        shift_detail = "C06_MSS_SWING_DEFINITION unresolved: explicit pivot_k or EXPLICIT_LEVEL required"
+        shift_detail = c06_error
     elif type4_trap_active:
         shift_status = "FAIL"
         shift_confirmed = False
@@ -389,13 +530,8 @@ def evaluate_collection(
     else:
         z_lo = to_decimal(lv["real_zone_low"])
         z_hi = to_decimal(lv["real_zone_high"])
-        pivot_k = int(mss_rule.get("pivot_k", 2))
-        explicit_lvl = to_decimal(mss_rule["explicit_level"]) if mss_rule.get("explicit_level") is not None else None
-        explicit_id = str(mss_rule.get("explicit_swing_id", "EXPLICIT_CONTRACT_SWING")) if explicit_lvl is not None else None
-        disp_def = col["displacement_definition"] if all(
-            col["displacement_definition"].get(k) is not None
-            for k in ("atr_period", "min_atr_multiple", "min_body_ratio")
-        ) else None
+        raw_disp_def = col["displacement_definition"]
+        disp_def = raw_disp_def if _displacement_config_error(raw_disp_def) is None else None
         req_disp = bool(col["structure_shift_definition"].get("require_displacement", True))
 
         tf_hits = []
@@ -455,8 +591,10 @@ def evaluate_collection(
     ))
     order_ok = True
     if steps_met == 3:
-        if not (sweep_res["sweep_ts_ms"] <= disp_res["displacement_ts_ms"]
-                and sweep_res["sweep_ts_ms"] <= shift_ts):
+        order_ok = sweep_res["sweep_ts_ms"] <= disp_res["displacement_ts_ms"] <= shift_ts
+        if mss_op == "ALL_OF" and not all(
+            hit.confirmation_timestamp >= disp_res["displacement_ts_ms"] for hit in tf_hits
+        ):
             order_ok = False
 
     # Grade classification (A/B/C/D)
@@ -468,11 +606,14 @@ def evaluate_collection(
     else:
         grade = "D"
 
-    any_conflict = any(s == "CONFLICT_UNRESOLVED" for s in (sweep_res["status"], disp_res["status"], shift_status))
+    any_conflict = c14_error is not None or any(
+        s == "CONFLICT_UNRESOLVED" for s in (sweep_res["status"], disp_res["status"], shift_status)
+    )
     if any_conflict:
         overall = "CONFLICT_UNRESOLVED"
         authorized = False
-        reason = next(
+        policy_errors = [c03_error, c06_error, c14_error]
+        reason = next((detail for detail in policy_errors if detail), None) or next(
             d for s, d in (
                 (sweep_res["status"], sweep_res["detail"]),
                 (disp_res["status"], disp_res["detail"]),
@@ -515,6 +656,20 @@ def evaluate_collection(
         "grade": grade,
         "steps_met": steps_met,
         "order_ok": order_ok,
+        "order_policy": {
+            "conflict_id": "C14_MODULE_03_VS_05_ORDER",
+            "resolution": c14_res,
+            "status": "CONFLICT_UNRESOLVED" if c14_error else (
+                "FAIL" if steps_met == 3 and not order_ok else ("PENDING" if steps_met < 3 else "PASS")
+            ),
+            "detail": c14_error or (
+                "awaiting required Sweep -> Displacement -> post-sweep Shift sequence"
+                if steps_met < 3 else (
+                    "observed order violates Sweep -> Displacement -> post-sweep Shift"
+                    if not order_ok else "required order confirmed: Sweep -> Displacement -> post-sweep Shift"
+                )
+            ),
+        },
         "reason": reason,
         "collection_ts_ms": collection_ts,
         "sweep_extreme": str(sweep_extreme) if sweep_extreme is not None else None,
