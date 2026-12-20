@@ -40,6 +40,13 @@ class ZFConfig:
     max_clock_skew_ms: int = 5_000       # 5s allowed future timestamp tolerance
     shadow_compare_legacy_05r: bool = True  # record shadow comparison in DB only; NEVER triggers alerts
     allow_legacy_watch_enter_now: bool = False  # ALWAYS False in production; legacy payloads cannot emit ENTER NOW
+    daily_loss_cooldown_enabled: bool = True    # Server-controlled risk policy (separate from strategy logic)
+    daily_loss_cooldown_after: int = 2          # Existing policy default preserved unless operator changes
+    paper_dev_profile: str = ""                 # Optional provisional PAPER-only profile (e.g. "paper_c01_c14"); IGNORED in live!
+    require_news_calendar: bool = True          # Missing/stale news calendar != PASS
+    require_spread_baseline: bool = False       # Optional strict gate when baseline <30 samples (still logs BASELINE_PENDING)
+    spread_anomaly_multiple: float = 4.0        # Relative spread spike veto (>=4x median)
+    event_queue_maxsize: int = 1024             # OrderedEventQueue capacity (overflow fails closed!)
 
 
 def load_config(data_dir: Path | None = None) -> ZFConfig:
@@ -56,4 +63,11 @@ def load_config(data_dir: Path | None = None) -> ZFConfig:
         max_clock_skew_ms=_int("ZF_V6_MAX_CLOCK_SKEW_MS", 5_000, 0, 60_000),
         shadow_compare_legacy_05r=_bool("ZF_V6_SHADOW_LEGACY_COMPARE", True),
         allow_legacy_watch_enter_now=False,  # Hard policy: legacy watch scenarios never emit REAL CONFIRMATION
+        daily_loss_cooldown_enabled=_bool("ZF_V6_DAILY_LOSS_COOLDOWN_ENABLED", True),
+        daily_loss_cooldown_after=_int("ZF_V6_DAILY_LOSS_COOLDOWN_AFTER", 2, 1, 20),
+        paper_dev_profile=_env("ZF_V6_PAPER_DEV_PROFILE", ""),
+        require_news_calendar=_bool("ZF_V6_REQUIRE_NEWS_CALENDAR", True),
+        require_spread_baseline=_bool("ZF_V6_REQUIRE_SPREAD_BASELINE", False),
+        spread_anomaly_multiple=float(_env("ZF_V6_SPREAD_ANOMALY_MULT", "4.0") or "4.0"),
+        event_queue_maxsize=_int("ZF_V6_EVENT_QUEUE_MAXSIZE", 1024, 16, 65536),
     )

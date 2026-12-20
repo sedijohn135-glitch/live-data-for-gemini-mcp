@@ -121,16 +121,41 @@ def evaluate_risk_and_rr(
                 sl_issues.append(f"XAUUSD SL {sl_pips:.1f} pips > 20 pips requires explicit sl_override_reason")
                 sl_ok = False
 
-    # Check C01: minimum RR conflict (1:3 vs 1:2)
+    # Check C01: minimum RR conflict (1:3 vs 1:2) + provisional dual-target evaluation
     c01 = resolve_conflict(resolutions, "C01_MIN_RR")
     min_rr_raw = fg.get("minimum_rr")
     rr_target_key = fg.get("minimum_rr_target", "UNRESOLVED")
     rr_target_map = {"TP1": rr_tp1, "TP2": rr_tp2, "TP3": rr_tp3, "DOL": rr_dol}
     rr_measured = rr_target_map.get(rr_target_key)
+    dual_cfg = fg.get("dual_target_rr")
+    dual_eval = {
+        "tp1_rr": str(rr_tp1.quantize(Decimal("0.01"))),
+        "dol_rr": str(rr_dol.quantize(Decimal("0.01"))),
+        "tp1_min_2_ok": rr_tp1 >= Decimal("2.0"),
+        "dol_min_3_ok": rr_dol >= Decimal("3.0"),
+        "pure_07a_tp1_3_ok": rr_tp1 >= Decimal("3.0"),
+        "pure_07d_tp1_2_ok": rr_tp1 >= Decimal("2.0"),
+    }
 
-    if c01 is None or min_rr_raw is None or rr_target_key == "UNRESOLVED":
+    if c01 is None:
         rr_status = "CONFLICT_UNRESOLVED"
-        rr_reason = "C01_MIN_RR unresolved: specify 1:3 vs 1:2 and target (TP1/TP2/DOL)"
+        rr_reason = "C01_MIN_RR unresolved: specify 1:3 vs 1:2 vs DUAL_TP1_2_DOL_3 and target (TP1/TP2/DOL)"
+    elif c01 == "DUAL_TP1_2_DOL_3":
+        tp1_min = Decimal(str((dual_cfg or {}).get("tp1_min_rr", "2.0")))
+        dol_min = Decimal(str((dual_cfg or {}).get("dol_min_rr", "3.0")))
+        ok_tp1 = rr_tp1 >= tp1_min
+        ok_dol = rr_dol >= dol_min
+        if ok_tp1 and ok_dol:
+            rr_status = "PASS"
+            rr_reason = f"dual-target RR PASS: TP1={fmt_ratio(rr_tp1)}>={fmt_ratio(tp1_min)} AND DOL={fmt_ratio(rr_dol)}>={fmt_ratio(dol_min)}"
+        else:
+            rr_status = "FAIL"
+            rr_reason = f"dual-target RR FAIL: TP1={fmt_ratio(rr_tp1)} (min {fmt_ratio(tp1_min)}), DOL={fmt_ratio(rr_dol)} (min {fmt_ratio(dol_min)})"
+        rr_measured = rr_tp1
+        rr_target_key = "TP1+DOL"
+    elif min_rr_raw is None or rr_target_key == "UNRESOLVED":
+        rr_status = "CONFLICT_UNRESOLVED"
+        rr_reason = "C01_MIN_RR unresolved: specify minimum_rr and minimum_rr_target (TP1/TP2/DOL)"
     elif rr_measured is None:
         rr_status = "FAIL"
         rr_reason = f"minimum_rr_target={rr_target_key} is missing on this setup"
@@ -174,7 +199,9 @@ def evaluate_risk_and_rr(
         "tp3": fmt_price(tp3, spec.digits) if tp3 is not None else None,
         "live_rr_tp1": str(rr_tp1.quantize(Decimal("0.01"))),
         "live_rr_tp2": str(rr_tp2.quantize(Decimal("0.01"))) if rr_tp2 is not None else None,
+        "live_rr_tp3": str(rr_tp3.quantize(Decimal("0.01"))) if rr_tp3 is not None else None,
         "live_rr_dol": str(rr_dol.quantize(Decimal("0.01"))),
+        "dual_target_comparison": dual_eval,
         "live_rr_target": str(rr_measured.quantize(Decimal("0.01"))) if rr_measured is not None else None,
         "live_rr_target_label": rr_target_key,
         "live_rr_formatted": fmt_ratio(rr_measured if rr_measured is not None else rr_tp1),

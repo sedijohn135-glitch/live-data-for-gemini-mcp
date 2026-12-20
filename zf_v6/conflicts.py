@@ -28,7 +28,7 @@ STRATEGY_CONFLICTS: dict[str, StrategyConflict] = {
             "Module 07.D and ADDITIONS 3 Rule 5 specify minimum RR 1:2 (and do not consistently "
             "specify whether TP1, TP2, or final DOL is the target)."
         ),
-        allowed_resolutions=("MIN_3_TO_1_LOWEST_TARGET", "MIN_2_TO_1_TP2_OR_DOL", "MIN_2_TO_1_TP1", "MIN_3_TO_1_DOL"),
+        allowed_resolutions=("MIN_3_TO_1_LOWEST_TARGET", "MIN_2_TO_1_TP2_OR_DOL", "MIN_2_TO_1_TP1", "MIN_3_TO_1_DOL", "DUAL_TP1_2_DOL_3"),
         proposed_resolution=(
             "Require explicit `minimum_rr` and `minimum_rr_target` per contract; default recommendation "
             "is 1:2 minimum on TP2/DOL for ADDITIONS 3 Rule 5 parity, or 1:3 if enforcing pure 07.A."
@@ -146,7 +146,7 @@ STRATEGY_CONFLICTS: dict[str, StrategyConflict] = {
             "Format A requires 'Trap Score: [7-9/9]' and Fallback Hierarchy uses 5-6/9 vs 7-9/9, "
             "but SKILL.md never defines the 9 scoring criteria."
         ),
-        allowed_resolutions=("USE_GEMINI_PROVIDED_SCORE_WITH_EVIDENCE", "DEACTIVATE_NUMERIC_TRAP_SCORE_GATE"),
+        allowed_resolutions=("USE_GEMINI_PROVIDED_SCORE_WITH_EVIDENCE", "DEACTIVATE_NUMERIC_TRAP_SCORE_GATE", "PROPOSED_9_COMPONENT_PAPER_ONLY"),
         proposed_resolution=(
             "Do NOT invent a 9-point formula. Either accept Gemini's reported score with structured observable "
             "completion checks, or deactivate numeric 7/9 gating in favor of required_trap_completion."
@@ -211,6 +211,32 @@ STRATEGY_CONFLICTS: dict[str, StrategyConflict] = {
 }
 
 
+# Provisional PAPER-ONLY development profile for testing C01-C14.
+# NEVER active in production (`live`) mode — unapproved conflicts stay FAIL-CLOSED in live!
+PAPER_ONLY_DEV_PROFILE: dict[str, dict] = {
+    "C01_MIN_RR": {
+        "resolution": "DUAL_TARGET_TP1_2_DOL_3",
+        "paper_only": True,
+        "tp1_min_rr": "2.0",
+        "dol_min_rr": "3.0",
+        "note": "Provisional dual-target comparison vs pure 07.A (3:1 lowest) and 07.D (2:1).",
+    },
+    "C02_SINGLE_VS_MULTI_MODEL": {"resolution": "STRICT_SINGLE_PRIMARY_MODEL", "paper_only": True},
+    "C03_MSS_TIMEFRAME_OP": {"resolution": "EXPLICIT_PER_CONTRACT_M1_M5", "paper_only": True},
+    "C04_INVALIDATION_TIMEFRAME_OP": {"resolution": "ANY_OF_LISTED_TFS", "paper_only": True},
+    "C05_DISPLACEMENT_DEFINITION": {"resolution": "CONTRACT_EXPLICIT_PARAMS", "paper_only": True},
+    "C06_MSS_SWING_DEFINITION": {"resolution": "CONTRACT_EXPLICIT_SWING_RULE", "paper_only": True},
+    "C07_FVG_BOUNDARY_BODY_VS_WICK": {"resolution": "EXPLICIT_FAR_BOUNDARY_BODY_CLOSE", "paper_only": True},
+    "C08_SHADOW_DELTA_TIMEFRAME": {"resolution": "CONTRACT_EXPLICIT_SHADOW_DELTA", "paper_only": True},
+    "C09_CONVICTION_B_HTF_ALIGNMENT": {"resolution": "REQUIRE_HTF_ALIGNMENT_FOR_B", "paper_only": True},
+    "C10_TRAP_SCORE_FORMULA": {"resolution": "PROPOSED_9_COMPONENT_RUBRIC_PAPER_ONLY", "paper_only": True},
+    "C11_SL_BEYOND_PDA_VS_SWEEP": {"resolution": "BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD", "paper_only": True},
+    "C12_KILL_ZONE_WINDOWS": {"resolution": "EXPLICIT_CONTRACT_ALLOWED_KILL_ZONES", "paper_only": True},
+    "C13_XAUUSD_PIP_SIZE": {"resolution": "BROKER_PIP_POSITION", "paper_only": True},
+    "C14_MODULE_03_VS_05_ORDER": {"resolution": "NON_CIRCULAR_SHIFT_COMPLETES_COLLECTION_THEN_VALIDATES_DELIVERY", "paper_only": True},
+}
+
+
 def resolve_conflict(contract_resolutions: dict | None, conflict_id: str) -> str | None:
     """Return the explicitly approved resolution string for `conflict_id`, or None (fail-closed)."""
     if not isinstance(contract_resolutions, dict):
@@ -236,6 +262,7 @@ def conflict_report() -> list[dict]:
             "proposed_resolution": c.proposed_resolution,
             "severity": c.severity,
             "status": "UNRESOLVED",
+            "paper_dev_assumption": PAPER_ONLY_DEV_PROFILE.get(c.conflict_id),
         }
         for c in STRATEGY_CONFLICTS.values()
     ]

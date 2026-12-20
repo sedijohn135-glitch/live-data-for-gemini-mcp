@@ -21,10 +21,11 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from . import CONTRACT_VERSION, LEGACY_CONTRACT_VERSION, STRATEGY_VERSION
+from . import CONTRACT_VERSION, DEPRECATED_CONTRACT_VERSIONS, LEGACY_CONTRACT_VERSION, STRATEGY_VERSION
 from .conditions import validate_condition
 from .conflicts import STRATEGY_CONFLICTS
 from .decimal_utils import SymbolSpec, fmt_price, validate_tick_price
+from .models import ENTRY_MODEL_REGISTRY
 
 REQUIRED_SECTIONS = (
     "identity",
@@ -64,7 +65,7 @@ TRAP_TYPES = (
 TRAP_PHASES = ("ENGINEERING", "ACTIVE", "COMPLETE")
 OBJECTIVE_LOCK_STATUSES = ("LOCKED", "UNLOCKED")
 BIAS_VALUES = ("BULLISH", "BEARISH", "NEUTRAL", "UNCLEAR", "UNKNOWN")
-INVAL_OPS = ("ANY_OF", "ALL_OF", "UNRESOLVED")
+INVAL_OPS = ("ANY_OF", "ALL_OF", "M5_ONLY", "M15_ONLY", "UNRESOLVED")
 MSS_OPS = ("ANY_OF", "ALL_OF", "UNRESOLVED")
 VALID_TFS = ("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1")
 PDA_TYPES = (
@@ -194,7 +195,16 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
     strategy_version = _req(ident, "strategy_version", "identity")
     if strategy_version != STRATEGY_VERSION:
         raise ValueError(f"identity.strategy_version must be {STRATEGY_VERSION!r}, got {strategy_version!r}")
-    contract_version = str(ident.get("contract_version", CONTRACT_VERSION))
+    contract_version = str(ident.get("contract_version", ""))
+    if contract_version in DEPRECATED_CONTRACT_VERSIONS:
+        raise ValueError(
+            f"identity.contract_version {contract_version!r} is DEPRECATED and incompatible: "
+            "v6.0 used misnumbered model IDs. Remap to canonical SKILL.md §07.B IDs and submit contract_version='6.1'."
+        )
+    if not contract_version:
+        raise ValueError(
+            f"identity.contract_version is required (must be {CONTRACT_VERSION!r} with canonical SKILL.md §07.B model IDs)."
+        )
     if contract_version != CONTRACT_VERSION:
         raise ValueError(f"identity.contract_version must be {CONTRACT_VERSION!r}, got {contract_version!r}")
     symbol = str(_req(ident, "symbol", "identity")).strip().upper().replace("/", "")
@@ -279,6 +289,35 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
     h1_bias = _req_enum(ilos, "h1_bias", BIAS_VALUES, "ilos_context")
     rel_htf = _req_condition(ilos, "relevant_htf_conditions", "ilos_context")
     thesis_inv = _req_condition(ilos, "thesis_invalidation_conditions", "ilos_context")
+    # Optional explicit Scenario B / transition support (original locked objective vs scenario objective)
+    orig_prim_obj = ilos.get("original_primary_objective")
+    orig_prim_norm = None
+    if orig_prim_obj is not None:
+        if not isinstance(orig_prim_obj, dict):
+            raise ValueError("ilos_context.original_primary_objective must be object or null")
+        op_lvl = validate_tick_price(_req(orig_prim_obj, "level", "ilos_context.original_primary_objective"),
+                                     spec, "ilos_context.original_primary_objective.level")
+        _req_enum(orig_prim_obj, "side", ("BSL", "SSL"), "ilos_context.original_primary_objective")
+        orig_prim_norm = {**orig_prim_obj, "level": fmt_price(op_lvl, spec.digits)}
+    scen_obj = ilos.get("scenario_objective")
+    scen_norm = None
+    if scen_obj is not None:
+        if not isinstance(scen_obj, dict):
+            raise ValueError("ilos_context.scenario_objective must be object or null")
+        so_lvl = validate_tick_price(_req(scen_obj, "level", "ilos_context.scenario_objective"),
+                                     spec, "ilos_context.scenario_objective.level")
+        _req_enum(scen_obj, "side", ("BSL", "SSL"), "ilos_context.scenario_objective")
+        scen_norm = {**scen_obj, "level": fmt_price(so_lvl, spec.digits)}
+    obj_col_req = ilos.get("objective_collection_required")
+    obj_col_norm = None
+    if obj_col_req is not None:
+        if not isinstance(obj_col_req, dict):
+            raise ValueError("ilos_context.objective_collection_required must be object or null")
+        oc_lvl = validate_tick_price(_req(obj_col_req, "level", "ilos_context.objective_collection_required"),
+                                     spec, "ilos_context.objective_collection_required.level")
+        _req_enum(obj_col_req, "side", ("BSL", "SSL"), "ilos_context.objective_collection_required")
+        obj_col_norm = {**obj_col_req, "level": fmt_price(oc_lvl, spec.digits)}
+    obj_transition_cond = _opt_condition(ilos, "objective_transition_conditions", "ilos_context")
 
     # --- 4. TRAP CONTEXT ---
     trap = raw["trap_context"]
@@ -342,6 +381,21 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
     pda_hi, pda_hi_s = _req_price(pda, "pda_high", spec, "pda_context")
     if pda_lo >= pda_hi:
         raise ValueError("pda_context: pda_low must be strictly < pda_high")
+    # Cross-check real_zone_low/high vs pda_low/high (prevents silent disagreement!)
+    nested_authorized = bool(pda.get("nested_subzone_authorized", False))
+    nested_reason = str(pda.get("nested_subzone_reason", "")).strip()
+    if pda_lo != zl or pda_hi != zh:
+        is_nested = (zl <= pda_lo and pda_hi <= zh)
+        if not is_nested:
+            raise ValueError(
+                f"pda_context [{pda_lo_s}, {pda_hi_s}] disagrees with original_levels real_zone "
+                f"[{zl_s}, {zh_s}] (outside real zone bounds)"
+            )
+        if not nested_authorized or not nested_reason:
+            raise ValueError(
+                f"pda_context [{pda_lo_s}, {pda_hi_s}] differs from real_zone [{zl_s}, {zh_s}]: "
+                "nested PDA subzones require nested_subzone_authorized=true and non-empty nested_subzone_reason"
+            )
     pda_rank = _req(pda, "pda_rank", "pda_context")
     if isinstance(pda_rank, bool) or pda_rank not in (1, 2, 3, 4):
         raise ValueError("pda_context.pda_rank must be 1, 2, 3, or 4")
@@ -418,7 +472,30 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
     mandatory_gates = _req_condition(fg, "mandatory_gates", "final_gates")
     forbidden_cond = _req_condition(fg, "forbidden_conditions", "final_gates")
 
-    # Optional conflict resolutions — strictly validated against STRATEGY_CONFLICTS
+    # Store optional initial collection snapshot metadata (never used as live confirmation!)
+    init_col_grade = col.get("initial_collection_grade")
+    init_col_steps = col.get("initial_collection_steps")
+    # Optional C01 dual-target config (paper testing: TP1 >= 2.0 AND DOL >= 3.0)
+    dual_target_cfg = fg.get("dual_target_rr")
+    norm_dual = None
+    if dual_target_cfg is not None:
+        if not isinstance(dual_target_cfg, dict):
+            raise ValueError("final_gates.dual_target_rr must be an object or null")
+        norm_dual = {
+            "tp1_min_rr": str(Decimal(str(dual_target_cfg.get("tp1_min_rr", "2.0")))),
+            "dol_min_rr": str(Decimal(str(dual_target_cfg.get("dol_min_rr", "3.0")))),
+        }
+    # Optional list of secondary context/confluence models (display/audit only; NEVER executed as primary!)
+    confluence_models = em.get("confluence_models", [])
+    if not isinstance(confluence_models, list) or not all(
+        isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= 22 for x in confluence_models
+    ):
+        raise ValueError("execution_model.confluence_models must be a list of integers 1..22")
+    if prim_model in confluence_models:
+        confluence_models = [m for m in confluence_models if m != prim_model]
+    # Validate model_id exists in canonical registry
+    if prim_model not in ENTRY_MODEL_REGISTRY:
+        raise ValueError(f"execution_model.primary_entry_model {prim_model} not in canonical registry 1..22")
     resolutions = raw.get("conflict_resolutions") or {}
     if not isinstance(resolutions, dict):
         raise ValueError("conflict_resolutions must be an object")
@@ -468,6 +545,10 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
         },
         "ilos_context": {
             "primary_liquidity_objective": {**prim_obj, "level": fmt_price(prim_level, spec.digits)},
+            "original_primary_objective": orig_prim_norm or {**prim_obj, "level": fmt_price(prim_level, spec.digits)},
+            "scenario_objective": scen_norm or {**dol_obj, "level": fmt_price(dol_lvl, spec.digits)},
+            "objective_collection_required": obj_col_norm,
+            "objective_transition_conditions": obj_transition_cond,
             "secondary_liquidity_objective": sec_norm,
             "current_dol": {**dol_obj, "level": fmt_price(dol_lvl, spec.digits)},
             "objective_lock_status": lock_status,
@@ -501,11 +582,15 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
             "mss_reference_rule": mss_ref_rule,
             "mss_timeframes": mss_tfs,
             "mss_timeframe_operator": mss_op,
+            "initial_collection_grade": init_col_grade,
+            "initial_collection_steps": init_col_steps,
         },
         "pda_context": {
             "pda_type": pda_type,
             "pda_low": pda_lo_s,
             "pda_high": pda_hi_s,
+            "nested_subzone_authorized": nested_authorized,
+            "nested_subzone_reason": nested_reason,
             "pda_rank": pda_rank,
             "pda_anchor": pda_anchor,
             "pda_validity_conditions": pda_validity,
@@ -517,6 +602,8 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
         },
         "execution_model": {
             "primary_entry_model": prim_model,
+            "primary_entry_model_name": ENTRY_MODEL_REGISTRY[prim_model].name,
+            "confluence_models": confluence_models,
             "model_parameters": model_params,
             "execution_method": exec_method,
             "entry_anchor_rule": entry_anchor_rule,
@@ -539,6 +626,7 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
             "conviction_required": conv_req,
             "minimum_rr": str(min_rr) if min_rr is not None else None,
             "minimum_rr_target": min_rr_target,
+            "dual_target_rr": norm_dual,
             "maximum_spread": fmt_price(max_spread_val, spec.digits),
             "re_evaluation_conditions": reeval_cond,
             "mandatory_gates": mandatory_gates,
@@ -627,6 +715,10 @@ def export_json_schema() -> dict:
                              "relevant_htf_conditions", "thesis_invalidation_conditions"],
                 "properties": {
                     "primary_liquidity_objective": {"type": "object", "required": ["level", "side"]},
+                    "original_primary_objective": {"type": ["object", "null"]},
+                    "scenario_objective": {"type": ["object", "null"]},
+                    "objective_collection_required": {"type": ["object", "null"]},
+                    "objective_transition_conditions": {"oneOf": [cond_ref, {"type": "null"}]},
                     "secondary_liquidity_objective": {"type": ["object", "null"]},
                     "current_dol": {"type": "object", "required": ["level", "side"]},
                     "objective_lock_status": {"enum": list(OBJECTIVE_LOCK_STATUSES)},
@@ -687,6 +779,8 @@ def export_json_schema() -> dict:
                     "pda_type": {"enum": list(PDA_TYPES)},
                     "pda_low": price_schema,
                     "pda_high": price_schema,
+                    "nested_subzone_authorized": {"type": "boolean"},
+                    "nested_subzone_reason": {"type": "string"},
                     "pda_rank": {"enum": [1, 2, 3, 4]},
                     "pda_anchor": {"type": "object"},
                     "pda_validity_conditions": cond_ref,
@@ -705,6 +799,7 @@ def export_json_schema() -> dict:
                              "authorized_execution_boundaries", "missed_entry_condition"],
                 "properties": {
                     "primary_entry_model": {"type": "integer", "minimum": 1, "maximum": 22},
+                    "confluence_models": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 22}},
                     "model_parameters": {"type": "object"},
                     "execution_method": {"enum": list(EXECUTION_METHODS)},
                     "entry_anchor_rule": {"type": "object"},
@@ -729,6 +824,7 @@ def export_json_schema() -> dict:
                     "conviction_required": {"type": "array", "minItems": 1, "items": {"enum": ["A", "B"]}},
                     "minimum_rr": {"type": ["string", "number", "null"]},
                     "minimum_rr_target": {"enum": ["TP1", "TP2", "TP3", "DOL", "UNRESOLVED"]},
+                    "dual_target_rr": {"type": ["object", "null"]},
                     "maximum_spread": price_schema,
                     "re_evaluation_conditions": cond_ref,
                     "mandatory_gates": cond_ref,

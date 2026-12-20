@@ -271,7 +271,10 @@ class CTrader:
                 "symbol": name.strip().upper().replace("/", ""),
                 "digits": digits,
                 "pip_position": int(pip_pos) if pip_pos is not None else max(0, digits - 1 if digits >= 3 else digits),
+                "pip_position_from_broker": pip_pos is not None,
                 "tick_size": str(tick_size) if tick_size is not None else f"{10 ** -digits:.{digits}f}",
+                "raw_tick_size": str(tick_size) if tick_size is not None else None,
+                "tick_size_verified": False,  # Live IC Markets SYMBOL_BY_ID unit check required before live cutover
                 "min_volume": str(int(min_vol) / 100) if min_vol is not None else "0.01",
                 "step_volume": str(int(step_vol) / 100) if step_vol is not None else "0.01",
             }
