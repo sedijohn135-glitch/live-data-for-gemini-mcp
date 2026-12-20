@@ -463,16 +463,31 @@ def run_unified_agents(
                 canon_ev = [f"trap_phase={shared['trap']['phase']}"]
                 override_reason = "Canonical trap.py + opposing FVG Type 4 check authoritative; raw status retained."
         elif key == "falseConfirm":
-            # NO blanket retracement exemption (Phase 5B.5)!
-            # Structural failure proofs ALWAYS block ALL models!
+            # Phase 5B.5 + 6A precision rule:
+            # - PUSH_ERASED, OPPOSITE_ENGULFING, and full FALSE_CONFIRMATION (3+ pts with major proof)
+            #   ALWAYS hard-block ALL models (no blanket retracement exemption!).
+            # - A SOLE BACK_INTO_ZONE (with neither PUSH_ERASED nor OPPOSITE_ENGULFING nor FALSE_CONFIRMATION)
+            #   on a legitimate retracement model whose explicit invalidation_level is intact is CAUTION,
+            #   NOT a hard block (so valid pullbacks into FVG/OTE/OB are never falsely choked!).
             fc_facts = rep.get("facts") or {}
             major = set(fc_facts.get("majorProofs") or [])
-            hard_hits = sorted(major & HARD_FALSE_CONFIRM_PROOFS)
-            if hard_hits or "FALSE_CONFIRMATION" in flags:
+            retracement_ok = (
+                bool(c["execution_model"].get("retracement_required"))
+                and not shared["invalidation"]["invalidated"]
+            )
+            always_block_hits = sorted(major & {"PUSH_ERASED", "OPPOSITE_ENGULFING"})
+            back_only = ("BACK_INTO_ZONE" in major and not always_block_hits and "FALSE_CONFIRMATION" not in flags)
+            if always_block_hits or "FALSE_CONFIRMATION" in flags or ("BACK_INTO_ZONE" in major and not retracement_ok):
                 eff_st = "BLOCK"
                 blocking_effect = "HARD_BLOCK"
-                safety_blocks.append(f"FALSE_CONFIRMATION_PROOF: {', '.join(hard_hits or flags)}")
+                block_items = always_block_hits or (["BACK_INTO_ZONE"] if "BACK_INTO_ZONE" in major else []) or flags
+                safety_blocks.append(f"FALSE_CONFIRMATION_PROOF: {', '.join(block_items)}")
                 critical_flags.append("FALSE_CONFIRMATION")
+            elif back_only and retracement_ok:
+                eff_st = "CAUTION"
+                blocking_effect = "NONE"
+                override_reason = "Sole BACK_INTO_ZONE on active retracement model with intact invalidation_level (Phase 6A)."
+                advisory_notes.append("RETRACEMENT_INSIDE_ZONE_NON_INVALIDATED: sole BACK_INTO_ZONE on retracement model")
             elif major:
                 eff_st = "CAUTION"
                 advisory_notes.append(f"FalseConfirm non-structural note: {', '.join(sorted(major))}")

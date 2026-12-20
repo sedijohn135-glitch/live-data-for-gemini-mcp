@@ -139,7 +139,7 @@ def watch_parts(root, cfg):
     return [f"WATCH · {i + 1}/{len(chunks)}\n{chunk}" for i, chunk in enumerate(chunks)]
 
 
-async def handle(update, chat_id, root, clear_v6, clear_v13, send):
+async def handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=None):
     if not authorized(update, chat_id):
         return
     text = update["message"]["text"].strip()
@@ -150,7 +150,26 @@ async def handle(update, chat_id, root, clear_v6, clear_v13, send):
     if cmd in ("/start", "/ndihme"):
         await send("Komandat private:\n/watch — watch-et aktive\n/setupet — lista e ID-ve\n/anulo V6 XAUUSD ose /anulo V13 XAUUSD — "
                    "ndalon watch-et e atij burimi dhe simboli\n/eksporto SETUP_ID — mesazhet e arkivuara.\n"
-                   "Anulimi nuk hap, ndryshon apo mbyll pozicione në MT5.")
+                   "Diagnostika read-only v6.1:\n"
+                   "/v6status · /v6agents · /v6models · /v6watch · /v6why BTCUSD · /v6latency · /v6feed · /v6shadow BTCUSD\n"
+                   "Anulimi nuk hap, ndryshon apo mbyll pozicione në MT5. Nuk ka komandë për aktivizim live.")
+    elif cmd == "/v6status":
+        await _send_diag(v6_diag, "status", None, send)
+    elif cmd == "/v6agents":
+        await _send_diag(v6_diag, "agents", None, send)
+    elif cmd == "/v6models":
+        await _send_diag(v6_diag, "models", None, send)
+    elif cmd == "/v6watch":
+        await _send_diag(v6_diag, "watch", None, send)
+    elif cmd == "/v6latency":
+        await _send_diag(v6_diag, "latency", None, send)
+    elif cmd == "/v6feed":
+        await _send_diag(v6_diag, "feed", None, send)
+    elif cmd in ("/v6why", "/v6shadow"):
+        if len(words) != 2 or not re.fullmatch(r"[A-Za-z0-9]{2,20}", words[1]):
+            await send(f"Përdor: {cmd} BTCUSD ose {cmd} XAUUSD")
+            return
+        await _send_diag(v6_diag, cmd[3:], words[1].upper(), send)
     elif cmd in ("/watch", "/ndjekja"):
         for part in watch_parts(root, settings()):
             if not await send(part):
@@ -178,6 +197,25 @@ async def handle(update, chat_id, root, clear_v6, clear_v13, send):
                 break
 
 
+async def _send_diag(v6_diag, key, arg, send):
+    """Send read-only diagnostic text chunked safely under Telegram's 4096-char limit."""
+    if not isinstance(v6_diag, dict) or key not in v6_diag:
+        await send(f"Diagnostika /v6{key} nuk është e konfiguruar.")
+        return
+    try:
+        fn = v6_diag[key]
+        out = fn(arg) if arg is not None else fn()
+    except Exception as exc:
+        log.warning("Telegram diagnostic /v6%s failed: %s", key, type(exc).__name__)
+        await send(f"Diagnostika /v6{key} dështoi: {type(exc).__name__}")
+        return
+    text = str(out or "Nuk ka të dhëna.")
+    chunks = [text[i:i + 3500] for i in range(0, len(text), 3500)] or ["Nuk ka të dhëna."]
+    for chunk in chunks:
+        if not await send(chunk):
+            break
+
+
 def fetch_updates(token, offset, timeout=20):
     body = json.dumps({"offset": offset, "timeout": timeout, "allowed_updates": ["message"]}).encode()
     req = urllib.request.Request(f"https://api.telegram.org/bot{token}/getUpdates", body,
@@ -189,7 +227,7 @@ def fetch_updates(token, offset, timeout=20):
     return payload["result"]
 
 
-async def poll(root, token_fn, chat_fn, save, clear_v6, clear_v13, send):
+async def poll(root, token_fn, chat_fn, save, clear_v6, clear_v13, send, v6_diag=None):
     """Single long poller; persist offsets and do not replay historical commands on first activation."""
     while True:
         token, chat_id = token_fn(), chat_fn()
@@ -206,7 +244,7 @@ async def poll(root, token_fn, chat_fn, save, clear_v6, clear_v13, send):
                 continue
             updates = await asyncio.to_thread(fetch_updates, token, offset)
             for update in updates:
-                await handle(update, chat_id, root, clear_v6, clear_v13, send)
+                await handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=v6_diag)
                 root["telegram_update_offset"] = update["update_id"] + 1
                 save()
         except Exception as exc:

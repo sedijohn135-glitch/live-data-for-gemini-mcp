@@ -1092,9 +1092,9 @@ def check_hooks():
     v6.register(root, "XAUUSD", 2, 3720.0, DEMO, now)
     try:
         confirmation.JOURNAL = SimpleNamespace(write=lambda event, **f: logged.append((event, f)))
-        # Default production Config MUST keep allow_legacy_v6=False (fail-closed)
-        assert Config().allow_legacy_v6 is False
-        confirmation.settings = lambda: Config(enabled=True, mode="live")
+        # Default Config matches LEGACY_COMPATIBILITY (PR #35 safe merge); allow_legacy_v6=False blocks legacy_v0!
+        assert Config().allow_legacy_v6 is True
+        confirmation.settings = lambda: Config(enabled=True, mode="live", allow_legacy_v6=False)
         blocked_txt = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
         assert "LEGACY_V0 NON-EXECUTABLE" in blocked_txt, blocked_txt
         # Historical hook verification explicitly opts into allow_legacy_v6=True

@@ -514,7 +514,7 @@ def test_19_edge_scenarios():
         db1.close()
         db2 = ZFDatabase(p)
         e2 = ZeroFloatEngine(db2, ZFConfig(mode="paper", live_enter_now_enabled=False))
-        assert e2.db.schema_version() == 4
+        assert e2.db.schema_version() == 5
         res_out = e2.evaluate_setup("RESTART-1", 1, tick=t_now, raw_bars_by_tf=bars, connected=True, now_ms=T0 + 15 * MIN_MS)
         assert res_out.engine_status == "EXECUTABLE_ALERTED"
         db2.close()
@@ -563,15 +563,24 @@ def test_btcusd_dynamic_sl_and_legacy_blocking():
     ev = v6.advance(sc, [(T0 + MIN_MS, 1999.0, 2004.0, 1998.5, 2003.5, 100)], [], 2003.5, T0 + 2 * MIN_MS, T0, T0 + 86_400_000)
     assert ev != "entered"
 
-    # confirmation.on_register blocks legacy_v0 by default (allow_legacy_v6=False)
+    # confirmation.on_register blocks legacy_v0 in UNIFIED_PAPER/UNIFIED_LIVE, and preserves PR #35 in LEGACY_COMPATIBILITY
     import os
     os.environ["CONFIRMATION_SYSTEM_ENABLED"] = "true"
     os.environ["CONFIRMATION_MODE"] = "simulation"
     os.environ.pop("CONFIRMATION_ALLOW_LEGACY_V6", None)
+    os.environ["OPERATING_MODE"] = "UNIFIED_PAPER"
     confirmation.config.settings.cache_clear()
-    txt = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], T0)
-    assert "LEGACY_V0 NON-EXECUTABLE" in txt
-    confirmation.config.settings.cache_clear()
+    try:
+        txt = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], T0)
+        assert "LEGACY_V0 NON-EXECUTABLE" in txt
+        os.environ["OPERATING_MODE"] = "LEGACY_COMPATIBILITY"
+        confirmation.config.settings.cache_clear()
+        txt_compat = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], T0)
+        assert "WAITING_FOR_ZONE_TOUCH" in txt_compat
+    finally:
+        for k in ("OPERATING_MODE", "CONFIRMATION_SYSTEM_ENABLED", "CONFIRMATION_MODE"):
+            os.environ.pop(k, None)
+        confirmation.config.settings.cache_clear()
     print("OK: BTCUSD dynamic SL contract & legacy_v0 hard block verified")
 
 

@@ -615,10 +615,14 @@ async def check_http():
             text = (await client.call_tool("clear_v13", {"symbol": "XAUUSD"})).content[0].text
             assert text == "XAUUSD: 1 V13 setup(s) cleared." and not main.state["v13"]["setups"], text
             main.state["v13"]["outbox"].clear()
+            # Default merge compatibility (OPERATING_MODE unset): preserves PR #35 confirmation pipeline!
+            os.environ.pop("OPERATING_MODE", None)
+            os.environ.pop("ZF_V6_MODE", None)
+            os.environ.pop("CONFIRMATION_ALLOW_LEGACY_V6", None)
             os.environ["CONFIRMATION_SYSTEM_ENABLED"] = "true"
-            os.environ["CONFIRMATION_ALLOW_LEGACY_V6"] = "true"
             main.confirmation.config.settings.cache_clear()
             try:
+                assert main.confirmation.settings().allow_legacy_v6 is True
                 await client.call_tool("watch_v6", {"symbol": "xauusd", **a})
                 reply = (await client.call_tool("watch_v13", zf)).content[0].text
                 assert "- V13 SELL: WAITING_FOR_ZONE_TOUCH" in reply and not main.state["v13"]["outbox"], reply
@@ -628,8 +632,19 @@ async def check_http():
                 assert "1 V13 setup(s) cancelled" in clr, clr
                 assert any(r["state"] == "WAITING_FOR_ZONE_TOUCH" for r in main.state["confirm"]["records"].values())
             finally:
+                main.state["v6"]["watches"].clear()
+                main.state["confirm"]["records"].clear()
+                main.state["confirm"]["outbox"].clear()
+            # Explicit UNIFIED_PAPER disables legacy v6 entry registration!
+            os.environ["OPERATING_MODE"] = "UNIFIED_PAPER"
+            main.confirmation.config.settings.cache_clear()
+            try:
+                assert main.confirmation.settings().allow_legacy_v6 is False
+                await client.call_tool("watch_v6", {"symbol": "xauusd", **a})
+                assert not main.state["confirm"]["records"]
+            finally:
+                os.environ.pop("OPERATING_MODE", None)
                 os.environ.pop("CONFIRMATION_SYSTEM_ENABLED", None)
-                os.environ.pop("CONFIRMATION_ALLOW_LEGACY_V6", None)
                 main.confirmation.config.settings.cache_clear()
                 main.state["v6"]["watches"].clear()
                 main.state["confirm"]["records"].clear()

@@ -245,6 +245,7 @@ class CTrader:
                 self.prices.clear()       # clear stale pre-disconnect per-side quotes on reconnect
                 self._quote_sides.clear()
                 self.tick_meta.clear()
+                self.connected_at_ms = int(time.time() * 1000)
                 self.ready.set()
                 log.info("cTrader ready: %s account %s (epoch=%d)", "live" if self.live else "demo",
                          self.account.get("traderLogin"), self.connection_epoch)

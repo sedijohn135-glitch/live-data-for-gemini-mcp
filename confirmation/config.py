@@ -31,7 +31,7 @@ class Config:
     min_resumption_vol: float = 1.5  # CONFIRMATION_MIN_RESUMPTION_VOL: the second leg's volume vs the M1 average
     cool_down_after: int = 2      # after this many lost ENTER NOWs today the next one needs a much stronger score (0: off)
     cool_down_score: int = 10     # the extra score the cool-down demands
-    allow_legacy_v6: bool = False # legacy v0 watch_v6 payloads NEVER emit ENTER NOW unless explicitly enabled for historical unit tests
+    allow_legacy_v6: bool = True  # True in LEGACY_COMPATIBILITY/UNIFIED_SHADOW to preserve PR #35 alerts; forced False in UNIFIED_PAPER/UNIFIED_LIVE
     hold_ms: int = 60_000
     interval_ms: int = 1000
     max_age_min: int = 240
@@ -112,6 +112,29 @@ def settings():
     if conflict not in ("LOW", "MEDIUM"):
         log.warning("CONFIRMATION_MAX_CONFLICT_LEVEL=%r: HIGH conflict never allows ENTER NOW, using MEDIUM", conflict)
         conflict = "MEDIUM"
+    raw_op_mode = _get("OPERATING_MODE").upper()
+    raw_zf_mode = _get("ZF_V6_MODE").lower()
+    if raw_op_mode in ("LEGACY_COMPATIBILITY", "UNIFIED_SHADOW", "UNIFIED_PAPER", "UNIFIED_LIVE"):
+        op_mode = raw_op_mode
+    elif raw_zf_mode == "live":
+        op_mode = "UNIFIED_LIVE"
+    elif raw_zf_mode == "paper":
+        op_mode = "UNIFIED_PAPER"
+    else:
+        op_mode = "LEGACY_COMPATIBILITY"
+
+    raw_allow_legacy = _get("CONFIRMATION_ALLOW_LEGACY_V6")
+    if op_mode in ("UNIFIED_PAPER", "UNIFIED_LIVE"):
+        allow_legacy_v6 = False
+    elif raw_allow_legacy:
+        allow_legacy_v6 = _bool("CONFIRMATION_ALLOW_LEGACY_V6", True)
+        if not allow_legacy_v6:
+            log.warning("CONFIRMATION_ALLOW_LEGACY_V6=false explicitly overrides %s: flat watch_v6 calls will NOT emit confirmation alerts!", op_mode)
+    else:
+        # Safe in-place upgrade: preserve existing PR #35 confirmation pipeline alerts
+        # in LEGACY_COMPATIBILITY and UNIFIED_SHADOW unless explicitly switched off.
+        allow_legacy_v6 = True
+
     return Config(enabled=_get("CONFIRMATION_SYSTEM_ENABLED").lower() in ("1", "true", "yes", "on"), mode=mode,
                   enter_score=enter, wait_score=wait, min_confidence=_int("CONFIRMATION_MIN_CONFIDENCE", 60, 0, 100),
                   min_core_supporters=_int("CONFIRMATION_MIN_CORE_SUPPORTERS", 2, 2, 5),
@@ -129,7 +152,7 @@ def settings():
                   min_resumption_vol=min(_float("CONFIRMATION_MIN_RESUMPTION_VOL", 1.5), 10.0),
                   cool_down_after=_int("CONFIRMATION_COOL_DOWN_AFTER", 2, 0, 10),
                   cool_down_score=_int("CONFIRMATION_COOL_DOWN_SCORE", 10, 0, 30),
-                  allow_legacy_v6=_bool("CONFIRMATION_ALLOW_LEGACY_V6", False),
+                  allow_legacy_v6=allow_legacy_v6,
                   hold_ms=_int("CONFIRMATION_HOLD_MS", 60_000, 2_000, 600_000),
                   max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
                   max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),

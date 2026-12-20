@@ -395,6 +395,66 @@ class ZFDatabase:
              json.dumps(metrics, ensure_ascii=False, sort_keys=True), now_ms),
         )
 
+    def upsert_shadow_comparison(self, row: dict[str, Any]) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO zf_shadow_comparisons (
+                shadow_id, symbol, setup_id, setup_version, legacy_watch_id,
+                contract_completeness, missing_fields_json,
+                legacy_decision, legacy_ts_ms, unified_decision, unified_ts_ms,
+                first_conf_ts_ms, first_eligible_price, current_exec_price, current_rr,
+                failed_gates_json, model_id, timing_relation, timing_delta_ms,
+                gate_diffs_json, notes, created_at_ms, updated_at_ms
+            ) VALUES (
+                :shadow_id, :symbol, :setup_id, :setup_version, :legacy_watch_id,
+                :contract_completeness, :missing_fields_json,
+                :legacy_decision, :legacy_ts_ms, :unified_decision, :unified_ts_ms,
+                :first_conf_ts_ms, :first_eligible_price, :current_exec_price, :current_rr,
+                :failed_gates_json, :model_id, :timing_relation, :timing_delta_ms,
+                :gate_diffs_json, :notes, :created_at_ms, :updated_at_ms
+            )
+            ON CONFLICT(shadow_id) DO UPDATE SET
+                legacy_decision=excluded.legacy_decision,
+                legacy_ts_ms=excluded.legacy_ts_ms,
+                unified_decision=excluded.unified_decision,
+                unified_ts_ms=excluded.unified_ts_ms,
+                first_conf_ts_ms=COALESCE(zf_shadow_comparisons.first_conf_ts_ms, excluded.first_conf_ts_ms),
+                first_eligible_price=COALESCE(zf_shadow_comparisons.first_eligible_price, excluded.first_eligible_price),
+                current_exec_price=excluded.current_exec_price,
+                current_rr=excluded.current_rr,
+                failed_gates_json=excluded.failed_gates_json,
+                model_id=excluded.model_id,
+                timing_relation=excluded.timing_relation,
+                timing_delta_ms=excluded.timing_delta_ms,
+                gate_diffs_json=excluded.gate_diffs_json,
+                notes=excluded.notes,
+                updated_at_ms=excluded.updated_at_ms
+            """,
+            row,
+        )
+
+    def list_shadow_comparisons(self, symbol: str | None = None) -> list[dict]:
+        if symbol:
+            rows = self.conn.execute(
+                "SELECT * FROM zf_shadow_comparisons WHERE symbol = ? ORDER BY updated_at_ms DESC",
+                (symbol.upper(),),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM zf_shadow_comparisons ORDER BY updated_at_ms DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def readiness_info(self) -> dict[str, Any]:
+        jm = self.conn.execute("PRAGMA journal_mode;").fetchone()
+        return {
+            "path": str(self.db_path),
+            "exists": self.db_path.exists(),
+            "wal_exists": Path(str(self.db_path) + "-wal").exists(),
+            "journal_mode": str(jm[0]) if jm else "unknown",
+            "schema_version": self.schema_version(),
+        }
+
 
 def _split_sql(sql: str) -> list[str]:
     """Split a migration SQL script into executable statements, ignoring comment-only fragments."""

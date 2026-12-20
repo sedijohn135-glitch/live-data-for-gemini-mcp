@@ -1,44 +1,332 @@
 # DRAFT Replacement Text for Section 4 of `skill/master-v6/SKILL.md`
 
-> **STATUS: DRAFT — NOT READY FOR INSTALLATION**
-> Do **NOT** install this draft into the live Gemini Custom Gem or overwrite `skill/master-v6/SKILL.md` until all `C01`–`C14` production policy approvals, live IC Markets `tickSize` verification, Railway Volume provisioning, and live `paper` soak testing are signed off.
+> **STATUS: FINAL DRAFT — NOT INSTALLED**
+> Do **NOT** install this draft into the live Gemini Custom Gem or overwrite `skill/master-v6/SKILL.md` until explicitly approved after the 7-step transition sequence below.
 
-> Once approved, replace lines 121–138 (`## 4. TELEGRAM BOT — the connector follows the two scenarios`) with the text below. Leave EVERY other section of `skill/master-v6/SKILL.md` unchanged.
+## Required 7-Step Transition Order
+
+1. **Compatible repository deployment** — merge PR into `claude/wizardly-keller-kal05c` with `OPERATING_MODE` unset (defaults to `LEGACY_COMPATIBILITY`, preserving existing PR #35 confirmation alerts).
+2. **Existing Gemini connector verification** — confirm existing flat `watch_v6`, `get_prices`, `get_market_data`, `clear_v6`, `get_v6_status`, and `get_confirmation_status` continue working unchanged.
+3. **New v6.1 contract availability verification** — call `get_v6_contract_schema` and confirm `contract_version="6.1"`, 22-model registry (`SKILL.md` §07.B), 14 conflicts (`C01`–`C14`), and `policy_matrix`.
+4. **Gemini Section 4 update** — ONLY after explicit owner approval, replace lines 121–138 (`## 4. TELEGRAM BOT`) in the Custom Gem / `SKILL.md` with the text below.
+5. **MCP schema refresh** — refresh the Gemini MCP connector tool schema so `execution_json` and `get_v6_contract_schema` are visible.
+6. **Unified PAPER / shadow verification** — switch Railway `OPERATING_MODE=UNIFIED_SHADOW` (then `UNIFIED_PAPER` when ready), verify `/v6shadow BTCUSD`, `/v6shadow XAUUSD`, `/v6why`, `/v6feed`, `/v6latency`, and live broker `tick_size_verified`.
+7. **Explicit future production authorization** — ONLY after operator sign-off on all `C01`–`C14` policies (`APPROVED_LIVE_POLICIES`), broker metadata verification, and shadow soak review, set `OPERATING_MODE=UNIFIED_LIVE`, `ZF_V6_MODE=live`, and `ZF_V6_LIVE_ENTER_NOW=true`.
 
 ---
 
 ## 4. TELEGRAM BOT — Unified v6.1 Execution Engine (`watch_v6`)
 
-Before printing a Format B card (`NO TRADE`), call `get_v6_contract_schema` once per session to confirm the current `contract_version` (`"6.1"`), canonical 22-model registry (`SKILL.md` §07.B), `policy_matrix` (`unified_v6_1.0`), and unresolved conflict IDs (`C01`–`C14`). Then call `watch_v6` with `symbol` and the complete `execution_json` payload **alone** (one call per scenario version, preserving exact Decimal tick-aligned prices as strings):
+Before printing a Format B card (`NO TRADE`), call `get_v6_contract_schema` once per session to confirm `contract_version: "6.1"`, canonical 22-model registry (`SKILL.md` §07.B), `policy_matrix` (`unified_v6_1.0`), and unresolved conflict IDs (`C01`–`C14`). Then call `watch_v6` with `symbol` and the complete `execution_json` payload **alone** (one call per scenario version, preserving exact Decimal tick-aligned prices as strings):
 
 - **NEVER** mix flat legacy `a_*`/`b_*` parameters with `execution_json` — mixed calls are rejected immediately.
-- **NEVER** pass flat legacy parameters alone expecting `ENTER NOW` — legacy payloads without `execution_json` are tracked strictly as `legacy_v0` (non-executable) and NEVER emit `HYR TANI` or `REAL CONFIRMATION — ENTER NOW`.
-- **NEVER** send deprecated `contract_version: "6.0"` — v6.1 rejects `"6.0"` explicitly because model numbering changed to canonical `SKILL.md` §07.B (`#1`–`#22`).
-- Populate ALL 8 required contract sections using machine-readable fields and structured AST combinators (`ALL_OF`, `ANY_OF`, `SEQUENCE`, `IF_THEN`, `NOT`) — NEVER embed execution triggers in free-text scenario names:
-  1. `identity`: `setup_id`, `setup_version` (int >= 1), `strategy_version="MULTISNIPER07_v6.0"`, `contract_version="6.1"`, `symbol`, `side` (`LONG`/`SHORT`), `scenario_priority`, `created_at` and `valid_until` (ISO-8601 with UTC offset; `null` if none), `scenario_status`, `original_conviction` (`A`/`B`/`C`), `failed_original_gates`.
-  2. `original_levels`: `real_zone_low`, `real_zone_high`, `projected_entry`, `structural_sl`, `tp1`, `tp2`, `tp3`, `invalidation_level`, `invalidation_timeframes` (e.g. `["M5","M15"]`), `invalidation_operator` (`ANY_OF`/`ALL_OF`/`UNRESOLVED`), plus `sl_override_reason` when dynamic BTCUSD (`>$150`, up to `1.2%`) or XAUUSD (`>20 pip`, up to `30 pip`) SL expansion applies.
-  3. `ilos_context`: `original_primary_objective` (locked), `scenario_objective` (for Scenario B), optional `objective_collection_required`, optional `objective_transition_conditions` AST (never silently flip an objective!), `current_dol`, `objective_lock_status`, `thesis_direction`, `d1_bias`, `h4_bias`, `h1_bias`, `relevant_htf_conditions`, `thesis_invalidation_conditions`.
-  4. `trap_context`: `trap_type` (one of the 6 canonical types), `trap_location`, `trap_phase` (`ENGINEERING`/`ACTIVE`/`COMPLETE`), optional `trap_score`, `required_trap_completion` AST, `required_liquidity_events`.
-  5. `collection_requirements`: `required_sweep_levels`, `sweep_side` (`BSL`/`SSL`), `sweep_sequence`, `sweep_timeframe`, `rejection_definition`, `shadow_delta_requirement`, `displacement_definition` (`atr_period`, `min_atr_multiple`, `min_body_ratio`, `require_fvg`, `fvg_boundary_mode`), `displacement_timeframe`, `displacement_candle_window` (within `[1, 3]`), `structure_shift_definition`, `mss_reference_rule` (`pivot_k` or `EXPLICIT_LEVEL`), `mss_timeframes`, `mss_timeframe_operator`.
-  6. `pda_context`: single real zone (`pda_type`, `pda_low`, `pda_high`, `pda_rank`, `pda_anchor`), cross-checked against `original_levels.real_zone_low/high` (`nested_subzone_authorized: true` + `nested_subzone_reason` required for intentional nested sub-zone), `pda_validity_conditions`, `breaker_precedence_conditions`, `opposing_fvg_rules` (explicit `boundary_mode`: `"WICK"`/`"BODY"`), `existing_opposing_fvgs`, `dynamic_opposing_fvg_detection`, `ifvg_confirmation_rules`.
-  7. `execution_model`: strictly ONE `primary_entry_model` integer (`1..22`, canonical `SKILL.md` §07.B — implemented models in v6.1: `1, 4, 5, 6, 7, 8, 9, 19, 20, 22`; `15, 16` are filters only; unimplemented models fail closed), `model_parameters`, `execution_method`, `entry_anchor_rule`, `entry_price_formula`, `post_confirmation_action`, `retracement_required`, `retracement_definition`, `dynamic_entry_refinement_allowed`, `authorized_execution_boundaries`, `missed_entry_condition`.
-  8. `final_gates`: `allowed_kill_zones` (explicit NY ET windows), `macro_conditions`, `collection_grade_required`, `conviction_required`, `minimum_rr`, `minimum_rr_target`, optional `dual_target_rr` (`tp1_min_rr`, `dol_min_rr`), `maximum_spread`, `re_evaluation_conditions`, `mandatory_gates`, `forbidden_conditions`.
-  9. `conflict_resolutions` (optional): include ONLY operator-approved resolutions for `C01`–`C14`; omit any unresolved conflict so the engine stays fail-closed in production.
+- **NEVER** omit `execution_json` in `UNIFIED_PAPER` or `UNIFIED_LIVE` — incomplete legacy flat calls are rejected/non-executable.
+- **NEVER** send deprecated `contract_version: "6.0"` — v6.1 rejects `"6.0"` explicitly.
+- **NEVER** invent missing rules or self-approve unresolved conflicts (`C01`–`C14`) — omit `conflict_resolutions` unless explicitly signed off by the server operator.
+- **Models `#1, #6, #7, #8` strictly require `fvg_boundary_mode: "BODY"`**; contract `"WICK"` overrides are blocked.
+- Populate all 8 required contract sections (`identity`, `original_levels`, `ilos_context`, `trap_context`, `collection_requirements`, `pda_context`, `execution_model`, `final_gates`) using structured AST combinators (`ALL_OF`, `ANY_OF`, `SEQUENCE`, `IF_THEN`, `NOT`).
 - Before printing a Format A card (`TRADE`), call `clear_v6(symbol)`.
-- Note: Gemini CANNOT relax server-controlled hard safety, data integrity, or mandatory technical gates (`policy_version="unified_v6_1.0"`).
 
-The server is strictly read-only and NEVER places broker orders (manual execution only on MT5 Mobile using IC Markets). It uses a single unified v6.1 pipeline integrating all 32 confirmation agents + `supervisor.py`, event-driven IC Markets ticks (ASK for BUY, BID for SELL) in a chronological FIFO queue, finalized Bid candles (never forming candles), transactional SQLite outbox with pre-dispatch revalidation, and ONE concise deduplicated Telegram message ONLY when all unified gates pass simultaneously (production live delivery currently disabled):
+The server is strictly read-only and NEVER places broker orders (manual MT5 execution only).
 
+### Validated Scenario A Registration Payload (`BTCUSD SHORT`, unmodified original objectives)
+
+```json
+{
+  "identity": {
+    "setup_id": "BTC-SCEN-A-SHORT",
+    "setup_version": 1,
+    "strategy_version": "MULTISNIPER07_v6.0",
+    "contract_version": "6.1",
+    "symbol": "BTCUSD",
+    "side": "SHORT",
+    "scenario_priority": 1,
+    "created_at": "2026-12-16T08:00:00-05:00",
+    "valid_until": "2026-12-16T17:00:00-05:00",
+    "scenario_status": "NO_TRADE_CONDITIONAL",
+    "original_conviction": "C",
+    "failed_original_gates": [
+      "collection_incomplete",
+      "trap_engineering",
+      "kill_zone_inactive"
+    ],
+    "display_label": "BTCUSD SHORT Scenario A (Main DOL 45535.87)"
+  },
+  "original_levels": {
+    "real_zone_low": "46947.24",
+    "real_zone_high": "47174.93",
+    "projected_entry": "47062.41",
+    "structural_sl": "47480.00",
+    "tp1": "46129.13",
+    "tp2": "45535.87",
+    "tp3": "45036.87",
+    "invalidation_level": "47452.93",
+    "invalidation_timeframes": ["M5", "M15"],
+    "invalidation_operator": "ANY_OF",
+    "sl_override_reason": "BTC volatility expansion <= 1.2% beyond trap extreme + spread"
+  },
+  "ilos_context": {
+    "primary_liquidity_objective": {"level": "45535.87", "side": "SSL"},
+    "original_primary_objective": {"level": "45535.87", "side": "SSL"},
+    "scenario_objective": {"level": "45535.87", "side": "SSL"},
+    "current_dol": {"level": "45535.87", "side": "SSL"},
+    "objective_lock_status": "LOCKED",
+    "thesis_direction": "SHORT",
+    "d1_bias": "BEARISH",
+    "h4_bias": "BEARISH",
+    "h1_bias": "BEARISH",
+    "relevant_htf_conditions": {"op": "FACT", "key": "d1_aligned"},
+    "thesis_invalidation_conditions": {"op": "FACT", "key": "never_triggered"}
+  },
+  "trap_context": {
+    "trap_type": "TYPE_1_EQH_BREAKOUT_TRAP",
+    "trap_location": {"low": "46947.24", "high": "47174.93"},
+    "trap_phase": "ENGINEERING",
+    "required_trap_completion": {
+      "op": "ALL_OF",
+      "conditions": [
+        {"op": "FACT", "key": "required_liquidity_events_swept"},
+        {"op": "FACT", "key": "displacement_confirmed"},
+        {"op": "FACT", "key": "structure_shift_confirmed"}
+      ]
+    },
+    "required_liquidity_events": [
+      {"side": "BSL", "level": "47046.20", "timeframe": "M1"}
+    ]
+  },
+  "collection_requirements": {
+    "required_sweep_levels": ["47046.20"],
+    "sweep_side": "BSL",
+    "sweep_sequence": ["BSL_SWEEP_47046_20", "BEARISH_DISPLACEMENT_FVG", "POST_SWEEP_MSS"],
+    "sweep_timeframe": "M1",
+    "rejection_definition": {"require_close_back": true},
+    "shadow_delta_requirement": {
+      "required": true,
+      "timeframe": "M1",
+      "min_wick_to_body_ratio": "3.0",
+      "doji_body_epsilon": "1.0",
+      "doji_min_wick_size": "20.0",
+      "doji_min_wick_range_share": "0.5"
+    },
+    "displacement_definition": {
+      "atr_period": 5,
+      "min_atr_multiple": "1.5",
+      "min_body_ratio": "0.60",
+      "require_fvg": true,
+      "fvg_boundary_mode": "BODY",
+      "min_fvg_size": "10.00"
+    },
+    "displacement_timeframe": "M1",
+    "displacement_candle_window": [1, 3],
+    "structure_shift_definition": {"require_displacement": true},
+    "mss_reference_rule": {
+      "swing_mode": "EXPLICIT_LEVEL",
+      "explicit_level": "46990.00",
+      "explicit_swing_id": "M1:APPROACH_LOW"
+    },
+    "mss_timeframes": ["M1", "M5"],
+    "mss_timeframe_operator": "ANY_OF"
+  },
+  "pda_context": {
+    "pda_type": "ORDER_BLOCK",
+    "pda_low": "46947.24",
+    "pda_high": "47174.93",
+    "pda_rank": 1,
+    "pda_anchor": {"timeframe": "M5", "max_valid_touches": 5},
+    "pda_validity_conditions": {
+      "op": "ALL_OF",
+      "conditions": [
+        {"op": "FACT", "key": "pda_dol_aligned"},
+        {"op": "FACT", "key": "pda_not_consumed"}
+      ]
+    },
+    "breaker_precedence_conditions": {"required_clear": false},
+    "opposing_fvg_rules": {
+      "timeframes": ["M5", "M15"],
+      "boundary_mode": "BODY",
+      "min_gap_size": "10.00"
+    },
+    "existing_opposing_fvgs": [],
+    "dynamic_opposing_fvg_detection": true,
+    "ifvg_confirmation_rules": {"inversion_timeframes": ["M1", "M5", "M15"]}
+  },
+  "execution_model": {
+    "primary_entry_model": 1,
+    "model_parameters": {"fvg_boundary_mode": "BODY"},
+    "execution_method": "FVG_ENTRY",
+    "entry_anchor_rule": {"anchor": "FVG_EDGE"},
+    "entry_price_formula": {"quote": "BID"},
+    "post_confirmation_action": "WAIT_FOR_FVG_TOUCH",
+    "retracement_required": true,
+    "retracement_definition": {"zone": "DISPLACEMENT_FVG"},
+    "dynamic_entry_refinement_allowed": false,
+    "authorized_execution_boundaries": {"low": "46900.00", "high": "47250.00"},
+    "missed_entry_condition": {"max_chase_price": "46800.00", "boundary_exit_is_missed": true}
+  },
+  "final_gates": {
+    "allowed_kill_zones": ["NY_AM_KZ"],
+    "macro_conditions": {"op": "FACT", "key": "setup_valid_facts_ready"},
+    "collection_grade_required": ["A", "B"],
+    "conviction_required": ["A", "B"],
+    "minimum_rr": "2.0",
+    "minimum_rr_target": "TP1",
+    "dual_target_rr": {"tp1_min_rr": "2.0", "dol_min_rr": "3.0"},
+    "maximum_spread": "25.00",
+    "re_evaluation_conditions": {"op": "FACT", "key": "setup_valid_facts_ready"},
+    "mandatory_gates": {"op": "FACT", "key": "trap_complete"},
+    "forbidden_conditions": {"op": "FACT", "key": "is_late_ny"}
+  }
+}
 ```
-MULTISNIPER07 v6.0
-REAL CONFIRMATION — ENTER NOW
-<SIDE> <SYMBOL> | LIVE ENTRY <ASK|BID>: <EXEC_PRICE>
-Valid Range: <LOW> – <HIGH> | SL: <SL>
-TP1: <TP1> (1:<RR1>) | TP2: <TP2> (1:<RR2>) | TP3: <TP3> (1:<RR3>)
-Model: #<ID> <MODEL_NAME> (<METHOD>)
-Trigger: <EXACT_CONFIRMED_TRIGGER>
-Collection: <GRADE> | Conviction: <CONV> | Trap: <PHASE> (<SCORE>/9) | Spread: <SPREAD>
-Conf TS: <CONF_TS> | First Eligible: <ELIG_TS> | Dispatch: <DISP_TS>
-Setup: <SETUP_ID> v<VERSION> | <TIRANA_TS> (<NY_TS>)
-MANUAL EXECUTION ONLY — DO NOT CHASE OUTSIDE VALID ENTRY RANGE
+
+### Validated Scenario B Registration Payload (`BTCUSD LONG`, references unmodified original objective `45535.87`)
+
+```json
+{
+  "identity": {
+    "setup_id": "BTC-SCEN-B-LONG",
+    "setup_version": 1,
+    "strategy_version": "MULTISNIPER07_v6.0",
+    "contract_version": "6.1",
+    "symbol": "BTCUSD",
+    "side": "LONG",
+    "scenario_priority": 2,
+    "created_at": "2026-12-16T08:00:00-05:00",
+    "valid_until": "2026-12-16T17:00:00-05:00",
+    "scenario_status": "NO_TRADE_CONDITIONAL",
+    "original_conviction": "C",
+    "failed_original_gates": [
+      "objective_opposite",
+      "collection_incomplete"
+    ],
+    "display_label": "BTCUSD LONG Scenario B (after original SSL 45535.87 collected)"
+  },
+  "original_levels": {
+    "real_zone_low": "44526.01",
+    "real_zone_high": "44840.93",
+    "projected_entry": "44668.84",
+    "structural_sl": "44250.00",
+    "tp1": "45600.45",
+    "tp2": "46664.50",
+    "tp3": "47452.93",
+    "invalidation_level": "44275.91",
+    "invalidation_timeframes": ["M5", "M15"],
+    "invalidation_operator": "ANY_OF",
+    "sl_override_reason": "BTC volatility expansion <= 1.2% beyond SSL trap extreme + spread"
+  },
+  "ilos_context": {
+    "primary_liquidity_objective": {"level": "45535.87", "side": "SSL"},
+    "original_primary_objective": {"level": "45535.87", "side": "SSL"},
+    "scenario_objective": {"level": "47452.93", "side": "BSL"},
+    "objective_collection_required": {"level": "45535.87", "side": "SSL"},
+    "objective_transition_conditions": {
+      "op": "ALL_OF",
+      "conditions": [
+        {"op": "FACT", "key": "original_objective_collected"},
+        {"op": "FACT", "key": "required_liquidity_events_swept"},
+        {"op": "FACT", "key": "structure_shift_confirmed"}
+      ]
+    },
+    "current_dol": {"level": "47452.93", "side": "BSL"},
+    "objective_lock_status": "LOCKED",
+    "thesis_direction": "SHORT",
+    "d1_bias": "BEARISH",
+    "h4_bias": "BEARISH",
+    "h1_bias": "BULLISH",
+    "relevant_htf_conditions": {"op": "FACT", "key": "objective_collected"},
+    "thesis_invalidation_conditions": {"op": "FACT", "key": "never_triggered"}
+  },
+  "trap_context": {
+    "trap_type": "TYPE_2_EQL_BREAKDOWN_TRAP",
+    "trap_location": {"low": "44526.01", "high": "44840.93"},
+    "trap_phase": "ENGINEERING",
+    "required_trap_completion": {
+      "op": "ALL_OF",
+      "conditions": [
+        {"op": "FACT", "key": "required_liquidity_events_swept"},
+        {"op": "FACT", "key": "displacement_confirmed"},
+        {"op": "FACT", "key": "structure_shift_confirmed"}
+      ]
+    },
+    "required_liquidity_events": [
+      {"side": "SSL", "level": "44520.00", "timeframe": "M1"}
+    ]
+  },
+  "collection_requirements": {
+    "required_sweep_levels": ["44520.00"],
+    "sweep_side": "SSL",
+    "sweep_sequence": ["SSL_SWEEP_44520", "BULLISH_DISP", "BULLISH_MSS"],
+    "sweep_timeframe": "M1",
+    "rejection_definition": {"require_close_back": true},
+    "shadow_delta_requirement": {
+      "required": true,
+      "timeframe": "M1",
+      "min_wick_to_body_ratio": "3.0",
+      "doji_body_epsilon": "1.0",
+      "doji_min_wick_size": "20.0",
+      "doji_min_wick_range_share": "0.5"
+    },
+    "displacement_definition": {
+      "atr_period": 5,
+      "min_atr_multiple": "1.5",
+      "min_body_ratio": "0.60",
+      "require_fvg": true,
+      "fvg_boundary_mode": "WICK",
+      "min_fvg_size": "10.00"
+    },
+    "displacement_timeframe": "M1",
+    "displacement_candle_window": [1, 3],
+    "structure_shift_definition": {"require_displacement": true},
+    "mss_reference_rule": {
+      "swing_mode": "EXPLICIT_LEVEL",
+      "explicit_level": "44720.00",
+      "explicit_swing_id": "M1:APP_HIGH"
+    },
+    "mss_timeframes": ["M1", "M5"],
+    "mss_timeframe_operator": "ANY_OF"
+  },
+  "pda_context": {
+    "pda_type": "ORDER_BLOCK",
+    "pda_low": "44526.01",
+    "pda_high": "44840.93",
+    "pda_rank": 1,
+    "pda_anchor": {"timeframe": "M5", "max_valid_touches": 5},
+    "pda_validity_conditions": {"op": "FACT", "key": "pda_not_consumed"},
+    "breaker_precedence_conditions": {"required_clear": false},
+    "opposing_fvg_rules": {
+      "timeframes": ["M5", "M15"],
+      "boundary_mode": "WICK",
+      "min_gap_size": "10.00"
+    },
+    "existing_opposing_fvgs": [],
+    "dynamic_opposing_fvg_detection": false,
+    "ifvg_confirmation_rules": {"inversion_timeframes": ["M1", "M5", "M15"]}
+  },
+  "execution_model": {
+    "primary_entry_model": 4,
+    "model_parameters": {},
+    "execution_method": "MARKET_ON_CONFIRMED_CLOSE",
+    "entry_anchor_rule": {"anchor": "POST_CONFIRMATION"},
+    "entry_price_formula": {"quote": "ASK"},
+    "post_confirmation_action": "EXECUTE_IMMEDIATELY_ON_QUOTE",
+    "retracement_required": false,
+    "retracement_definition": null,
+    "dynamic_entry_refinement_allowed": false,
+    "authorized_execution_boundaries": {"low": "44500.00", "high": "44850.00"},
+    "missed_entry_condition": {"max_chase_price": "45000.00", "boundary_exit_is_missed": true}
+  },
+  "final_gates": {
+    "allowed_kill_zones": ["NY_PRE_OPEN_KZ", "NY_AM_KZ"],
+    "macro_conditions": {"op": "FACT", "key": "setup_valid_facts_ready"},
+    "collection_grade_required": ["A", "B"],
+    "conviction_required": ["A", "B"],
+    "minimum_rr": "2.0",
+    "minimum_rr_target": "TP1",
+    "dual_target_rr": {"tp1_min_rr": "2.0", "dol_min_rr": "3.0"},
+    "maximum_spread": "25.00",
+    "re_evaluation_conditions": {"op": "FACT", "key": "setup_valid_facts_ready"},
+    "mandatory_gates": {"op": "FACT", "key": "trap_complete"},
+    "forbidden_conditions": {"op": "FACT", "key": "is_late_ny"}
+  }
+}
 ```

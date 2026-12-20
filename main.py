@@ -41,7 +41,10 @@ import v6
 import telegram_commands
 from core import aggregate, bucket, ny_ms, server_time
 from ctrader import PERIOD_MIN, CTrader, CTraderError
-from zf_v6.config import load_config as zf_load_config
+from zf_v6.config import (
+    check_unified_live_readiness as zf_check_live_readiness,
+    load_config as zf_load_config,
+)
 from zf_v6.conflicts import conflict_report as zf_conflict_report
 from zf_v6.contract import export_json_schema as zf_export_schema
 from zf_v6.db import ZFDatabase
@@ -52,6 +55,11 @@ from zf_v6.models import list_model_registry as zf_model_registry
 from zf_v6.outbox import OutboxDispatcher
 from zf_v6.policy import export_policy_matrix as zf_policy_matrix
 from zf_v6.post_signal import PostSignalMonitor
+from zf_v6.shadow import (
+    format_shadow_report as zf_format_shadow_report,
+    record_incomplete_legacy_shadow as zf_record_incomplete_shadow,
+    record_unified_shadow_comparison as zf_record_shadow_comparison,
+)
 from zf_v6.unified_authority import UnifiedV6Pipeline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -1246,6 +1254,18 @@ _ZF_RUNTIME = {
 }
 
 
+def _zf_broker_specs() -> dict[str, dict]:
+    specs = {}
+    fn = getattr(ct, "symbol_spec", None)
+    if not callable(fn):
+        return specs
+    for sym in SYMBOLS:
+        s = fn(sym)
+        if s:
+            specs[sym] = s
+    return specs
+
+
 def _get_zf():
     if _ZF_RUNTIME["engine"] is None:
         cfg = zf_load_config(DATA)
@@ -1257,6 +1277,16 @@ def _get_zf():
         _ZF_RUNTIME["outbox"] = OutboxDispatcher(db, cfg)
         _ZF_RUNTIME["post_signal"] = PostSignalMonitor(db)
         _ZF_RUNTIME["latency"] = LatencyTracker()
+        db_info = db.readiness_info()
+        c_cfg = confirmation.settings()
+        live_check = zf_check_live_readiness(cfg, _zf_broker_specs())
+        log.info(
+            "zf_v6 ready: operating_mode=%s zf_mode=%s live_enter_now=%s allow_legacy_v6=%s "
+            "db_path=%s db_source=%s journal_mode=%s schema_v=%d live_ready=%s blockers=%s",
+            cfg.operating_mode, cfg.mode, cfg.live_enter_now_enabled, c_cfg.allow_legacy_v6,
+            db_info["path"], cfg.db_path_source, db_info["journal_mode"], db_info["schema_version"],
+            live_check["ready"], live_check["blockers"],
+        )
     return _ZF_RUNTIME["db"], _ZF_RUNTIME["engine"]
 
 
@@ -1440,7 +1470,7 @@ async def _zf_evaluate_symbol(
             persist=True,
         )
         # Phase 5B.4: NEVER call record_signal_emitted / SIGNAL_SENT here before delivery ACK!
-        if out.should_enqueue_outbox and out.outbox_item:
+        if out.should_enqueue_outbox and out.outbox_item and engine.config.operating_mode != "UNIFIED_SHADOW":
             init_st = "SUPPRESSED_PAPER" if engine.config.mode != "live" or not engine.config.live_enter_now_enabled else "OUTBOX_PENDING"
             ps.record_lifecycle_event(
                 setup_id=out.setup_id, setup_version=out.setup_version,
@@ -1449,6 +1479,21 @@ async def _zf_evaluate_symbol(
                 sl=out.evidence["risk"]["sl"], tp1=out.evidence["risk"]["tp1"],
                 tp2=out.evidence["risk"].get("tp2"), tp3=out.evidence["risk"].get("tp3"),
                 now_ms=now, note=f"staged:{init_st}",
+            )
+        # UNIFIED_SHADOW: write diagnostic comparison strictly to zf_shadow_comparisons (isolated from trade accounting!)
+        if engine.config.operating_mode == "UNIFIED_SHADOW":
+            leg_records = [
+                r for r in ((state.get("confirm") or {}).get("records") or {}).values()
+                if str((r.get("setup") or {}).get("symbol", "")).upper() == symbol.upper()
+            ]
+            zf_record_shadow_comparison(
+                db,
+                setup_id=out.setup_id,
+                setup_version=out.setup_version,
+                symbol=symbol,
+                eval_out=out,
+                legacy_record=leg_records[-1] if leg_records else None,
+                now_ms=now,
             )
 
     if allow_dispatch:
@@ -1478,6 +1523,10 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
             return False, "broker disconnected before dispatch"
         if q.fault_for(sym) or q.is_reconnect_uncertain(sym):
             return False, "queue fault or reconnect uncertainty before dispatch"
+        if engine.config.operating_mode == "UNIFIED_LIVE":
+            chk = zf_check_live_readiness(engine.config, _zf_broker_specs(), critical_symbols=(sym.upper(),))
+            if not chk["ready"]:
+                return False, "UNIFIED_LIVE readiness blocked: " + "; ".join(chk["blockers"])
         return True, "ok"
 
     def _revalidate_dispatch(item: dict, latest_tick: ZFTick, ts_now: int) -> tuple[bool, str, str | None, dict]:
@@ -1543,11 +1592,34 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
     )
 
 
+async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
+    """Chronological batch replay with ZERO future-data leakage (Phase 6A fix!).
+
+    Each event updates `EventMarketCache` ONLY at its own chronological step in the replay loop:
+    - Earlier ticks inside a multi-event batch NEVER observe later bars or ticks from the same batch.
+    - `allow_dispatch=False` holds all candidate outbox rows until the entire batch has finished
+      replaying, so `_zf_dispatch_outbox()` still runs ONCE against the true latest post-batch state!
+    """
+    cache: EventMarketCache = _ZF_RUNTIME["cache"]
+    for item in events:
+        try:
+            if item.kind == "TICK" and item.tick is not None:
+                cache.ingest_tick(item.tick)
+                await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, tick=item.tick, allow_dispatch=False)
+            elif item.kind == "BAR_CLOSE" and item.bar is not None:
+                cache.ingest_closed_bar(item.symbol, item.bar)
+                await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, allow_dispatch=False)
+        except Exception as e:
+            log.warning("zf_v6 event error %s: %s", item.symbol, e)
+    return await _zf_dispatch_outbox(now)
+
+
 async def zf_v6_event_loop():
     """Ordered event-driven Unified V6 loop:
-    1. Immediately absorbs all ticks & finalized trendbar closes in drained batch into `cache` (latest_market_state).
-    2. Replays every event chronologically through `engine.evaluate(..., allow_dispatch=False)`.
-    3. Runs full dispatch-time safety revalidation ONCE against the LATEST authoritative market state!
+    1. Replays every event strictly chronologically (`cache` updated at each event's own step —
+       zero future-data leakage from later ticks/bars in the same drained batch!).
+    2. Holds dispatch until the end of the batch (`allow_dispatch=False`), then runs full
+       dispatch-time safety revalidation ONCE against the latest authoritative post-batch state.
     """
     _get_zf()
     q: OrderedEventQueue = _ZF_RUNTIME["queue"]
@@ -1592,25 +1664,8 @@ async def zf_v6_event_loop():
                     except Exception as e:
                         log.warning("zf_v6 periodic check %s: %s", sym, e)
                 continue
-            # PHASE 5B.1 RACE FIX: update latest_market_state from ALL events in this batch FIRST!
-            cache: EventMarketCache = _ZF_RUNTIME["cache"]
-            for item in events:
-                if item.kind == "TICK" and item.tick is not None:
-                    cache.ingest_tick(item.tick)
-                elif item.kind == "BAR_CLOSE" and item.bar is not None:
-                    cache.ingest_closed_bar(item.symbol, item.bar)
-            # Replay chronologically for historical evaluation & first_eligible tracking (NO dispatch mid-batch!)
-            for item in events:
-                try:
-                    if item.kind == "TICK" and item.tick is not None:
-                        await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, tick=item.tick, allow_dispatch=False)
-                    elif item.kind == "BAR_CLOSE" and item.bar is not None:
-                        await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, allow_dispatch=False)
-                except Exception as e:
-                    log.warning("zf_v6 event error %s: %s", item.symbol, e)
-            # Single dispatch pass revalidated against the LATEST post-batch authoritative snapshot!
             try:
-                await _zf_dispatch_outbox(now)
+                await _zf_process_event_batch(events, now)
             except Exception as e:
                 log.warning("zf_v6 dispatch error: %s", e)
     finally:
@@ -1708,11 +1763,16 @@ async def _run_watch_v6(
                                  tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name,
                                  not_before=b_not_before, not_after=b_not_after, require_mss=b_require_mss,
                                  required_sweep=b_required_sweep, required_ifvg_level=b_required_ifvg_level)))
-    db, _ = _get_zf()
+    db, zf_engine = _get_zf()
     for slot, d in raw_sc:
         db.record_legacy_watch(name, slot, d["side"], d, now)
     out = v6.register(state, name, digits, bid, raw_sc, now)
-    out += confirmation.on_register(state, name, v6.ensure_state(state)["watches"][name], now)
+    watch_rec = v6.ensure_state(state)["watches"][name]
+    out += confirmation.on_register(state, name, watch_rec, now)
+    if zf_engine.config.operating_mode == "UNIFIED_SHADOW":
+        for slot, d in raw_sc:
+            zf_record_incomplete_shadow(db, name, slot, d, watch_rec.get("id"), now)
+        out += "\n[UNIFIED_SHADOW] Incomplete legacy flat watch logged as SHADOW_CONTRACT_INCOMPLETE (zero fabricated rules)."
     save()
     return out + telegram_note()
 
@@ -1988,12 +2048,146 @@ def build_app(secret):
     return Starlette(routes=downloads + [r for a in apps for r in a.routes], lifespan=lifespan)
 
 
+def _build_v6_telegram_diagnostics() -> dict:
+    """Owner-only read-only Telegram diagnostic callbacks.
+    NEVER exposes secrets, NEVER invents simulated metrics as real broker values,
+    and NEVER provides live activation commands.
+    """
+    def _diag_status() -> str:
+        db, eng = _get_zf()
+        db_info = db.readiness_info()
+        c_cfg = confirmation.settings()
+        live_chk = zf_check_live_readiness(eng.config, _zf_broker_specs())
+        s = eng.status_summary()
+        active_cnt = sum(1 for x in s["setups"] if x["engine_status"] in ("WATCHING", "CONFIRMED_AWAITING_ENTRY"))
+        return "\n".join([
+            "ZERO FLOAT v6.1 STATUS (read-only)",
+            f"Operating mode: {eng.config.operating_mode}",
+            f"ZF mode: {s['mode']} | live_enter_now: {s['live_enter_now_enabled']}",
+            f"Legacy confirmation: enabled={c_cfg.enabled} mode={c_cfg.mode} profile={c_cfg.profile} allow_legacy_v6={c_cfg.allow_legacy_v6}",
+            f"Policy: {s['policy_version']} | Contract: {s['contract_version']}",
+            f"DB: {db_info['path']} (source={eng.config.db_path_source}, journal={db_info['journal_mode']}, schema_v={db_info['schema_version']})",
+            f"Active v6.1 setups: {active_cnt} / total={len(s['setups'])}",
+            f"UNIFIED_LIVE ready: {live_chk['ready']}" + (f" | blockers: {'; '.join(live_chk['blockers'])}" if live_chk["blockers"] else ""),
+            "Trading: OFF (manual MT5 execution only; no order code).",
+        ])
+
+    def _diag_agents() -> str:
+        db, eng = _get_zf()
+        mat = zf_policy_matrix()
+        agents = mat.get("agents") or []
+        ps = _ZF_RUNTIME.get("post_signal")
+        lines = [f"AGENTS MATRIX ({len(agents)} modules accounted, policy={eng.config.operating_mode}):"]
+        for a in agents:
+            lines.append(f"• {a['key']}: {a['policy_status']} ({a['ownership']})")
+        if ps is not None:
+            lines.append("Post-signal invocations: " + json.dumps(ps.invocations, sort_keys=True))
+        return "\n".join(lines)
+
+    def _diag_models() -> str:
+        reg = zf_model_registry()
+        lines = [f"22-MODEL REGISTRY (SKILL.md §07.B, total={len(reg)}):"]
+        for m in reg:
+            lines.append(f"• #{m['model_id']} {m['name']}: {m['support_status']}")
+        return "\n".join(lines)
+
+    def _diag_watch() -> str:
+        db, eng = _get_zf()
+        rows = db.list_setups(active_only=True)
+        lines = [f"UNIFIED WATCHES (mode={eng.config.operating_mode}, active={len(rows)}):"]
+        if not rows:
+            lines.append("No active v6.1 contracts registered.")
+        for r in rows[:20]:
+            lines.append(f"• {r['setup_id']} v{r['setup_version']} · {r['symbol']} {r['side']} · {r['engine_status']} · zf={r['zero_float_status']}")
+        leg = v6.ensure_state(state)["watches"]
+        if leg:
+            lines.append("")
+            lines.append("Legacy watches:")
+            for sym, w in leg.items():
+                lines.append(v6.summary(sym, w))
+        return "\n".join(lines)
+
+    def _diag_why(symbol: str) -> str:
+        db, eng = _get_zf()
+        sym = symbol.upper()
+        rows = db.list_setups(symbol=sym)
+        if not rows:
+            leg_recs = [
+                r for r in ((state.get("confirm") or {}).get("records") or {}).values()
+                if str((r.get("setup") or {}).get("symbol", "")).upper() == sym
+            ]
+            if not leg_recs:
+                return f"WHY {sym}: no unified v6.1 setups or legacy confirmation records found."
+            lr = leg_recs[-1]
+            return f"WHY {sym}: no unified v6.1 setup. Legacy record {lr.get('id')} state={lr.get('state')} decision={lr.get('decision') or 'PENDING'}."
+        row = rows[-1]
+        st = json.loads(row.get("state_json") or "{}")
+        blocks = st.get("blocking_reasons") or []
+        lines = [
+            f"WHY {sym} · {row['setup_id']} v{row['setup_version']} ({row['side']})",
+            f"Status: {row['engine_status']} | zf={row['zero_float_status']} | perm_inv={bool(row['permanent_invalidation'])}",
+            f"Trap phase: {st.get('last_trap_phase') or 'n/a'}",
+            f"First conf TS: {st.get('technical_confirmation_available_at_ms') or 'n/a'} | First eligible px: {st.get('first_eligible_quote') or 'n/a'}",
+            f"Blocking reasons ({len(blocks)}): " + ("; ".join(blocks[:8]) if blocks else "none"),
+        ]
+        if row.get("invalidation_reason"):
+            lines.append(f"Invalidation reason: {row['invalidation_reason']}")
+        return "\n".join(lines)
+
+    def _diag_latency() -> str:
+        _get_zf()
+        lat: LatencyTracker = _ZF_RUNTIME["latency"]
+        q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+        summary = lat.summary()
+        return "\n".join([
+            "LATENCY METRICS (real runtime measurements only; null = no events observed yet):",
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            "Queue metrics: " + json.dumps(q.metrics(), ensure_ascii=False),
+        ])
+
+    def _diag_feed() -> str:
+        _get_zf()
+        q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+        lines = [
+            "FEED DIAGNOSTICS (real cTrader runtime state):",
+            f"Connected: {ct.ready.is_set()} | epoch={ct.connection_epoch} | connected_at_ms={ct.connected_at_ms} | last_event_ms={ct.last_event_ms}",
+            f"Queue: {json.dumps(q.metrics(), ensure_ascii=False)}",
+        ]
+        for sym in SYMBOLS:
+            meta = ct.latest_tick_meta(sym)
+            spec = ct.symbol_spec(sym)
+            if not meta:
+                lines.append(f"• {sym}: no tick received yet | tick_size_verified={(spec or {}).get('tick_size_verified', False)}")
+            else:
+                lines.append(
+                    f"• {sym}: bid={meta.get('bid')} ask={meta.get('ask')} validity={meta.get('quote_validity')} "
+                    f"skew_ms={meta.get('quote_pair_skew_ms')} broker_seq={meta.get('broker_sequence')} "
+                    f"local_seq={meta.get('local_ingress_sequence')} tick_size_verified={(spec or {}).get('tick_size_verified', False)}"
+                )
+        return "\n".join(lines)
+
+    def _diag_shadow(symbol: str) -> str:
+        db, eng = _get_zf()
+        return zf_format_shadow_report(symbol, db, state, eng.config.operating_mode)
+
+    return {
+        "status": _diag_status,
+        "agents": _diag_agents,
+        "models": _diag_models,
+        "watch": _diag_watch,
+        "why": _diag_why,
+        "latency": _diag_latency,
+        "feed": _diag_feed,
+        "shadow": _diag_shadow,
+    }
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(request):
     confirm_health = confirmation.health(state)
     cfg = confirmation.settings()
     telegram_ready = bool(env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID"))
-    confirm_health.update(ctrader_connected=ct.ready.is_set(), telegram_configured=telegram_ready)
+    confirm_health.update(ctrader_connected=ct.ready.is_set(), telegram_configured=telegram_ready, allow_legacy_v6=cfg.allow_legacy_v6)
     if not cfg.enabled:
         confirm_health["next_step"] = "set CONFIRMATION_SYSTEM_ENABLED=true and CONFIRMATION_MODE=live, then redeploy"
     elif not ct.ready.is_set():
@@ -2004,20 +2198,26 @@ async def health(request):
         confirm_health["next_step"] = "call watch_v6 or watch_v13 to register a setup"
     else:
         confirm_health["next_step"] = "evaluating registered setups"
-    _, zf_engine = _get_zf()
+    zf_db, zf_engine = _get_zf()
     zf_sum = zf_engine.status_summary()
+    live_chk = zf_check_live_readiness(zf_engine.config, _zf_broker_specs())
     return JSONResponse({
         "status": "ok",
+        "operating_mode": zf_engine.config.operating_mode,
         "ctrader": "connected" if ct.ready.is_set() else "disconnected",
         "trading": False,
         "v6_watches": len(v6.ensure_state(state)["watches"]),
         "v13_setups": len(old.ensure_state(state, "v13")["setups"]),
         "confirmation": confirm_health,
         "zf_v6": {
+            "operating_mode": zf_engine.config.operating_mode,
             "mode": zf_sum["mode"],
             "policy_version": zf_sum["policy_version"],
             "contract_version": zf_sum["contract_version"],
             "live_enter_now_enabled": zf_sum["live_enter_now_enabled"],
+            "live_readiness": live_chk,
+            "db": zf_db.readiness_info(),
+            "db_path_source": zf_engine.config.db_path_source,
             "db_schema_version": zf_sum["db_schema_version"],
             "active_setups": sum(
                 1 for s in zf_sum["setups"] if s["engine_status"] in ("WATCHING", "CONFIRMED_AWAITING_ENTRY")
@@ -2064,6 +2264,7 @@ async def main():
     cid = env("CTRADER_CLIENT_ID")  # not a secret (it appears in OAuth links); the shape explains auth failures
     log.info("cTrader client id %s…%s, %d chars, %s", cid[:6], cid[-3:], len(cid),
              "format ok" if re.fullmatch(r"\d+_[A-Za-z0-9]+", cid) else "UNEXPECTED format (expected 12345_abc…)")
+    _get_zf()  # initialize SQLite migrations & log DB/operating-mode readiness immediately on startup
     app = build_app(secret)
     # access_log off: every request line would print the secret URL into the logs
     port = int(env("PORT") or env("SERVER_PORT") or "8080")   # SERVER_PORT: the port a panel such as Wispbyte assigns
@@ -2072,7 +2273,8 @@ async def main():
                                               confirmation.run(CONFIRM), tunnel(port),
                                               telegram_commands.poll(state, lambda: env("TELEGRAM_BOT_TOKEN"),
                                                                      lambda: env("TELEGRAM_CHAT_ID"), save,
-                                                                     _run_clear_v6, _run_clear_v13, telegram_reply))]
+                                                                     _run_clear_v6, _run_clear_v13, telegram_reply,
+                                                                     v6_diag=_build_v6_telegram_diagnostics()))]
     try:
         await server.serve()
     finally:
