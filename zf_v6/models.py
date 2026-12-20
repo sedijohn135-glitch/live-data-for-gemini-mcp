@@ -545,13 +545,13 @@ def compute_model_execution_zone(
                 continue
             if side == "SHORT":
                 wick_in = b.high >= pda_lo and b.low <= pda_hi
-                body_out = max(b.open, b.close) <= pda_lo or (b.close < pda_lo and b.open <= pda_hi)
+                body_out = max(b.open, b.close) <= pda_lo
                 ok_dir = b.close < b.open or b.upper_wick >= b.body
                 if wick_in and b.close < pda_hi and body_out and ok_dir:
                     rej_bar = b
             else:
                 wick_in = b.low <= pda_hi and b.high >= pda_lo
-                body_out = min(b.open, b.close) >= pda_hi or (b.close > pda_hi and b.open >= pda_lo)
+                body_out = min(b.open, b.close) >= pda_hi
                 ok_dir = b.close > b.open or b.lower_wick >= b.body
                 if wick_in and b.close > pda_lo and body_out and ok_dir:
                     rej_bar = b

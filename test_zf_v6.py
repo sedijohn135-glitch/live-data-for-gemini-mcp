@@ -52,7 +52,7 @@ def base_short_contract(
     *,
     setup_id: str = "XAU-TEST-1",
     setup_version: int = 1,
-    primary_model: int = 7,
+    primary_model: int = 4,  # Canonical SKILL.md §07.B #4 = Turtle Soup (immediate on confirmed close)
     exec_method: str = "MARKET_ON_CONFIRMED_CLOSE",
     post_action: str = "EXECUTE_IMMEDIATELY_ON_QUOTE",
     retracement_required: bool = False,
@@ -103,7 +103,7 @@ def base_short_contract(
             "setup_id": setup_id,
             "setup_version": setup_version,
             "strategy_version": "MULTISNIPER07_v6.0",
-            "contract_version": "6.0",
+            "contract_version": "6.1",
             "symbol": "XAUUSD",
             "side": "SHORT",
             "scenario_priority": 1,
@@ -318,6 +318,15 @@ def test_contract_validation_and_schema():
     assert len(ENTRY_MODEL_REGISTRY) == 22
     assert len(STRATEGY_CONFLICTS) == 14
 
+    # Deprecated v6.0 contract (misnumbered model IDs) MUST be rejected explicitly
+    old_ver = base_short_contract()
+    old_ver["identity"]["contract_version"] = "6.0"
+    try:
+        parse_and_validate_contract(old_ver, XAU_SPEC)
+        raise AssertionError("deprecated v6.0 contract must be rejected")
+    except ValueError as e:
+        assert "DEPRECATED" in str(e)
+
     # Free-text trigger rejected
     bad = base_short_contract()
     bad["trap_context"]["required_trap_completion"] = "wait for sweep then enter"
@@ -505,7 +514,7 @@ def test_19_edge_scenarios():
         db1.close()
         db2 = ZFDatabase(p)
         e2 = ZeroFloatEngine(db2, ZFConfig(mode="paper", live_enter_now_enabled=False))
-        assert e2.db.schema_version() == 2
+        assert e2.db.schema_version() == 3
         res_out = e2.evaluate_setup("RESTART-1", 1, tick=t_now, raw_bars_by_tf=bars, connected=True, now_ms=T0 + 15 * MIN_MS)
         assert res_out.engine_status == "EXECUTABLE_ALERTED"
         db2.close()

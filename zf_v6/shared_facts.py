@@ -52,7 +52,7 @@ def _effective_resolutions(contract: dict, mode: str, paper_dev_profile: str) ->
             "C07_FVG_BOUNDARY_BODY_VS_WICK": "WICK_BOUNDARY",
             "C08_SHADOW_DELTA_TIMEFRAME": "CONTRACT_EXPLICIT_SHADOW_DELTA",
             "C09_CONVICTION_B_HTF_ALIGNMENT": "REQUIRE_HTF_ALIGNMENT_FOR_B",
-            "C10_TRAP_SCORE_FORMULA": "PROPOSED_9_COMPONENT_RUBRIC_PAPER_ONLY",
+            "C10_TRAP_SCORE_FORMULA": "PROPOSED_9_COMPONENT_PAPER_ONLY",
             "C11_SL_BEYOND_PDA_VS_SWEEP": "BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD",
             "C12_KILL_ZONE_WINDOWS": "EXPLICIT_CONTRACT_ALLOWED_KILL_ZONES",
             "C13_XAUUSD_PIP_SIZE": "BROKER_PIP_POSITION",
@@ -274,7 +274,12 @@ def evaluate_ilos_v2(
     obj_col_req = ilos.get("objective_collection_required")
     transition_ast = ilos.get("objective_transition_conditions")
 
-    m_bars = bars_by_tf.get("M5") or bars_by_tf.get("M1") or []
+    # Check both closed M1 and M5 bars so objective collection is recognized immediately on finalized M1
+    # without waiting for an enclosing M5 candle to close!
+    m_bars = sorted(
+        list(bars_by_tf.get("M1") or []) + list(bars_by_tf.get("M5") or []),
+        key=lambda x: x.close_ms,
+    )
 
     def _check_level_swept(obj: dict | None) -> int | None:
         if not obj:

@@ -41,7 +41,7 @@
           "const": "MULTISNIPER07_v6.0"
         },
         "contract_version": {
-          "const": "6.0"
+          "const": "6.1"
         },
         "symbol": {
           "type": "string"
@@ -196,6 +196,8 @@
           "enum": [
             "ANY_OF",
             "ALL_OF",
+            "M5_ONLY",
+            "M15_ONLY",
             "UNRESOLVED"
           ]
         },
@@ -232,6 +234,34 @@
           "required": [
             "level",
             "side"
+          ]
+        },
+        "original_primary_objective": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "scenario_objective": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "objective_collection_required": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "objective_transition_conditions": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/condition"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "secondary_liquidity_objective": {
@@ -528,6 +558,12 @@
           ],
           "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
         },
+        "nested_subzone_authorized": {
+          "type": "boolean"
+        },
+        "nested_subzone_reason": {
+          "type": "string"
+        },
         "pda_rank": {
           "enum": [
             1,
@@ -578,6 +614,14 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 22
+        },
+        "confluence_models": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 22
+          }
         },
         "model_parameters": {
           "type": "object"
@@ -706,6 +750,12 @@
             "TP3",
             "DOL",
             "UNRESOLVED"
+          ]
+        },
+        "dual_target_rr": {
+          "type": [
+            "object",
+            "null"
           ]
         },
         "maximum_spread": {

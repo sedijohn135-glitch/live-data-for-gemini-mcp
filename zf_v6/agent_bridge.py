@@ -196,6 +196,21 @@ def run_unified_agents(
 
     # 3. Quality Controller & Consensus (advisory score only!)
     data["reports"] = {k: v for k, v in raw_reports.items() if k != "intake"}
+    data["specs"] = {mod.SPEC.key: mod.SPEC for mod in (zone_touch, metrics, *SPECIALISTS)}
+    data["available"] = {
+        "m1": bool(data["m1"]),
+        "m5": bool(data["m5"]),
+        "h1": bool(data["h1"]),
+        "h4": bool(data["h4"]),
+        "d1": bool(data["d1"]),
+        "h4Up": data["h4Up"] is not None,
+        "news": data["news"] is not None,
+        "spread": data["spread"] is not None,
+        "spreadBaseline": data["spreadBaseline"] is not None,
+        "bid": data["bid"] is not None,
+        "ask": data["ask"] is not None,
+        "dataAgeMs": data["dataAgeMs"] is not None,
+    }
     data["used"] = used
     qc_rep = call(quality, data)
     raw_reports["qc"] = qc_rep

@@ -1,0 +1,1830 @@
+{
+  "policy_version": "unified_v6_1.0",
+  "server_controlled": true,
+  "gemini_can_relax_hard_rules": false,
+  "agent_count_registered": 32,
+  "supervisor_included": true,
+  "total_modules": 33,
+  "agents": [
+    {
+      "index": 1,
+      "key": "intake",
+      "module": "confirmation/agents/intake.py",
+      "agent_name": "SetupIntakeAgent",
+      "stage": "INTAKE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SAFETY_GATE",
+      "replaces_or_consumes": "Consumes v6.1 contract validation (rejects mixed flat+JSON, mismatched real_zone vs pda, deprecated 6.0 IDs).",
+      "missing_data_behavior": "FAIL_CLOSED_REJECT",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 2,
+      "key": "zoneTouch",
+      "module": "confirmation/agents/zone_touch.py",
+      "agent_name": "ZoneTouchAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Consumes shared_facts zone touch + explicit invalidation_level (NEVER kills setup at outer zone edge while inside invalidation_level).",
+      "missing_data_behavior": "WAIT_MISSING_BARS",
+      "can_block_enter_now": true,
+      "critical_safety_override": false
+    },
+    {
+      "index": 3,
+      "key": "metrics",
+      "module": "confirmation/agents/metrics.py",
+      "agent_name": "MetricsAgent",
+      "stage": "LINE",
+      "policy_status": "ADVISORY",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Consumes closed Bid candle cache for diagnostic stats only (no artificial min-candle delay).",
+      "missing_data_behavior": "ADVISORY_NO_DATA",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 4,
+      "key": "priceAction",
+      "module": "confirmation/agents/price_action.py",
+      "agent_name": "PriceActionAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Consumes canonical shared_facts displacement/FVG/IFVG/rejection (SELL comparison bug fixed + mirrored tests).",
+      "missing_data_behavior": "WAIT_MISSING_BARS",
+      "can_block_enter_now": true,
+      "critical_safety_override": false
+    },
+    {
+      "index": 5,
+      "key": "marketStructure",
+      "module": "confirmation/agents/structure.py",
+      "agent_name": "MarketStructureAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Consumes canonical non-repainting structure/MSS/BOS/CISD from shared_facts (single definition; respects C03/C06/C14).",
+      "missing_data_behavior": "WAIT_MISSING_BARS",
+      "can_block_enter_now": true,
+      "critical_safety_override": false
+    },
+    {
+      "index": 6,
+      "key": "liquidity",
+      "module": "confirmation/agents/liquidity.py",
+      "agent_name": "LiquidityAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Consumes canonical BSL/SSL sweep + Shadow Delta from shared_facts (SELL sweep bug fixed + mirrored tests).",
+      "missing_data_behavior": "WAIT_MISSING_BARS",
+      "can_block_enter_now": true,
+      "critical_safety_override": false
+    },
+    {
+      "index": 7,
+      "key": "momentum",
+      "module": "confirmation/agents/momentum.py",
+      "agent_name": "MomentumAgent",
+      "stage": "LINE",
+      "policy_status": "MODEL_REQUIRED",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Directional/pullback check when model requires; NO 3-5 bar lag, NO 0.5R bonus, NO generic chop block for valid retracement.",
+      "missing_data_behavior": "MODEL_DEPENDENT_WAIT",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 8,
+      "key": "riskReward",
+      "module": "confirmation/agents/risk.py",
+      "agent_name": "RiskRewardAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Consumes exact Decimal BUY ASK / SELL BID SL, TP1-3, spread buffer, C01 dual-target RR from zf_v6/risk.py.",
+      "missing_data_behavior": "FAIL_CLOSED_NO_QUOTE",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 9,
+      "key": "invalidation",
+      "module": "confirmation/agents/invalidation.py",
+      "agent_name": "InvalidationAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Consumes canonical explicit invalidation_level M5/M15 body-close operator (C04); distinguishes zone degradation vs permanent invalidation.",
+      "missing_data_behavior": "WAIT_MISSING_BARS",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 10,
+      "key": "session",
+      "module": "confirmation/agents/session.py",
+      "agent_name": "SessionTimingAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Consumes DST-aware America/New_York Kill Zones, Silver Bullets, Macros, NY Lunch deadzone (C12).",
+      "missing_data_behavior": "FAIL_CLOSED_UNKNOWN_TIME",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 11,
+      "key": "news",
+      "module": "confirmation/agents/news.py",
+      "agent_name": "NewsRiskAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SAFETY_GATE",
+      "replaces_or_consumes": "High-impact USD news window (\u00b130m) protection; missing/stale calendar is explicit UNAVAILABLE (never PASS).",
+      "missing_data_behavior": "WAIT_NEWS_UNAVAILABLE",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 12,
+      "key": "spread",
+      "module": "confirmation/agents/spread.py",
+      "agent_name": "SpreadRiskAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SAFETY_GATE",
+      "replaces_or_consumes": "Static max_spread + relative >=4x median anomaly check; missing baseline is BASELINE_PENDING (never proof spread is normal).",
+      "missing_data_behavior": "WAIT_BASELINE_PENDING_OR_POLICY",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 13,
+      "key": "feed",
+      "module": "confirmation/agents/feed.py",
+      "agent_name": "FeedIntegrityAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SAFETY_GATE",
+      "replaces_or_consumes": "Consumes EventMarketCache + OrderedEventQueue health (freshness, gaps, out-of-order, clock skew, overflow, reconnect uncertainty).",
+      "missing_data_behavior": "FAIL_CLOSED_UNRELIABLE_FEED",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 14,
+      "key": "patterns",
+      "module": "confirmation/agents/patterns.py",
+      "agent_name": "CandlestickPatternAgent",
+      "stage": "LINE",
+      "policy_status": "MODEL_REQUIRED",
+      "ownership": "ADVISORY_CONTEXT",
+      "replaces_or_consumes": "19 classic patterns are ADVISORY by default; STRONG_OPPOSITE_PATTERN retained as safety signal/context when model-relevant.",
+      "missing_data_behavior": "ADVISORY_NO_DATA",
+      "can_block_enter_now": false,
+      "critical_safety_override": true
+    },
+    {
+      "index": 15,
+      "key": "htf",
+      "module": "confirmation/agents/htf.py",
+      "agent_name": "HTFContextAgent",
+      "stage": "LINE",
+      "policy_status": "MODEL_REQUIRED",
+      "ownership": "LIVE_CONTEXT",
+      "replaces_or_consumes": "Live D1/H4/H1 structure, PDH/PDL, FVG/OB & obstacle R from broker cache (missing HTF != ALIGNED!).",
+      "missing_data_behavior": "WAIT_MISSING_HTF_WHEN_REQUIRED",
+      "can_block_enter_now": false,
+      "critical_safety_override": true
+    },
+    {
+      "index": 16,
+      "key": "ltf",
+      "module": "confirmation/agents/ltf.py",
+      "agent_name": "LTFAlignmentAgent",
+      "stage": "LINE",
+      "policy_status": "MODEL_REQUIRED",
+      "ownership": "SHARED_FACT_CONSUMER",
+      "replaces_or_consumes": "Model-relevant M1/M5 alignment without arbitrary extra closed M1 lag after confirmation.",
+      "missing_data_behavior": "ADVISORY_IF_NOT_REQUIRED",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 17,
+      "key": "volatility",
+      "module": "confirmation/agents/volatility.py",
+      "agent_name": "VolatilityAgent",
+      "stage": "LINE",
+      "policy_status": "ADVISORY",
+      "ownership": "LIVE_CONTEXT",
+      "replaces_or_consumes": "ADR/compression/expansion context; extreme-volatility safety flag preserved.",
+      "missing_data_behavior": "ADVISORY_NO_DATA",
+      "can_block_enter_now": false,
+      "critical_safety_override": true
+    },
+    {
+      "index": 18,
+      "key": "intermarket",
+      "module": "confirmation/agents/intermarket.py",
+      "agent_name": "IntermarketSMTAgent",
+      "stage": "LINE",
+      "policy_status": "MODEL_REQUIRED",
+      "ownership": "ADVISORY_CONTEXT",
+      "replaces_or_consumes": "SMT twin divergence ADVISORY unless explicitly required by model/contract; never blocks when twin feed unused.",
+      "missing_data_behavior": "ADVISORY_NO_DATA",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 19,
+      "key": "manipulation",
+      "module": "confirmation/agents/manipulation.py",
+      "agent_name": "ManipulationAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SAFETY_GATE",
+      "replaces_or_consumes": "Critical stop-run/Type 4/Type 6 manipulation proof merged with zf_v6/trap.py observable proxy checks.",
+      "missing_data_behavior": "WAIT_MISSING_BARS",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 20,
+      "key": "falseConfirm",
+      "module": "confirmation/agents/false_confirm.py",
+      "agent_name": "FalseConfirmationAgent",
+      "stage": "LINE",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SAFETY_GATE",
+      "replaces_or_consumes": "Devil's advocate major false-confirmation proof (erased push, opposite engulfing, close back inside) except valid model retracements.",
+      "missing_data_behavior": "ADVISORY_IF_NO_PROOF",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 21,
+      "key": "historian",
+      "module": "confirmation/agents/historian.py",
+      "agent_name": "HistorianAgent",
+      "stage": "LINE",
+      "policy_status": "ADVISORY",
+      "ownership": "ADVISORY_CONTEXT",
+      "replaces_or_consumes": "Analog base rate & NY hour stats are strictly ADVISORY; insufficient analogs NEVER block a valid setup.",
+      "missing_data_behavior": "ADVISORY_NO_DATA",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 22,
+      "key": "institution",
+      "module": "confirmation/agents/institution.py",
+      "agent_name": "InstitutionalFootprintAgent",
+      "stage": "LINE",
+      "policy_status": "MODEL_REQUIRED",
+      "ownership": "LIVE_CONTEXT",
+      "replaces_or_consumes": "Absorption/distribution/tick volume footprint context; required only when model/policy explicitly specifies.",
+      "missing_data_behavior": "ADVISORY_IF_NOT_REQUIRED",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 23,
+      "key": "magnets",
+      "module": "confirmation/agents/magnets.py",
+      "agent_name": "MagnetsAgent",
+      "stage": "LINE",
+      "policy_status": "MODEL_REQUIRED",
+      "ownership": "LIVE_CONTEXT",
+      "replaces_or_consumes": "Forward M5+ obstacle/return magnets context; hybrid resumption waits only when explicitly authorized.",
+      "missing_data_behavior": "ADVISORY_IF_NOT_REQUIRED",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 24,
+      "key": "qc",
+      "module": "confirmation/agents/quality.py",
+      "agent_name": "QualityControllerAgent",
+      "stage": "OVERSIGHT",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SAFETY_GATE",
+      "replaces_or_consumes": "Audits agent contradictions, missing required inputs, unsupported claims, stale/corrupt snapshots.",
+      "missing_data_behavior": "FAIL_CLOSED_POOR_QUALITY",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 25,
+      "key": "consensus",
+      "module": "confirmation/agents/consensus.py",
+      "agent_name": "ConsensusAgent",
+      "stage": "OVERSIGHT",
+      "policy_status": "ADVISORY",
+      "ownership": "ADVISORY_CONTEXT",
+      "replaces_or_consumes": "Legacy weighted 0-100 score kept strictly diagnostic/advisory; score=100 CANNOT bypass any mandatory gate!",
+      "missing_data_behavior": "ADVISORY_NO_DATA",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 26,
+      "key": "final",
+      "module": "confirmation/agents/final.py",
+      "agent_name": "FinalDecisionAgent",
+      "stage": "OVERSIGHT",
+      "policy_status": "NOT_APPLICABLE",
+      "ownership": "REPLACED_BY_UNIFIED_FINAL",
+      "replaces_or_consumes": "Superseded for unified V6 by single zf_v6/unified_authority.py (preserved unchanged for V13/legacy).",
+      "missing_data_behavior": "DELEGATED_TO_UNIFIED",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 27,
+      "key": "inspector",
+      "module": "confirmation/agents/inspector.py",
+      "agent_name": "FinalInspectorAgent",
+      "stage": "OUTPUT",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "SAFETY_GATE",
+      "replaces_or_consumes": "Unified FinalInspector checks raw live Bid/Ask, Decimal SL/TP/RR, canonical model, fresh non-dup alert & Telegram fields.",
+      "missing_data_behavior": "FAIL_CLOSED_PRODUCT_DEFECT",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    },
+    {
+      "index": 28,
+      "key": "reporter",
+      "module": "confirmation/agents/reporter.py",
+      "agent_name": "TelegramReporterAgent",
+      "stage": "OUTPUT",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "POST_SIGNAL",
+      "replaces_or_consumes": "Unified concise \u00a714 Telegram ticket formatter dispatched strictly via transactional zf_outbox.",
+      "missing_data_behavior": "SUPPRESS_NO_SEND",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 29,
+      "key": "manager",
+      "module": "confirmation/agents/manager.py",
+      "agent_name": "TradeHealthManagerAgent",
+      "stage": "POST_SIGNAL",
+      "policy_status": "NOT_APPLICABLE",
+      "ownership": "POST_SIGNAL",
+      "replaces_or_consumes": "Preserved for post-signal monitoring (clearly labeled USER_CONFIRMED_ENTRY vs HYPOTHETICAL_OUTCOME).",
+      "missing_data_behavior": "NO_OP_PRE_SIGNAL",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 30,
+      "key": "first30",
+      "module": "confirmation/agents/first30.py",
+      "agent_name": "First30MinAgent",
+      "stage": "POST_SIGNAL",
+      "policy_status": "NOT_APPLICABLE",
+      "ownership": "POST_SIGNAL",
+      "replaces_or_consumes": "Preserved for first-30m post-signal false-confirmation alert on hypothetical/confirmed entries.",
+      "missing_data_behavior": "NO_OP_PRE_SIGNAL",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 31,
+      "key": "hunter",
+      "module": "confirmation/agents/hunter.py",
+      "agent_name": "StopHuntAgent",
+      "stage": "POST_SIGNAL",
+      "policy_status": "NOT_APPLICABLE",
+      "ownership": "POST_SIGNAL",
+      "replaces_or_consumes": "Preserved post-SL/invalidation; derived -SH / -RT setups tagged ADVISORY_CANDIDATE (cannot auto-authorize real entry).",
+      "missing_data_behavior": "NO_OP_PRE_SIGNAL",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 32,
+      "key": "accountant",
+      "module": "confirmation/agents/accountant.py",
+      "agent_name": "AccountantAgent",
+      "stage": "POST_SIGNAL",
+      "policy_status": "NOT_APPLICABLE",
+      "ownership": "POST_SIGNAL",
+      "replaces_or_consumes": "Preserved with strict separation: SIGNAL_SENT / PAPER_POSITION / USER_CONFIRMED_ENTRY / ACTUAL_CONFIRMED_EXIT / HYPOTHETICAL_OUTCOME.",
+      "missing_data_behavior": "NO_OP_PRE_SIGNAL",
+      "can_block_enter_now": false,
+      "critical_safety_override": false
+    },
+    {
+      "index": 33,
+      "key": "supervisor",
+      "module": "confirmation/agents/supervisor.py",
+      "agent_name": "SupervisorAgent",
+      "stage": "SUPERVISOR",
+      "policy_status": "HARD_REQUIRED",
+      "ownership": "OVERSIGHT",
+      "replaces_or_consumes": "Spot checks, stuck-line, agent probation, critical error/health veto, and post-mortem diagnostics.",
+      "missing_data_behavior": "FAIL_CLOSED_CRITICAL_FAULT",
+      "can_block_enter_now": true,
+      "critical_safety_override": true
+    }
+  ],
+  "gate_mappings": [
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "quality",
+      "unified_key": "U05_FEED_AND_DATA_HEALTH",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Merged with qc + zf_v6 feed health."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "hardBlock",
+      "unified_key": "U06_HARD_SAFETY_BLOCKS",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Aggregates feed/news/spread/invalidation/supervisor hard blocks."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "zoneTouch",
+      "unified_key": "U18_PDA_AND_ZONE_VALID",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Consumes shared_facts zone touch; does NOT kill setup at outer zone edge."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "entryWindow",
+      "unified_key": "U03_SETUP_NOT_EXPIRED",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Contract valid_until replaces silent 3h window."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "requiredSweep",
+      "unified_key": "U11_COLLECTION_SWEEP",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "SELL-side bug fixed; unified Decimal sweep check."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "requiredMss",
+      "unified_key": "U14_COLLECTION_MSS",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Explicit C03/C06/C14 non-repainting shift."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "requiredIfvg",
+      "unified_key": "U16_OPPOSING_FVG_IFVG",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "SELL-side bug fixed; dynamic approach opposing FVG body-close."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "priceAction",
+      "unified_key": "U13_COLLECTION_DISPLACEMENT_FVG",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Unified displacement/FVG/rejection."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "ltf",
+      "unified_key": "U24_MODEL_LTF_CONTEXT",
+      "migration": "MODEL_CONDITIONAL",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "Only blocks when model requires LTF alignment; no extra closed M1 wait."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "structure",
+      "unified_key": "U14_COLLECTION_MSS",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Single non-repainting structure owner."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "liquidity",
+      "unified_key": "U11_COLLECTION_SWEEP",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Single BSL/SSL sweep + Shadow Delta owner."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "momentum",
+      "unified_key": "U25_MOMENTUM_CONTEXT",
+      "migration": "MODEL_CONDITIONAL",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "No 3-5 bar lag, no 0.5R bonus, no arbitrary chop block."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "reaction",
+      "unified_key": "U25_MOMENTUM_CONTEXT",
+      "migration": "MODEL_CONDITIONAL",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "Folded into model-aware reaction check."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "institution",
+      "unified_key": "U26_INSTITUTION_FOOTPRINT",
+      "migration": "MODEL_CONDITIONAL",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "Model-conditional footprint check."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "magnets",
+      "unified_key": "U27_MAGNETS_HYBRID_CONTEXT",
+      "migration": "MODEL_CONDITIONAL",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "Model-conditional magnet obstacle check."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "resumption",
+      "unified_key": "U27_MAGNETS_HYBRID_CONTEXT",
+      "migration": "MODEL_CONDITIONAL",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "Only when hybrid resumption mode explicitly authorized."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "riskReward",
+      "unified_key": "U21_SL_AND_LIVE_RR",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Exact Decimal BUY ASK / SELL BID SL/TP/RR."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "liveRR",
+      "unified_key": "U21_SL_AND_LIVE_RR",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Unified live RR with C01 dual-target support."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "falseProof",
+      "unified_key": "U19_FALSE_CONFIRM_PROOF",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Critical devil's advocate veto retained (retracement-aware)."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "htfObstacle",
+      "unified_key": "U28_HTF_LIVE_CONTEXT",
+      "migration": "MODEL_CONDITIONAL",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "Live H1/H4/D1 obstacle check from broker cache."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "histEdge",
+      "unified_key": "U29_ADVISORY_HISTORIAN",
+      "migration": "ADVISORY",
+      "policy_status": "ADVISORY",
+      "note": "Insufficient analogs never block valid execution."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "coreSupporters",
+      "unified_key": "U30_ADVISORY_CONSENSUS_SCORE",
+      "migration": "ADVISORY",
+      "policy_status": "ADVISORY",
+      "note": "Replaced by model-specific mandatory gates; no board-vote waiting."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "conflict",
+      "unified_key": "U20_QC_AND_SUPERVISOR_OK",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Contradictions checked by QC without generic board scoring."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "confidence",
+      "unified_key": "U30_ADVISORY_CONSENSUS_SCORE",
+      "migration": "ADVISORY",
+      "policy_status": "ADVISORY",
+      "note": "Diagnostic metric only; never overrides mandatory gates."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "majorRisks",
+      "unified_key": "U06_HARD_SAFETY_BLOCKS",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "News/spread/feed/manipulation/falseProof safety flags retained."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "adverseHTF",
+      "unified_key": "U09_ILOS_THESIS_AND_OBJECTIVE",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Unified live HTF + locked objective + scenario transition check."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "h4Trend",
+      "unified_key": "U28_HTF_LIVE_CONTEXT",
+      "migration": "REPLACED",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "Replaced H4-only rule with full D1/H4/H1 live context."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "score",
+      "unified_key": "U30_ADVISORY_CONSENSUS_SCORE",
+      "migration": "ADVISORY",
+      "policy_status": "ADVISORY",
+      "note": "Score 100 cannot bypass mandatory gates; score cannot delay valid entry."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "weakEvidence",
+      "unified_key": "U20_QC_AND_SUPERVISOR_OK",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Required inputs missing -> explicit WAIT/UNAVAILABLE, never PASS."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "board",
+      "unified_key": "U30_ADVISORY_CONSENSUS_SCORE",
+      "migration": "ADVISORY",
+      "policy_status": "ADVISORY",
+      "note": "No waiting for additional board votes after technical completion."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "coolDown",
+      "unified_key": "U31_DAILY_LOSS_COOLDOWN_POLICY",
+      "migration": "RETAINED",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "Preserved as separately configurable server risk-policy toggle."
+    },
+    {
+      "source": "ORIGINAL_32",
+      "old_key": "alreadySent",
+      "unified_key": "U32_OUTBOX_DEDUP_FRESHNESS",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Transactional SQLite zf_outbox + dedup_key."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "01_contract_version_valid",
+      "unified_key": "U01_CONTRACT_AND_REGISTRY_VALID",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Bumped to v6.1; rejects deprecated 6.0 IDs."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "02_single_primary_model",
+      "unified_key": "U02_SINGLE_PRIMARY_MODEL",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Enforces strictly 1 model 1..22; rejects 15/16 standalone."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "03_setup_not_expired",
+      "unified_key": "U03_SETUP_NOT_EXPIRED",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Contract valid_until check."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "04_broker_connected",
+      "unified_key": "U04_BROKER_CONNECTED",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "cTrader live connectivity."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "05_feed_data_reliable",
+      "unified_key": "U05_FEED_AND_DATA_HEALTH",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Adds queue overflow & reconnect uncertainty checks."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "06_not_invalidated",
+      "unified_key": "U07_PERMANENT_INVALIDATION",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Explicit invalidation_level M5/M15 body close (C04)."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "07_session_kill_zone",
+      "unified_key": "U08_SESSION_KILL_ZONE",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "DST-aware NY Kill Zone + model window check."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "08_not_ny_lunch_deadzone",
+      "unified_key": "U08_SESSION_KILL_ZONE",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Absolute NY Lunch 12:00-13:00 NY block (post-lunch >=13:00 allowed)."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "09_market_open",
+      "unified_key": "U08_SESSION_KILL_ZONE",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Weekend/rollover market-open check."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "10_ilos_objective_locked_unhit",
+      "unified_key": "U09_ILOS_THESIS_AND_OBJECTIVE",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Supports original locked obj + scenario obj + authorized transition."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "11_ilos_htf_context_valid",
+      "unified_key": "U28_HTF_LIVE_CONTEXT",
+      "migration": "MERGED",
+      "policy_status": "MODEL_REQUIRED",
+      "note": "Merged with live htf agent D1/H4/H1 context."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "12_trap_phase_complete",
+      "unified_key": "U10_TRAP_CYCLE_COMPLETE",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Observable trap cycle + C10 proposed rubric guard."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "13_collection_sweep",
+      "unified_key": "U11_COLLECTION_SWEEP",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Canonical sweep check."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "14_shadow_delta_non_standalone",
+      "unified_key": "U12_SHADOW_DELTA_CHECK",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Directional >=3x body + explicit doji handling (C08)."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "15_collection_displacement_fvg",
+      "unified_key": "U13_COLLECTION_DISPLACEMENT_FVG",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Explicit C05 displacement + FVG check."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "16_collection_post_sweep_mss",
+      "unified_key": "U14_COLLECTION_MSS",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Explicit C03/C06/C14 non-repainting shift."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "17_collection_grade_authorized",
+      "unified_key": "U15_COLLECTION_GRADE",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Separated from Conviction (C09)."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "18_opposing_fvg_ifvg",
+      "unified_key": "U16_OPPOSING_FVG_IFVG",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Approach-created opposing FVG body-close inversion (C07)."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "19_no_type4_choch_trap",
+      "unified_key": "U17_MANIPULATION_TRAPS",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Merged with manipulation agent critical trap proofs."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "20_no_type6_lure_as_disp",
+      "unified_key": "U17_MANIPULATION_TRAPS",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Excludes lure bars from displacement evidence."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "21_pda_valid",
+      "unified_key": "U18_PDA_AND_ZONE_VALID",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Single PDA validity + nested subzone cross-check + live breaker."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "22_macro_conditions",
+      "unified_key": "U22_CONTRACT_AST_GATES",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Structured macro AST."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "23_failed_original_gates_reeval",
+      "unified_key": "U22_CONTRACT_AST_GATES",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Re-evaluates NO TRADE initial failed gates dynamically."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "24_mandatory_gates_ast",
+      "unified_key": "U22_CONTRACT_AST_GATES",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Mandatory AST conditions."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "25_no_forbidden_condition",
+      "unified_key": "U22_CONTRACT_AST_GATES",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Forbidden AST conditions."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "26_spread_within_limit",
+      "unified_key": "U06_HARD_SAFETY_BLOCKS",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Static max_spread + relative >=4x baseline anomaly."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "27_sl_and_live_rr",
+      "unified_key": "U21_SL_AND_LIVE_RR",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Structural SL + live RR (C01 dual-target + C11 + C13)."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "28_execution_model_and_price",
+      "unified_key": "U23_MODEL_TRIGGER_AND_PRICE",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Per-model trigger + zero generic fallback + immediate vs retracement."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "29_no_same_ts_invalidation_race",
+      "unified_key": "U07_PERMANENT_INVALIDATION",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Same-timestamp invalidation beats confirmation."
+    },
+    {
+      "source": "ZF_V6_30",
+      "old_key": "30_grade_and_conviction_authorized",
+      "unified_key": "U15_COLLECTION_GRADE",
+      "migration": "MERGED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Grade & Conviction evaluated separately (C09)."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "hold_ms_60s",
+      "unified_key": "NONE",
+      "migration": "REMOVED_WITH_JUSTIFICATION",
+      "policy_status": "NOT_APPLICABLE",
+      "note": "Removed for unified V6 Zero Float profile (artificial delay, not in SKILL.md)."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "min_hold_clamp_2s",
+      "unified_key": "NONE",
+      "migration": "REMOVED_WITH_JUSTIFICATION",
+      "policy_status": "NOT_APPLICABLE",
+      "note": "Removed for unified V6 Zero Float profile (artificial delay)."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "require_new_m1",
+      "unified_key": "NONE",
+      "migration": "REMOVED_WITH_JUSTIFICATION",
+      "policy_status": "NOT_APPLICABLE",
+      "note": "Removed for unified V6 Zero Float profile (extra closed M1 after full confirmation)."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "legacy_0.5R_trigger",
+      "unified_key": "NONE",
+      "migration": "REMOVED_WITH_JUSTIFICATION",
+      "policy_status": "NOT_APPLICABLE",
+      "note": "Removed (not in Zero Float strategy modules; already removed in v6.py/momentum.py)."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "liveAcceptance_0.5ATR",
+      "unified_key": "NONE",
+      "migration": "REMOVED_WITH_JUSTIFICATION",
+      "policy_status": "NOT_APPLICABLE",
+      "note": "Removed for unified V6 Zero Float profile (artificial 0.5 ATR post-entry move)."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "momentum_3_5_bar_lag",
+      "unified_key": "NONE",
+      "migration": "REMOVED_WITH_JUSTIFICATION",
+      "policy_status": "NOT_APPLICABLE",
+      "note": "Removed for unified V6 Zero Float profile (score-accumulation lag)."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "news_usd_30m",
+      "unified_key": "U06_HARD_SAFETY_BLOCKS",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "High-impact USD news \u00b130m veto; unavailable calendar != PASS."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "spread_4x_anomaly",
+      "unified_key": "U06_HARD_SAFETY_BLOCKS",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Relative >=4x median spread anomaly; missing baseline != NORMAL."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "queue_overflow_reconnect",
+      "unified_key": "U05_FEED_AND_DATA_HEALTH",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Queue overflow & reconnect uncertainty fail closed until resync."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "event_chronology_guard",
+      "unified_key": "U23_MODEL_TRIGGER_AND_PRICE",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Prevents retroactive pre-confirmation tick fill and out-of-order entries."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "unified_final_inspector",
+      "unified_key": "U33_FINAL_INSPECTOR",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Single final veto checking raw quote, Decimal math, model, message & freshness."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "supervisor_health_veto",
+      "unified_key": "U20_QC_AND_SUPERVISOR_OK",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Supervisor spot checks, stuck-line, probation & critical errors."
+    },
+    {
+      "source": "RUNTIME",
+      "old_key": "transactional_outbox_revalidate",
+      "unified_key": "U32_OUTBOX_DEDUP_FRESHNESS",
+      "migration": "RETAINED",
+      "policy_status": "HARD_REQUIRED",
+      "note": "Pre-dispatch quote/safety revalidation; SENT only after ACK; no blind duplicate retry."
+    }
+  ],
+  "status_label": "PAPER_ONLY_NOT_READY_FOR_PRODUCTION_CUTOVER",
+  "models_22": [
+    {
+      "model_id": 1,
+      "name": "ICT 2022",
+      "support_status": "IMPLEMENTED",
+      "default_method": "FVG_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "active_kill_zone",
+        "valid_pda",
+        "htf_context"
+      ],
+      "chronological_events": [
+        "LIQUIDITY_SWEEP",
+        "DISPLACEMENT_AND_BOS_OR_MSS",
+        "POST_SWEEP_FVG_CREATED",
+        "RETRACEMENT_INTO_FVG"
+      ],
+      "confirmation_trigger": "Closed-body BOS/MSS post-sweep creating a displacement FVG (boundary_mode explicit; SKILL #1 specifies BODY).",
+      "execution_anchor": "Post-sweep displacement FVG (edge or 50% CE per execution_method).",
+      "price_calculation": "Target zone = FVG [lower, upper] (or CE \u00b1 ce_tolerance) intersected with authorized_execution_boundaries.",
+      "invalidation_rule": "Explicit contract invalidation_level closed-body breach (M5/M15 per C04) or FVG invalidated/consumed.",
+      "expiration_rule": "Contract valid_until or kill-zone close / TP1 reached before fill.",
+      "notes": "NY KZ 07:00-09:00 or allowed contract KZ. SSL/BSL taken -> BOS/MSS -> FVG -> retracement entry inside FVG."
+    },
+    {
+      "model_id": 2,
+      "name": "Market Anchor Buy/Sell ATH",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "MODEL_SPECIFIC_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "ath_regime_verified",
+        "ssl_swept",
+        "inversion_fvg"
+      ],
+      "chronological_events": [
+        "ATH_CHECK",
+        "SSL_SWEEP",
+        "INVERSION_FVG_FORMED"
+      ],
+      "confirmation_trigger": "ATH-only model: SSL swept + Inv.FVG formed + body stays inside.",
+      "execution_anchor": "Inversion FVG edge/CE (ATH definition unquantified in SKILL.md).",
+      "price_calculation": "Not executable until exact ATH lookback & body rule are approved.",
+      "invalidation_rule": "Body close beyond Inversion FVG far edge or contract invalidation_level.",
+      "expiration_rule": "Contract valid_until.",
+      "notes": "Fail-closed: exact ATH lookback window and SELL-side symmetry not fully quantified in SKILL.md."
+    },
+    {
+      "model_id": 3,
+      "name": "ICT Price Action Model 2 Amplified",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "OB_OPEN_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "monthly_weekly_bullish",
+        "untouched_discount_pda",
+        "tue_wed_0600_et"
+      ],
+      "chronological_events": [
+        "HTF_BULLISH",
+        "WEEKLY_REVERSAL_WINDOW",
+        "DISCOUNT_PDA_TEST"
+      ],
+      "confirmation_trigger": "Monthly/Weekly bullish + untouched discount PDA, Tue-Wed 06:00 ET.",
+      "execution_anchor": "Untouched discount PDA (not quantified in SKILL.md).",
+      "price_calculation": "Not executable until exact 06:00 ET trigger tolerance and SHORT symmetry are specified.",
+      "invalidation_rule": "Contract invalidation_level.",
+      "expiration_rule": "Contract valid_until.",
+      "notes": "Fail-closed: Weekly/Monthly bias window and exact entry trigger candle rule unquantified."
+    },
+    {
+      "model_id": 4,
+      "name": "Turtle Soup",
+      "support_status": "IMPLEMENTED",
+      "default_method": "MARKET_ON_CONFIRMED_CLOSE",
+      "execution_timing": "IMMEDIATE_ON_CONFIRMED_CLOSE",
+      "required_context": [
+        "old_high_or_low_pool",
+        "active_kill_zone"
+      ],
+      "chronological_events": [
+        "OLD_HL_BREACH",
+        "CLOSE_BACK_INSIDE",
+        "RAPID_DEPARTURE_DISPLACEMENT_AND_SHIFT"
+      ],
+      "confirmation_trigger": "Confirmed sweep breach beyond old H/L + close back inside + rapid departure (displacement + post-sweep shift).",
+      "execution_anchor": "Post-confirmation executable quote (BUY ASK / SELL BID) inside authorized_execution_boundaries.",
+      "price_calculation": "Immediate execution on first eligible quote >= confirmation_ts_ms within authorized_execution_boundaries.",
+      "invalidation_rule": "Contract invalidation_level breach or sweep extreme broken before dispatch.",
+      "expiration_rule": "Contract valid_until, max_chase_price, or TP1 reached before execution.",
+      "notes": "Immediate-entry model: MUST NOT wait for an arbitrary retracement after full confirmation."
+    },
+    {
+      "model_id": 5,
+      "name": "Turtle Soup Deferred + Rejection",
+      "support_status": "IMPLEMENTED",
+      "default_method": "FIRST_VALID_RETRACEMENT",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "stop_hunt_completed",
+        "valid_pda"
+      ],
+      "chronological_events": [
+        "STOP_HUNT_BREACH",
+        "RETEST_INTO_PDA",
+        "WICK_INSIDE_BODY_OUTSIDE_REJECTION"
+      ],
+      "confirmation_trigger": "Post-stop-hunt retest bar with wick penetrating PDA and closed body remaining outside PDA + shift.",
+      "execution_anchor": "PDA edge/retest zone after rejection close.",
+      "price_calculation": "Target zone = [pda_low, pda_high] intersected with authorized_execution_boundaries; waits for post-rejection tick.",
+      "invalidation_rule": "Body closes beyond far side of PDA/invalidation_level.",
+      "expiration_rule": "Contract valid_until or TP1 reached before retest.",
+      "notes": "Iron Rule #19: MUST wait for retest + wick-inside/body-outside rejection; never enter immediately on stop hunt."
+    },
+    {
+      "model_id": 6,
+      "name": "London Silver Bullet",
+      "support_status": "IMPLEMENTED",
+      "default_method": "FVG_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "window_0300_0400_ny",
+        "prior_bms_or_mss"
+      ],
+      "chronological_events": [
+        "PRIOR_BMS",
+        "LONDON_SB_WINDOW_ACTIVE",
+        "SB_FVG_CREATED_IN_WINDOW",
+        "RETRACEMENT_INTO_FVG"
+      ],
+      "confirmation_trigger": "Active 03:00-04:00 NY Silver Bullet + prior BMS/MSS + FVG formed inside the 03:00-04:00 NY window.",
+      "execution_anchor": "Silver Bullet FVG formed inside 03:00-04:00 NY.",
+      "price_calculation": "Target zone = window FVG [lower, upper] (or CE) intersected with authorized_execution_boundaries.",
+      "invalidation_rule": "Contract invalidation_level or FVG closed-body failure.",
+      "expiration_rule": "Window ends at 04:00 NY or contract valid_until.",
+      "notes": "Iron Rule #9: Strictly 03:00-04:00 NY (DST automatic). Never 03:00-04:00 PM."
+    },
+    {
+      "model_id": 7,
+      "name": "AM Silver Bullet",
+      "support_status": "IMPLEMENTED",
+      "default_method": "FVG_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "window_1000_1100_ny",
+        "prior_bms_or_mss"
+      ],
+      "chronological_events": [
+        "PRIOR_BMS",
+        "AM_SB_WINDOW_ACTIVE",
+        "SB_FVG_CREATED_IN_WINDOW",
+        "RETRACEMENT_INTO_FVG"
+      ],
+      "confirmation_trigger": "Active 10:00-11:00 NY Silver Bullet + prior BMS/MSS + FVG formed inside the 10:00-11:00 NY window.",
+      "execution_anchor": "Silver Bullet FVG formed inside 10:00-11:00 NY.",
+      "price_calculation": "Target zone = window FVG [lower, upper] (or CE) intersected with authorized_execution_boundaries.",
+      "invalidation_rule": "Contract invalidation_level or FVG closed-body failure.",
+      "expiration_rule": "Window ends at 11:00 NY or contract valid_until.",
+      "notes": "Iron Rule #9: Strictly 10:00-11:00 NY (DST automatic)."
+    },
+    {
+      "model_id": 8,
+      "name": "PM Silver Bullet",
+      "support_status": "IMPLEMENTED",
+      "default_method": "FVG_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "window_1400_1500_ny",
+        "prior_bms_or_mss"
+      ],
+      "chronological_events": [
+        "PRIOR_BMS",
+        "PM_SB_WINDOW_ACTIVE",
+        "SB_FVG_CREATED_IN_WINDOW",
+        "RETRACEMENT_INTO_FVG"
+      ],
+      "confirmation_trigger": "Active 14:00-15:00 NY Silver Bullet + prior BMS/MSS + FVG formed inside the 14:00-15:00 NY window.",
+      "execution_anchor": "Silver Bullet FVG formed inside 14:00-15:00 NY.",
+      "price_calculation": "Target zone = window FVG [lower, upper] (or CE) intersected with authorized_execution_boundaries.",
+      "invalidation_rule": "Contract invalidation_level or FVG closed-body failure.",
+      "expiration_rule": "Window ends at 15:00 NY or contract valid_until.",
+      "notes": "Iron Rule #9: Strictly 14:00-15:00 NY (DST automatic). 15:00-16:00 NY is NOT Silver Bullet."
+    },
+    {
+      "model_id": 9,
+      "name": "OTE",
+      "support_status": "IMPLEMENTED",
+      "default_method": "OTE_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "post_bos_or_mss_impulse_leg",
+        "validated_anchor_leg"
+      ],
+      "chronological_events": [
+        "SWEEP",
+        "BOS_OR_MSS_IMPULSE_LEG",
+        "RETRACEMENT_INTO_0618_0790"
+      ],
+      "confirmation_trigger": "Validated impulse leg post-BOS/MSS + live executable retracement into Fibo 0.618-0.790 (deep preferred 0.705-0.790).",
+      "execution_anchor": "Validated Fibo anchor leg (leg_low < leg_high; explicit or authorized post-sweep displacement leg).",
+      "price_calculation": "LONG: [high - 0.790*span, high - 0.618*span]; SHORT: [low + 0.618*span, low + 0.790*span] (deep: 0.705-0.790).",
+      "invalidation_rule": "Anchor leg broken beyond origin/invalidation_level.",
+      "expiration_rule": "Contract valid_until or TP1 reached before retracement.",
+      "notes": "Corrected from 0.786 to canonical SKILL.md \u00a707.B #9 range 0.618-0.790 (preferred deep 0.705-0.790)."
+    },
+    {
+      "model_id": 10,
+      "name": "IOFED",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "FVG_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "fresh_fvg",
+        "partial_entry_nested_fvg"
+      ],
+      "chronological_events": [
+        "INITIAL_FVG",
+        "PARTIAL_PENETRATION",
+        "NESTED_FVG_FORMED"
+      ],
+      "confirmation_trigger": "Price enters partially into FVG -> reverses -> creates nested FVG inside original.",
+      "execution_anchor": "Nested FVG inside original FVG.",
+      "price_calculation": "Not executable until exact partial-penetration percentage is defined.",
+      "invalidation_rule": "Body close beyond original FVG far boundary.",
+      "expiration_rule": "Contract valid_until.",
+      "notes": "Fail-closed: exact partial-fill threshold and nested FVG TF not quantified in SKILL.md."
+    },
+    {
+      "model_id": 11,
+      "name": "Smart Money Three-Stage Staging ATH",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "MODEL_SPECIFIC_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "ath_regime",
+        "three_stage_distribution"
+      ],
+      "chronological_events": [
+        "STAGE_1_CLOSE",
+        "STAGE_2_CLOSE",
+        "STAGE_3_CLOSE",
+        "NO_BODY_ABOVE_CE"
+      ],
+      "confirmation_trigger": "3 progressive closing distribution stages at ATH + no body close above CE.",
+      "execution_anchor": "Stage 3 CE.",
+      "price_calculation": "Not executable until exact stage separation & CE formula are specified.",
+      "invalidation_rule": "Body close above CE.",
+      "expiration_rule": "Contract valid_until.",
+      "notes": "Fail-closed: ATH-only 3-stage quantitative thresholds not specified in SKILL.md."
+    },
+    {
+      "model_id": 12,
+      "name": "Opening Range First Presented FVG AM",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "FVG_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "am_opening_range_30m",
+        "opposing_liquidity",
+        "displacement",
+        "tethered"
+      ],
+      "chronological_events": [
+        "OR_COMPLETE",
+        "FIRST_PRESENTED_FVG",
+        "RETRACEMENT"
+      ],
+      "confirmation_trigger": "First presented FVG after London 01:30 / NY 07:00 / Equities 09:30 30m Opening Range.",
+      "execution_anchor": "First presented AM OR FVG.",
+      "price_calculation": "Not executable until 'tethered' quantitative rule and OR choice are defined.",
+      "invalidation_rule": "Contract invalidation_level.",
+      "expiration_rule": "Session close / contract valid_until.",
+      "notes": "Fail-closed: exact 'tethered' rule not quantified in SKILL.md."
+    },
+    {
+      "model_id": 13,
+      "name": "Opening Range First Presented FVG PM",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "FVG_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "pm_opening_range_1330_1400_ny",
+        "opposing_liquidity",
+        "displacement"
+      ],
+      "chronological_events": [
+        "PM_OR_COMPLETE",
+        "FIRST_PRESENTED_FVG",
+        "RETRACEMENT"
+      ],
+      "confirmation_trigger": "First presented FVG after PM OR (13:30-14:00 NY).",
+      "execution_anchor": "First presented PM OR FVG.",
+      "price_calculation": "Not executable until 'tethered' rule & 90% interaction threshold are quantified.",
+      "invalidation_rule": "Contract invalidation_level.",
+      "expiration_rule": "PM close / contract valid_until.",
+      "notes": "Fail-closed: exact PM OR tethered rule unquantified in SKILL.md."
+    },
+    {
+      "model_id": 14,
+      "name": "NY Lunch Macro to PM Continuation",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "FVG_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "lunch_macro_target_1000_ny",
+        "after_1300_ny",
+        "pm_fvg"
+      ],
+      "chronological_events": [
+        "POST_1000_FIRST_SWING_MARKED",
+        "LUNCH_1200_1300_COMPLETE",
+        "AFTER_1300_PM_FVG"
+      ],
+      "confirmation_trigger": "After 13:00 NY ONLY (never during 12:00-13:00 NY Lunch): PM FVG continuation toward 10:00 AM first swing.",
+      "execution_anchor": "Post-13:00 NY PM FVG.",
+      "price_calculation": "Not executable until post-lunch sweep/displacement pairing is formally specified.",
+      "invalidation_rule": "Contract invalidation_level.",
+      "expiration_rule": "PM close / contract valid_until.",
+      "notes": "Fail-closed: Lunch Macro absolute block enforced in session gate; PM trigger awaits formal spec."
+    },
+    {
+      "model_id": 15,
+      "name": "Low Resistance Liquidity Run",
+      "support_status": "FILTER_ONLY",
+      "default_method": "MODEL_SPECIFIC_ENTRY",
+      "execution_timing": "FILTER",
+      "required_context": [
+        "opposing_liquidity_run"
+      ],
+      "chronological_events": [
+        "OPPOSING_BSL_OR_SSL_SWEPT"
+      ],
+      "confirmation_trigger": "NOT a standalone entry trigger \u2014 general filter verifying opposing liquidity taken prior to entry.",
+      "execution_anchor": "N/A (filter only).",
+      "price_calculation": "N/A (filter only).",
+      "invalidation_rule": "N/A (filter only).",
+      "expiration_rule": "N/A (filter only).",
+      "notes": "Iron Rule #20: Bearish entry requires BSL taken; Bullish entry requires SSL taken."
+    },
+    {
+      "model_id": 16,
+      "name": "High Resistance Conditions",
+      "support_status": "FILTER_ONLY",
+      "default_method": "MODEL_SPECIFIC_ENTRY",
+      "execution_timing": "FILTER",
+      "required_context": [
+        "chop_or_unrespected_fvg"
+      ],
+      "chronological_events": [
+        "HIGH_RESISTANCE_CHECK"
+      ],
+      "confirmation_trigger": "NOT a standalone entry trigger \u2014 avoidance/risk-reduction filter when FVGs fail or chop persists.",
+      "execution_anchor": "N/A (filter only).",
+      "price_calculation": "N/A (filter only).",
+      "invalidation_rule": "N/A (filter only).",
+      "expiration_rule": "N/A (filter only).",
+      "notes": "Iron Rule #21: First FVG without respect or persistent chop -> do NOT force trade."
+    },
+    {
+      "model_id": 17,
+      "name": "Venom",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "FVG_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "ssl_sweep",
+        "bullish_htf",
+        "sibi_fang_1",
+        "bisi_fang_2"
+      ],
+      "chronological_events": [
+        "SSL_SWEEP",
+        "SIBI_FANG_1",
+        "BISI_FANG_2",
+        "ENTRY_LE_BISI_CLOSE"
+      ],
+      "confirmation_trigger": "SIBI (fang 1) -> BISI (fang 2) -> entry <= BISI close.",
+      "execution_anchor": "BISI fang close / gap.",
+      "price_calculation": "Not executable until exact fang spacing and SHORT inverse rules are specified.",
+      "invalidation_rule": "Contract invalidation_level.",
+      "expiration_rule": "Contract valid_until.",
+      "notes": "Fail-closed: fang spacing and bearish symmetry not quantified in SKILL.md."
+    },
+    {
+      "model_id": 18,
+      "name": "Judas Swing Entry",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "MARKET_ON_CONFIRMED_CLOSE",
+      "execution_timing": "IMMEDIATE_ON_CONFIRMED_CLOSE",
+      "required_context": [
+        "asian_range_m5",
+        "ny_midnight_open",
+        "london_or_ny_open"
+      ],
+      "chronological_events": [
+        "ASIAN_RANGE_SWEPT",
+        "MIDNIGHT_OPEN_RETURN"
+      ],
+      "confirmation_trigger": "Sweep one side of M5 Asian Range + Midnight Open -> return from opposite side.",
+      "execution_anchor": "Opposite-side reclaim / OB.",
+      "price_calculation": "Not executable until exact Asian Range hours & Midnight Open deviation tolerance are confirmed.",
+      "invalidation_rule": "Contract invalidation_level.",
+      "expiration_rule": "Session close / contract valid_until.",
+      "notes": "Fail-closed: exact Asian Range hours (NY vs UTC) not specified in SKILL.md."
+    },
+    {
+      "model_id": 19,
+      "name": "CISD",
+      "support_status": "IMPLEMENTED",
+      "default_method": "CISD_ENTRY",
+      "execution_timing": "IMMEDIATE_ON_CONFIRMED_CLOSE",
+      "required_context": [
+        "valid_pda",
+        "post_sweep_context"
+      ],
+      "chronological_events": [
+        "SWEEP",
+        "OPPOSING_CANDLE_DELIVERY_RUN",
+        "BODY_CLOSE_THROUGH_OPPOSING_RUN_OPEN"
+      ],
+      "confirmation_trigger": "Wired directly to structure.detect_cisd(): closed body breaks the open of the opposing candle run post-sweep.",
+      "execution_anchor": "CISD reference open price (open of first candle in opposing delivery run).",
+      "price_calculation": "Immediate on confirmed CISD close inside authorized_execution_boundaries (or retest if retracement_required=true).",
+      "invalidation_rule": "Contract invalidation_level or body close back beyond opposing run extreme.",
+      "expiration_rule": "Contract valid_until or TP1 reached before execution.",
+      "notes": "Primary CISD model: uses detect_cisd() \u2014 zero fallback to generic authorized boundaries."
+    },
+    {
+      "model_id": 20,
+      "name": "Breaker Block",
+      "support_status": "IMPLEMENTED",
+      "default_method": "BREAKER_RETEST",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "failed_ob_sequence",
+        "cisd_open_anchor"
+      ],
+      "chronological_events": [
+        "OB_HIGH_LOW_HH_OR_LOW_HIGH_LL",
+        "OB_FAILURE_DISPLACEMENT",
+        "RETEST_INTO_BREAKER_ZONE"
+      ],
+      "confirmation_trigger": "Confirmed Failed OB (bearish: H->L->HH break lower; bullish: L->H->LL break higher) + live retest into Breaker zone.",
+      "execution_anchor": "Breaker Block zone / CISD Open anchor.",
+      "price_calculation": "Target zone = explicit/detected Breaker [lower, upper] intersected with authorized_execution_boundaries.",
+      "invalidation_rule": "Closed body beyond breaker far boundary / contract invalidation_level.",
+      "expiration_rule": "Contract valid_until or TP1 reached before retest.",
+      "notes": "Iron Rule #15 Breaker Precedence: validates actual Failed OB + CISD/retest evidence."
+    },
+    {
+      "model_id": 21,
+      "name": "Suspension Block Inversion",
+      "support_status": "NEEDS_CLARIFICATION",
+      "default_method": "MODEL_SPECIFIC_ENTRY",
+      "execution_timing": "RETRACEMENT",
+      "required_context": [
+        "suspension_block",
+        "displacement_trigger",
+        "ce_boundary"
+      ],
+      "chronological_events": [
+        "WICK_PENETRATION_BODY_OUTSIDE",
+        "DISPLACEMENT_INVERSION",
+        "CE_HELD"
+      ],
+      "confirmation_trigger": "Wick penetrates Suspension Block, body outside, CE hard boundary, displacement trigger required.",
+      "execution_anchor": "Suspension Block CE.",
+      "price_calculation": "Not executable until exact Suspension Block identification rule is approved.",
+      "invalidation_rule": "Post-inversion body close beyond CE (Iron Rule #17).",
+      "expiration_rule": "Contract valid_until.",
+      "notes": "Fail-closed: exact Suspension Block 3-bar identification rule awaits operator sign-off."
+    },
+    {
+      "model_id": 22,
+      "name": "PO3",
+      "support_status": "IMPLEMENTED",
+      "default_method": "MARKET_ON_CONFIRMED_CLOSE",
+      "execution_timing": "IMMEDIATE_ON_CONFIRMED_CLOSE",
+      "required_context": [
+        "accumulation_range",
+        "manipulation_sweep",
+        "distribution_leg"
+      ],
+      "chronological_events": [
+        "ACCUMULATION_RANGE_DEFINED",
+        "MANIPULATION_SWEEP_BEYOND_RANGE",
+        "DISTRIBUTION_DISPLACEMENT_AND_MSS"
+      ],
+      "confirmation_trigger": "Accumulation range + Manipulation sweep outside range + Distribution leg displacement/MSS back inside/beyond.",
+      "execution_anchor": "First eligible quote after Distribution displacement/MSS close inside authorized_execution_boundaries.",
+      "price_calculation": "Immediate execution on confirmed Distribution close within authorized_execution_boundaries.",
+      "invalidation_rule": "Contract invalidation_level or manipulation extreme re-breached against distribution.",
+      "expiration_rule": "Contract valid_until or TP1 reached before execution.",
+      "notes": "Canonical AMD / Power of 3 model (now correctly ID #22 per SKILL.md \u00a707.B)."
+    }
+  ],
+  "conflicts_c01_c14": {
+    "C01_MIN_RR": {
+      "conflict_id": "C01_MIN_RR",
+      "title": "Minimum RR: 1:3 (Module 07.A) vs 1:2 (Module 07.D & ADDITIONS 3 Rule 5)",
+      "source_locations": [
+        "Module 07.A #5",
+        "Module 07.D",
+        "ADDITIONS 3 Rule 5"
+      ],
+      "description": "Module 07.A requires DOL giving minimum 3:1 RR at the lowest valid target, whereas Module 07.D and ADDITIONS 3 Rule 5 specify minimum RR 1:2 (and do not consistently specify whether TP1, TP2, or final DOL is the target).",
+      "allowed_resolutions": [
+        "MIN_3_TO_1_LOWEST_TARGET",
+        "MIN_2_TO_1_TP2_OR_DOL",
+        "MIN_2_TO_1_TP1",
+        "MIN_3_TO_1_DOL",
+        "DUAL_TP1_2_DOL_3"
+      ],
+      "proposed_resolution": "Require explicit `minimum_rr` and `minimum_rr_target` per contract; default recommendation is 1:2 minimum on TP2/DOL for ADDITIONS 3 Rule 5 parity, or 1:3 if enforcing pure 07.A.",
+      "severity": "HARD_GATE",
+      "paper_dev_profile": {
+        "resolution": "DUAL_TARGET_TP1_2_DOL_3",
+        "paper_only": true,
+        "tp1_min_rr": "2.0",
+        "dol_min_rr": "3.0",
+        "note": "Provisional dual-target comparison vs pure 07.A (3:1 lowest) and 07.D (2:1)."
+      }
+    },
+    "C02_SINGLE_VS_MULTI_MODEL": {
+      "conflict_id": "C02_SINGLE_VS_MULTI_MODEL",
+      "title": "Single primary execution model (07.B) vs multi-model references in examples",
+      "source_locations": [
+        "Module 07.B",
+        "ADDITIONS 2 Format B"
+      ],
+      "description": "Module 07.B forbids blending models ('Zgjidh modelin bazuar te setup-i. Mos i p\u00ebrziej.'), while scenario descriptions sometimes mention multiple concepts together (e.g., Sweep + OTE + FVG).",
+      "allowed_resolutions": [
+        "STRICT_SINGLE_PRIMARY_MODEL"
+      ],
+      "proposed_resolution": "STRICT_SINGLE_PRIMARY_MODEL: exactly one primary_entry_model (1-22); store confluence separately.",
+      "severity": "HARD_GATE",
+      "paper_dev_profile": {
+        "resolution": "STRICT_SINGLE_PRIMARY_MODEL",
+        "paper_only": true
+      }
+    },
+    "C03_MSS_TIMEFRAME_OP": {
+      "conflict_id": "C03_MSS_TIMEFRAME_OP",
+      "title": "MSS timeframe logic: M1 AND M5 vs M1 OR M5",
+      "source_locations": [
+        "ADDITIONS 2 Format B",
+        "ADDITIONS 3 Rule 3",
+        "Module 03.A",
+        "Module 07.A"
+      ],
+      "description": "ADDITIONS writes 'M1/M5 MSS me displacement' without stating whether BOTH M1 and M5 must confirm (AND) or EITHER M1 or M5 suffices (OR). Module 03.A and 07.A omit the exact timeframe.",
+      "allowed_resolutions": [
+        "M1_OR_M5",
+        "M1_AND_M5",
+        "M1_ONLY",
+        "M5_ONLY",
+        "M5_OR_M15"
+      ],
+      "proposed_resolution": "Require explicit `mss_timeframes` + `mss_timeframe_operator` in contract; recommended M5 (or M1 AND M5 for lower noise).",
+      "severity": "HARD_GATE",
+      "paper_dev_profile": {
+        "resolution": "EXPLICIT_PER_CONTRACT_M1_M5",
+        "paper_only": true
+      }
+    },
+    "C04_INVALIDATION_TIMEFRAME_OP": {
+      "conflict_id": "C04_INVALIDATION_TIMEFRAME_OP",
+      "title": "Permanent invalidation: M5 AND M15 vs M5 OR M15 body close",
+      "source_locations": [
+        "ADDITIONS 3 Rule 4",
+        "ADDITIONS 4 (legacy)"
+      ],
+      "description": "ADDITIONS 3 Rule 4 says 'mbyll qiri M5/M15 p\u00ebrtej kufirit Invalid' without explicitly stating whether M5 OR M15 kills the zone immediately, or M15 only, or both.",
+      "allowed_resolutions": [
+        "ANY_OF_LISTED_TFS",
+        "ALL_OF_LISTED_TFS",
+        "M5_ONLY",
+        "M15_ONLY"
+      ],
+      "proposed_resolution": "ANY_OF_LISTED_TFS (first finalized close on M5 or M15 beyond invalidation kills the zone \u2014 safest fail-closed rule).",
+      "severity": "HARD_GATE",
+      "paper_dev_profile": {
+        "resolution": "ANY_OF_LISTED_TFS",
+        "paper_only": true
+      }
+    },
+    "C05_DISPLACEMENT_DEFINITION": {
+      "conflict_id": "C05_DISPLACEMENT_DEFINITION",
+      "title": "Exact quantitative displacement classification is undefined",
+      "source_locations": [
+        "Module 03.A",
+        "Module 06.A (Kill Candle)",
+        "ADDITIONS 3 Rule 2"
+      ],
+      "description": "SKILL.md requires 'displacement-class candle' (1-3 candles after sweep leaving an FVG), but gives no numeric ATR multiple, minimum body/range ratio, or FVG minimum size.",
+      "allowed_resolutions": [
+        "CONTRACT_EXPLICIT_PARAMS"
+      ],
+      "proposed_resolution": "Require explicit `displacement_definition` in contract (min_atr_multiple, min_body_ratio, atr_period, require_fvg, min_fvg_size_ticks); do NOT inject an unapproved default.",
+      "severity": "DEFINITION",
+      "paper_dev_profile": {
+        "resolution": "CONTRACT_EXPLICIT_PARAMS",
+        "paper_only": true
+      }
+    },
+    "C06_MSS_SWING_DEFINITION": {
+      "conflict_id": "C06_MSS_SWING_DEFINITION",
+      "title": "Exact MSS swing pivot lookback and internal vs external rule undefined",
+      "source_locations": [
+        "Module 03.A #3",
+        "Module 05.B"
+      ],
+      "description": "SKILL.md states MSS must be 'i qart\u00eb, jo i brendsh\u00ebm, jo kompleks' but does not specify fractal width k (e.g., 2 bars each side vs 3 bars) or exact criteria distinguishing internal CHoCH from MSS.",
+      "allowed_resolutions": [
+        "CONTRACT_EXPLICIT_SWING_RULE"
+      ],
+      "proposed_resolution": "Require explicit `mss_reference_rule` (pivot_k, swing_mode: APPROACH_EXTREME_SWING / EXPLICIT_LEVEL / PROTECTED_SWING) in the contract.",
+      "severity": "DEFINITION",
+      "paper_dev_profile": {
+        "resolution": "CONTRACT_EXPLICIT_SWING_RULE",
+        "paper_only": true
+      }
+    },
+    "C07_FVG_BOUNDARY_BODY_VS_WICK": {
+      "conflict_id": "C07_FVG_BOUNDARY_BODY_VS_WICK",
+      "title": "FVG boundary: candle bodies (Module 06.A) vs candle wicks (standard ICT / core.py)",
+      "source_locations": [
+        "Module 06.A #4",
+        "Module 07.B #1",
+        "core/__init__.py:fvg_at",
+        "main.py:tf_levels"
+      ],
+      "description": "Module 06.A #4 defines Bearish FVG as 'Gap midis trupave (formim 3-qirir\u00ebsh)' and Model #1 says 'Bodies maten, jo wicks', whereas `core.fvg_at` and `main.tf_levels` measure wick gaps (c1.high to c3.low).",
+      "allowed_resolutions": [
+        "WICK_BOUNDARY",
+        "BODY_BOUNDARY"
+      ],
+      "proposed_resolution": "Require explicit `boundary_mode` ('WICK' or 'BODY') in `opposing_fvg_rules` and `model_parameters`.",
+      "severity": "DEFINITION",
+      "paper_dev_profile": {
+        "resolution": "EXPLICIT_FAR_BOUNDARY_BODY_CLOSE",
+        "paper_only": true
+      }
+    },
+    "C08_SHADOW_DELTA_TIMEFRAME": {
+      "conflict_id": "C08_SHADOW_DELTA_TIMEFRAME",
+      "title": "Shadow Delta (>= 3x body) timeframe and doji rule unspecified",
+      "source_locations": [
+        "Module 03.A",
+        "Iron Rule #16",
+        "Section 6.4",
+        "ADDITIONS 3 Rule 3"
+      ],
+      "description": "SKILL.md mandates wick >= 3x body for stop-hunt validation, without specifying which timeframe (sweep candle TF vs M1 vs M5 vs M15), whether opposing wick counts, or how zero-body doji candles evaluate.",
+      "allowed_resolutions": [
+        "CONTRACT_EXPLICIT_SHADOW_DELTA"
+      ],
+      "proposed_resolution": "Require explicit timeframe, directional-wick-only rule, and doji min-wick threshold in `shadow_delta_requirement`.",
+      "severity": "DEFINITION",
+      "paper_dev_profile": {
+        "resolution": "CONTRACT_EXPLICIT_SHADOW_DELTA",
+        "paper_only": true
+      }
+    },
+    "C09_CONVICTION_B_HTF_ALIGNMENT": {
+      "conflict_id": "C09_CONVICTION_B_HTF_ALIGNMENT",
+      "title": "Conviction B HTF alignment conflict (Module 03.B vs Module 07.E)",
+      "source_locations": [
+        "Module 03.B",
+        "Module 07.E"
+      ],
+      "description": "Module 03.B allows Collection Grade B = '3/3, no HTF alignment' as AUTHORIZED with reduced conviction. Module 07.E defines Conviction B as 'Collection A ose B + 2nd Rank PDA + valid trigger + HTF alignment' \u2014 requiring HTF alignment even when Collection is B.",
+      "allowed_resolutions": [
+        "REQUIRE_HTF_ALIGNMENT_FOR_B",
+        "ALLOW_CONFLICTED_HTF_WITH_GRADE_B"
+      ],
+      "proposed_resolution": "REQUIRE_HTF_ALIGNMENT_FOR_B (stricter, matches Module 07.E directly).",
+      "severity": "HARD_GATE",
+      "paper_dev_profile": {
+        "resolution": "REQUIRE_HTF_ALIGNMENT_FOR_B",
+        "paper_only": true
+      }
+    },
+    "C10_TRAP_SCORE_FORMULA": {
+      "conflict_id": "C10_TRAP_SCORE_FORMULA",
+      "title": "Trap Score X/9 (threshold 7-9/9) rubric is undefined",
+      "source_locations": [
+        "Section 7.1",
+        "Section 7.3",
+        "ADDITIONS 2"
+      ],
+      "description": "Format A requires 'Trap Score: [7-9/9]' and Fallback Hierarchy uses 5-6/9 vs 7-9/9, but SKILL.md never defines the 9 scoring criteria.",
+      "allowed_resolutions": [
+        "USE_GEMINI_PROVIDED_SCORE_WITH_EVIDENCE",
+        "DEACTIVATE_NUMERIC_TRAP_SCORE_GATE",
+        "PROPOSED_9_COMPONENT_PAPER_ONLY"
+      ],
+      "proposed_resolution": "Do NOT invent a 9-point formula. Either accept Gemini's reported score with structured observable completion checks, or deactivate numeric 7/9 gating in favor of required_trap_completion.",
+      "severity": "HARD_GATE",
+      "paper_dev_profile": {
+        "resolution": "PROPOSED_9_COMPONENT_RUBRIC_PAPER_ONLY",
+        "paper_only": true
+      }
+    },
+    "C11_SL_BEYOND_PDA_VS_SWEEP": {
+      "conflict_id": "C11_SL_BEYOND_PDA_VS_SWEEP",
+      "title": "SL placement: beyond PDA (07.A) vs beyond trap/sweep extreme (07.C/D, ADDITIONS 3 Rule 5)",
+      "source_locations": [
+        "Module 07.A #4",
+        "Module 07.C",
+        "Module 07.D",
+        "ADDITIONS 3 Rule 5",
+        "Iron Rule #11"
+      ],
+      "description": "Module 07.A #4 writes 'SL beyond PDA (jo beyond sweep-it)', directly contradicting Module 07.C/D, Iron Rule #11, and ADDITIONS 3 Rule 5 which mandate SL beyond the trap/sweep extreme + spread.",
+      "allowed_resolutions": [
+        "BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD",
+        "BEYOND_PDA_ONLY"
+      ],
+      "proposed_resolution": "BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD (matches ADDITIONS 3 Rule 5 and Iron Rule #11 supreme authority).",
+      "severity": "HARD_GATE",
+      "paper_dev_profile": {
+        "resolution": "BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD",
+        "paper_only": true
+      }
+    },
+    "C12_KILL_ZONE_WINDOWS": {
+      "conflict_id": "C12_KILL_ZONE_WINDOWS",
+      "title": "NY Kill Zone / Pre-Open boundaries differ across sections",
+      "source_locations": [
+        "Module 00 Section 3.4",
+        "Module 00 Section 3.10",
+        "Module 01.A",
+        "Module 07.B #1",
+        "main.py:SESSIONS"
+      ],
+      "description": "Section 3.4 lists NY Pre-Open 08:00-09:30, RTH 09:30, AM SB 10:00-11:00, PM 13:30-16:00 (and notes 07:00 NY Pre-Market). Section 3.10 & Model #1 cite NY KZ 07:00-09:00 or 07:00-07:30 OR, while Module 00 3.11 marks 11:00-12:00 neutral (-10%) and 15:30-16:00 Late NY (-15%). Also Macro 'Last Hour' lists 4 discrete minutes (3:15/3:40/3:50/4:00 PM) with overlapping \u00b110 min windows.",
+      "allowed_resolutions": [
+        "EXPLICIT_CONTRACT_ALLOWED_KILL_ZONES"
+      ],
+      "proposed_resolution": "Require explicit `allowed_kill_zones` enum list per setup contract and enforce DST-aware NY time.",
+      "severity": "PARAMETER",
+      "paper_dev_profile": {
+        "resolution": "EXPLICIT_CONTRACT_ALLOWED_KILL_ZONES",
+        "paper_only": true
+      }
+    },
+    "C13_XAUUSD_PIP_SIZE": {
+      "conflict_id": "C13_XAUUSD_PIP_SIZE",
+      "title": "XAUUSD pip definition ambiguity ($0.10 vs $0.01 vs $1.00)",
+      "source_locations": [
+        "ADDITIONS 3 Rule 5",
+        "Module 07.D",
+        "ctrader.py:pipPosition"
+      ],
+      "description": "ADDITIONS 3 Rule 5 gives XAUUSD SL '10-20 pip (zgjerim deri 25-30 pip)'. Depending on broker/trader convention, 1 gold pip is $0.10 (10-20 pip = $1.00-$2.00) or $1.00 (10-20 pip = $10-$20). Must read IC Markets cTrader `pipPosition` directly and confirm with operator.",
+      "allowed_resolutions": [
+        "BROKER_PIP_POSITION",
+        "XAU_PIP_0_10",
+        "XAU_PIP_1_00"
+      ],
+      "proposed_resolution": "BROKER_PIP_POSITION from IC Markets SYMBOL_BY_ID metadata (verified explicitly before live cutover).",
+      "severity": "PARAMETER",
+      "paper_dev_profile": {
+        "resolution": "BROKER_PIP_POSITION",
+        "paper_only": true
+      }
+    },
+    "C14_MODULE_03_VS_05_ORDER": {
+      "conflict_id": "C14_MODULE_03_VS_05_ORDER",
+      "title": "Module 03 Collection Gate (#3 Structure Shift) vs Module 05 (post-collection Structure)",
+      "source_locations": [
+        "Module 03.A #3",
+        "Module 05.B"
+      ],
+      "description": "Module 03 requires Structure Shift (CHoCH/MSS) to confirm Collection, while Module 05 states valid Structure forms 'PAS collection t\u00eb konfirmuar (Module 03)' \u2014 creating a literal circularity.",
+      "allowed_resolutions": [
+        "NON_CIRCULAR_SHIFT_COMPLETES_COLLECTION_THEN_VALIDATES_DELIVERY"
+      ],
+      "proposed_resolution": "Break circularity exactly as requested in Phase 7: (1) Sweep -> (2) Displacement (1-3 bars + FVG) -> (3) Post-sweep MSS completes Collection (Module 03), then Module 05 validates delivery structure and subsequent BOS/alignment.",
+      "severity": "DEFINITION",
+      "paper_dev_profile": {
+        "resolution": "NON_CIRCULAR_SHIFT_COMPLETES_COLLECTION_THEN_VALIDATES_DELIVERY",
+        "paper_only": true
+      }
+    }
+  }
+}

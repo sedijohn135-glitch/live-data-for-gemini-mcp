@@ -1508,13 +1508,8 @@ async def _run_watch_v6(
     exact Decimal ASK/BID live RR, ADDITIONS 3 Rule 4 permanent invalidation).
     Legacy payloads without `execution_json` are tracked as `legacy_v0` (non-executable) and NEVER emit
     `HYR TANI` or `REAL CONFIRMATION — ENTER NOW` (fixed 0.5R and H4-only logic have been removed)."""
-    name = await resolve_symbol(symbol)
-    digits, bid, ask = await quote(name)
-    if not (bid and ask):
-        raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
-    now = now_ms()
     if execution_json.strip():
-        # Reject mixed legacy flat arguments + execution_json (prevents silent disagreement!)
+        # Reject mixed legacy flat arguments + execution_json immediately (prevents silent disagreement!)
         mixed = any([
             bool(a_side), a_zone_low > 0, a_zone_high > 0, a_entry > 0, a_sl > 0, a_tp1 > 0,
             bool(b_side), b_zone_low > 0, b_zone_high > 0, b_entry > 0, b_sl > 0, b_tp1 > 0,
@@ -1526,6 +1521,12 @@ async def _run_watch_v6(
                 "Ambiguous watch_v6 call: do NOT mix legacy flat a_*/b_* arguments with execution_json. "
                 "Provide execution_json alone (contract_version='6.1')."
             )
+    name = await resolve_symbol(symbol)
+    digits, bid, ask = await quote(name)
+    if not (bid and ask):
+        raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
+    now = now_ms()
+    if execution_json.strip():
         db, engine = _get_zf()
         spec = _zf_symbol_spec(name, digits)
         contract = engine.register_contract(execution_json, spec, now)
