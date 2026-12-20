@@ -22,7 +22,7 @@ from .conditions import (
     PENDING,
     evaluate_condition,
 )
-from .conflicts import PAPER_ONLY_DEV_PROFILE, resolve_conflict
+from .conflicts import canonical_paper_resolutions, is_approved_for_live, resolve_conflict
 from .decimal_utils import SymbolSpec, fmt_price, to_decimal
 from .fvg import evaluate_opposing_fvg_gate
 from .market_feed import Bar, DataHealthReport, SessionState, Tick, check_data_health, closed_only, session_state
@@ -37,28 +37,19 @@ from .trap_rubric import compute_proposed_trap_score
 def _effective_resolutions(contract: dict, mode: str, paper_dev_profile: str) -> tuple[dict, list[str]]:
     """Return effective conflict resolutions + explicit list of any PAPER-ONLY assumptions applied.
 
-    In `live` mode, `paper_dev_profile` is ALWAYS IGNORED — unapproved conflicts stay fail-closed!
+    - Uses the SINGLE canonical `PAPER_ONLY_DEV_PROFILE` from `zf_v6/conflicts.py` (no duplicate dicts!).
+    - In `live` mode, `paper_dev_profile` is ALWAYS IGNORED, and any contract-supplied conflict
+      resolution NOT listed in server-controlled `APPROVED_LIVE_POLICIES` is stripped (fail-closed!).
     """
-    explicit = dict(contract.get("conflict_resolutions") or {})
+    raw_explicit = dict(contract.get("conflict_resolutions") or {})
     paper_assumptions: list[str] = []
+    if mode == "live":
+        # Server-controlled policy guard: Gemini contracts CANNOT self-approve live policies!
+        approved_only = {k: v for k, v in raw_explicit.items() if is_approved_for_live(k, v)}
+        return approved_only, []
+    explicit = dict(raw_explicit)
     if mode == "paper" and paper_dev_profile == "paper_c01_c14":
-        defaults = {
-            "C01_MIN_RR": "DUAL_TP1_2_DOL_3",
-            "C02_SINGLE_VS_MULTI_MODEL": "STRICT_SINGLE_PRIMARY_MODEL",
-            "C03_MSS_TIMEFRAME_OP": "M1_OR_M5",
-            "C04_INVALIDATION_TIMEFRAME_OP": "ANY_OF_LISTED_TFS",
-            "C05_DISPLACEMENT_DEFINITION": "CONTRACT_EXPLICIT_PARAMS",
-            "C06_MSS_SWING_DEFINITION": "CONTRACT_EXPLICIT_SWING_RULE",
-            "C07_FVG_BOUNDARY_BODY_VS_WICK": "WICK_BOUNDARY",
-            "C08_SHADOW_DELTA_TIMEFRAME": "CONTRACT_EXPLICIT_SHADOW_DELTA",
-            "C09_CONVICTION_B_HTF_ALIGNMENT": "REQUIRE_HTF_ALIGNMENT_FOR_B",
-            "C10_TRAP_SCORE_FORMULA": "PROPOSED_9_COMPONENT_PAPER_ONLY",
-            "C11_SL_BEYOND_PDA_VS_SWEEP": "BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD",
-            "C12_KILL_ZONE_WINDOWS": "EXPLICIT_CONTRACT_ALLOWED_KILL_ZONES",
-            "C13_XAUUSD_PIP_SIZE": "BROKER_PIP_POSITION",
-            "C14_MODULE_03_VS_05_ORDER": "NON_CIRCULAR_SHIFT_COMPLETES_COLLECTION_THEN_VALIDATES_DELIVERY",
-        }
-        for cid, val in defaults.items():
+        for cid, val in canonical_paper_resolutions().items():
             if cid not in explicit:
                 explicit[cid] = val
                 paper_assumptions.append(f"PAPER_ONLY:{cid}={val}")
@@ -582,17 +573,44 @@ def build_shared_facts(
     kz_ok = (not sess.is_ny_lunch and not sess.is_weekend_closed) if "ANY_NON_LUNCH" in kz_allowed else (
         not sess.is_weekend_closed and any(k in sess.active_kill_zones for k in kz_allowed)
     )
+    # Decoupled C10 Trap Score evidence (Phase 5B.10): wick penetration != close-back rejection != shadow delta!
+    # Missing closed bars means data_sufficient=False -> no_active_trap_disqualifier is NEVER scored 1!
+    sweep_info = col_res["sweep"]
+    data_sufficient = bool((bars_by_tf.get("M1") or []) and (bars_by_tf.get("M5") or []) and feed_reliable)
+    no_disq: bool | None = None if not data_sufficient else (
+        (not ifvg_res["type4_trap_detected"]) and (not trap_res["lure_bar_ids"] or col_res["structure_shift"]["confirmed"])
+    )
+    comp_ev = {
+        "liquidity_pool_defined": f"pools={contract['collection_requirements']['required_sweep_levels']}",
+        "trap_location_engaged": f"zone_touched={zone_touched}, phase={trap_res['phase']}",
+        "sweep_executed": f"wick_bar={sweep_info.get('wick_penetration_bar_id')}",
+        "rejection_close_back": f"rejection_bar={sweep_info.get('rejection_bar_id')}",
+        "shadow_delta_3x": str(sweep_info["shadow_delta"].get("detail")),
+        "displacement_post_sweep": str(col_res["displacement"].get("detail")),
+        "structure_shift_post_sweep": str(col_res["structure_shift"].get("detail")),
+        "no_active_trap_disqualifier": f"data_ok={data_sufficient}, type4={ifvg_res['type4_trap_detected']}, lures={trap_res['lure_bar_ids']}",
+        "kill_zone_timing_valid": f"kz_ok={kz_ok}, active={list(sess.active_kill_zones)}, lunch={sess.is_ny_lunch}",
+    }
+    comp_rst = {
+        "no_active_trap_disqualifier": "INVALIDATED_ON_TYPE4_OR_UNSHIFTED_LURE" if (data_sufficient and not no_disq) else "NONE",
+        "kill_zone_timing_valid": "OUTSIDE_WINDOW_OR_LUNCH" if not kz_ok else "NONE",
+    }
     proposed_trap = compute_proposed_trap_score(
         pool_defined=bool(contract["collection_requirements"]["required_sweep_levels"]),
-        location_engaged=trap_res["phase"] in ("ACTIVE", "COMPLETE"),
-        sweep_executed=col_res["sweep"]["confirmed"],
-        rejection_close_back=col_res["sweep"]["confirmed"],
+        location_engaged=zone_touched or trap_res["phase"] in ("ACTIVE", "COMPLETE"),
+        sweep_executed=bool(sweep_info.get("wick_penetration_confirmed", False)),
+        rejection_close_back=bool(sweep_info.get("rejection_close_back_confirmed", False)),
         shadow_delta_ok=sd_status in ("PASS", "NOT_APPLICABLE"),
         displacement_ok=col_res["displacement"]["confirmed"],
         shift_ok=col_res["structure_shift"]["confirmed"],
-        no_disqualifier=(not ifvg_res["type4_trap_detected"]) and (not trap_res["lure_bar_ids"] or col_res["structure_shift"]["confirmed"]),
+        no_disqualifier=no_disq,
         kill_zone_ok=kz_ok,
+        data_sufficient=data_sufficient,
         initial_reported_score=contract["trap_context"].get("trap_score"),
+        original_gemini_trap_phase=contract["trap_context"].get("trap_phase"),
+        live_trap_phase=trap_res["phase"],
+        component_evidence=comp_ev,
+        component_reset_evidence=comp_rst,
     )
     trap_res["proposed_rubric"] = proposed_trap
 
@@ -659,7 +677,14 @@ def build_shared_facts(
     if model_res.get("model_trigger_ts_ms") is not None and model_res.get("model_trigger_verified"):
         conf_ts_ms = max(conf_ts_ms, model_res["model_trigger_ts_ms"]) if conf_ts_ms is not None else model_res["model_trigger_ts_ms"]
 
+    # Immutable snapshot & event provenance (Phase 5B.1 / 5B.8)
+    ev_id = tick.event_id if (tick is not None and tick.event_id) else f"EV:{symbol}:{now_ms}"
+    snap_id = f"SNAP:{ident['setup_id']}:v{ident['setup_version']}:{now_ms}:{ev_id}"
+
     return {
+        "event_id": ev_id,
+        "snapshot_id": snap_id,
+        "processing_ts_ms": now_ms,
         "snapshot_ts_ms": now_ms,
         "quote_ts_ms": quote_ts_ms,
         "confirmation_ts_ms": conf_ts_ms,

@@ -1274,7 +1274,8 @@ def _zf_symbol_spec(symbol: str, digits: int) -> SymbolSpec:
 
 def _on_spot_event(meta: dict) -> None:
     """Read-only cTrader SPOT_EVENT listener: enqueues EVERY tick in strict chronological order
-    (NO pending_symbols latest-quote coalescing!). Overflow fails closed in OrderedEventQueue."""
+    with independent per-side BID/ASK timestamps and connection epoch (NO latest-quote coalescing!).
+    Overflow fails closed in OrderedEventQueue."""
     _get_zf()
     q: OrderedEventQueue = _ZF_RUNTIME["queue"]
     sid = meta.get("symbolId")
@@ -1290,12 +1291,36 @@ def _on_spot_event(meta: dict) -> None:
         ask,
         meta.get("timestamp_ms"),
         meta.get("received_ms") or now_ms(),
-        int(meta.get("sequence") or 0),
+        int(meta.get("broker_sequence") or 0),
+        event_id=meta.get("event_id"),
+        bid_broker_ts_ms=meta.get("bid_broker_ts_ms"),
+        ask_broker_ts_ms=meta.get("ask_broker_ts_ms"),
+        bid_receive_ts_ms=meta.get("bid_receive_ts_ms"),
+        ask_receive_ts_ms=meta.get("ask_receive_ts_ms"),
+        last_bid_update_event_id=meta.get("last_bid_update_event_id"),
+        last_ask_update_event_id=meta.get("last_ask_update_event_id"),
+        quote_pair_skew_ms=meta.get("quote_pair_skew_ms"),
+        quote_validity=meta.get("quote_validity", "VALID"),
+        connection_epoch=int(meta.get("connection_epoch") or 0),
+        local_ingress_sequence=int(meta.get("local_ingress_sequence") or meta.get("sequence") or 0),
+        broker_sequence=meta.get("broker_sequence"),
     )
 
 
+def _on_bar_close_event(sid: int, tf: str, bar_tuple: tuple, recv_ms: int) -> None:
+    """Prompt trendbar-close listener (Phase 5D): delivers finalized closed bars to OrderedEventQueue
+    immediately on rollover — ZERO 60s wait for periodic cache refresh!"""
+    _get_zf()
+    sym = next((name for name, s in ct.symbols.items() if s == sid), None)
+    if not sym:
+        return
+    bar = ZFBar.from_tuple(tf, bar_tuple, recv_ms)
+    if bar.closed:
+        _ZF_RUNTIME["queue"].push_bar_close(sym, bar, recv_ms)
+
+
 async def _zf_warm_symbol_cache(symbol: str, bid: float, now: int) -> None:
-    """Warm & sync the in-memory closed-bar cache BEFORE hot-path tick evaluation."""
+    """Warm & sync the in-memory closed-bar cache (plus twin SMT partner bars) BEFORE hot-path tick eval."""
     _, engine = _get_zf()
     cache: EventMarketCache = _ZF_RUNTIME["cache"]
     q: OrderedEventQueue = _ZF_RUNTIME["queue"]
@@ -1315,6 +1340,17 @@ async def _zf_warm_symbol_cache(symbol: str, bid: float, now: int) -> None:
     }
     cache.warm_from_bars(symbol, bars_by_tf, now)
     _ZF_RUNTIME["last_cache_sync_ms"][symbol.upper()] = now
+    # Twin-symbol SMT partner bars (off hot path)
+    twin_map = {"EURUSD": ("GBPUSD",), "GBPUSD": ("EURUSD",), "XAUUSD": ("XAGUSD",), "XAGUSD": ("XAUUSD",)}
+    for partner in twin_map.get(symbol.upper(), ()):
+        if partner in ct.symbols:
+            try:
+                _, pbid, _ = await quote(partner)
+                if pbid:
+                    pm5 = await history(partner, "M5", 80, pbid, now)
+                    cache.set_partner_bars(partner, [ZFBar.from_tuple("M5", b, now) for b in pm5])
+            except Exception:
+                pass
     try:
         got = await news(now)
         if got.get("news_status") == "ok" and news_cache.get("events") is not None:
@@ -1330,8 +1366,18 @@ async def _zf_warm_symbol_cache(symbol: str, bid: float, now: int) -> None:
     q.mark_resynced(symbol)
 
 
-async def _zf_evaluate_symbol(symbol: str, now: int, tick: ZFTick | None = None) -> None:
-    """Hot-path evaluation using strictly the warmed EventMarketCache (ZERO history() calls inside tick path!)."""
+async def _zf_evaluate_symbol(
+    symbol: str,
+    now: int,
+    tick: ZFTick | None = None,
+    *,
+    allow_dispatch: bool = True,
+    partner_bars: dict[str, list[ZFBar]] | None = None,
+) -> None:
+    """Hot-path evaluation using strictly the warmed EventMarketCache (ZERO history() calls inside tick path!).
+    When `allow_dispatch=False` (inside batch drain), candidate outbox rows are staged WITHOUT sending until
+    the entire drained batch has updated `cache` (the latest authoritative market state)!
+    """
     import time as _time
     t0 = _time.perf_counter() * 1000.0
     db, engine = _get_zf()
@@ -1348,8 +1394,22 @@ async def _zf_evaluate_symbol(symbol: str, now: int, tick: ZFTick | None = None)
         digits, bid, ask = await quote(symbol)
         meta = ct.latest_tick_meta(symbol)
         if meta and meta.get("bid") and meta.get("ask"):
-            tick = ZFTick.from_raw(symbol, meta["bid"], meta["ask"], meta.get("timestamp_ms"),
-                                   meta["received_ms"], meta.get("sequence", 0))
+            tick = ZFTick.from_raw(
+                symbol, meta["bid"], meta["ask"], meta.get("timestamp_ms"),
+                meta["received_ms"], int(meta.get("broker_sequence") or 0),
+                event_id=meta.get("event_id"),
+                bid_broker_ts_ms=meta.get("bid_broker_ts_ms"),
+                ask_broker_ts_ms=meta.get("ask_broker_ts_ms"),
+                bid_receive_ts_ms=meta.get("bid_receive_ts_ms"),
+                ask_receive_ts_ms=meta.get("ask_receive_ts_ms"),
+                last_bid_update_event_id=meta.get("last_bid_update_event_id"),
+                last_ask_update_event_id=meta.get("last_ask_update_event_id"),
+                quote_pair_skew_ms=meta.get("quote_pair_skew_ms"),
+                quote_validity=meta.get("quote_validity", "VALID"),
+                connection_epoch=int(meta.get("connection_epoch") or 0),
+                local_ingress_sequence=int(meta.get("local_ingress_sequence") or meta.get("sequence") or 0),
+                broker_sequence=meta.get("broker_sequence"),
+            )
         elif bid and ask:
             tick = ZFTick.from_raw(symbol, bid, ask, None, now, 0)
     if tick is not None:
@@ -1362,6 +1422,7 @@ async def _zf_evaluate_symbol(symbol: str, now: int, tick: ZFTick | None = None)
     reconn = q.is_reconnect_uncertain(symbol)
     news_ev = cache.get_news()
     sp_base = cache.get_spread_baseline(symbol)
+    p_bars = partner_bars if partner_bars is not None else cache.get_partner_bars()
 
     for row in active:
         out = engine.evaluate(
@@ -1370,32 +1431,24 @@ async def _zf_evaluate_symbol(symbol: str, now: int, tick: ZFTick | None = None)
             connected=ct.ready.is_set(), now_ms=now,
             queue_fault=fault, reconnect_uncertain=reconn,
             news_events=news_ev, spread_baseline=sp_base,
+            partner_bars=p_bars,
+            daily_losses_today=ps.user_confirmed_daily_losses(now),
             persist=True,
         )
+        # Phase 5B.4: NEVER call record_signal_emitted / SIGNAL_SENT here before delivery ACK!
         if out.should_enqueue_outbox and out.outbox_item:
-            ps.record_signal_emitted(
+            init_st = "SUPPRESSED_PAPER" if engine.config.mode != "live" or not engine.config.live_enter_now_enabled else "OUTBOX_PENDING"
+            ps.record_lifecycle_event(
                 setup_id=out.setup_id, setup_version=out.setup_version,
-                symbol=out.symbol, side=out.side, mode=engine.config.mode,
+                symbol=out.symbol, side=out.side, status=init_st,
                 reference_alert_price=out.outbox_item["candidate_exec_price"],
                 sl=out.evidence["risk"]["sl"], tp1=out.evidence["risk"]["tp1"],
                 tp2=out.evidence["risk"].get("tp2"), tp3=out.evidence["risk"].get("tp3"),
-                now_ms=now,
+                now_ms=now, note=f"staged:{init_st}",
             )
 
-    def _safety_ok(sid: str, sym: str, ver: int) -> tuple[bool, str]:
-        r = db.get_setup(sid, ver)
-        if r is None or r["permanent_invalidation"] or r["engine_status"] in ("INVALIDATED", "CANCELLED", "EXPIRED"):
-            return False, "setup invalidated/cancelled/expired before dispatch"
-        if q.fault_for(sym) or q.is_reconnect_uncertain(sym):
-            return False, "queue fault or reconnect uncertainty before dispatch"
-        return True, "ok"
-
-    await outbox.dispatch_pending(
-        send_fn=telegram,
-        latest_tick_fn=cache.latest_tick,
-        safety_ok_fn=_safety_ok,
-        now_ms_fn=now_ms,
-    )
+    if allow_dispatch:
+        await _zf_dispatch_outbox(now)
     t1 = _time.perf_counter() * 1000.0
     lat.record(
         broker_ts_ms=tick.timestamp_ms if tick else None,
@@ -1405,15 +1458,100 @@ async def _zf_evaluate_symbol(symbol: str, now: int, tick: ZFTick | None = None)
     )
 
 
+async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
+    """Full dispatch-time safety revalidation against the LATEST authoritative `cache` snapshot (Phase 5B.1/5B.2/5B.4)."""
+    db, engine = _get_zf()
+    cache: EventMarketCache = _ZF_RUNTIME["cache"]
+    q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+    outbox: OutboxDispatcher = _ZF_RUNTIME["outbox"]
+    ps: PostSignalMonitor = _ZF_RUNTIME["post_signal"]
+
+    def _safety_ok(sid: str, sym: str, ver: int) -> tuple[bool, str]:
+        r = db.get_setup(sid, ver)
+        if r is None or r["permanent_invalidation"] or r["engine_status"] in ("INVALIDATED", "CANCELLED", "EXPIRED", "SUPERSEDED"):
+            return False, "setup invalidated/cancelled/expired/superseded before dispatch"
+        if not ct.ready.is_set():
+            return False, "broker disconnected before dispatch"
+        if q.fault_for(sym) or q.is_reconnect_uncertain(sym):
+            return False, "queue fault or reconnect uncertainty before dispatch"
+        return True, "ok"
+
+    def _revalidate_dispatch(item: dict, latest_tick: ZFTick, ts_now: int) -> tuple[bool, str, str | None, dict]:
+        sym = item["symbol"]
+        sid = item["setup_id"]
+        ver = item["setup_version"]
+        fresh_out = engine.evaluate(
+            sid, ver,
+            tick=latest_tick,
+            raw_bars_by_tf=cache.bars_by_tf(sym, ts_now),
+            connected=ct.ready.is_set(),
+            now_ms=ts_now,
+            queue_fault=q.fault_for(sym),
+            reconnect_uncertain=q.is_reconnect_uncertain(sym),
+            news_events=cache.get_news(),
+            spread_baseline=cache.get_spread_baseline(sym),
+            partner_bars=cache.get_partner_bars(),
+            daily_losses_today=ps.user_confirmed_daily_losses(ts_now),
+            persist=False,
+            for_dispatch_revalidation=True,
+        )
+        ok = (fresh_out.final_decision == "ENTER NOW" and fresh_out.inspector_result.get("approved", False))
+        audit = {
+            "dispatch_snapshot_id": fresh_out.trace_event.get("snapshot_id"),
+            "dispatch_quote": fresh_out.evidence.get("risk", {}).get("executable_price"),
+            "dispatch_timestamp": ts_now,
+            "dispatch_validation_result": "APPROVED" if ok else "ABORTED",
+            "blocking_reasons": fresh_out.blocking_reasons[:6],
+        }
+        return ok, (", ".join(fresh_out.blocking_reasons[:3]) if not ok else "OK"), fresh_out.telegram_text, audit
+
+    def _on_delivery(item: dict, state: str, ts_done: int, audit: dict | None) -> None:
+        st_map = {
+            "DELIVERY_ACKNOWLEDGED": "DELIVERY_ACKNOWLEDGED",
+            "SUPPRESSED_PAPER": "PAPER_SIMULATED_ENTRY",
+            "DELIVERY_AMBIGUOUS": "DELIVERY_AMBIGUOUS",
+        }
+        ps_st = st_map.get(state, state)
+        ps.record_lifecycle_event(
+            setup_id=item["setup_id"], setup_version=item["setup_version"],
+            symbol=item["symbol"], side=item["side"], status=ps_st,
+            reference_alert_price=(audit or {}).get("dispatch_quote") or item["candidate_exec_price"],
+            sl=None, tp1=None, tp2=None, tp3=None, now_ms=ts_done, note=f"outbox:{state}",
+        )
+
+    def _on_abort(item: dict, reason: str, ts_done: int) -> None:
+        engine.rearm_after_aborted_dispatch(item["setup_id"], item["setup_version"], reason, ts_done)
+        ps.record_lifecycle_event(
+            setup_id=item["setup_id"], setup_version=item["setup_version"],
+            symbol=item["symbol"], side=item["side"], status="DISPATCH_ABORTED",
+            reference_alert_price=item["candidate_exec_price"],
+            sl=None, tp1=None, tp2=None, tp3=None, now_ms=ts_done, note=reason,
+        )
+
+    return await outbox.dispatch_pending(
+        send_fn=telegram,
+        latest_tick_fn=cache.latest_tick,
+        safety_ok_fn=_safety_ok,
+        now_ms_fn=now_ms,
+        revalidate_dispatch_fn=_revalidate_dispatch,
+        on_delivery_fn=_on_delivery,
+        on_abort_fn=_on_abort,
+    )
+
+
 async def zf_v6_event_loop():
-    """Ordered event-driven Unified V6 loop: drains EVERY tick in strict arrival order;
-    refreshes historical bar caches periodically outside the tick hot path."""
+    """Ordered event-driven Unified V6 loop:
+    1. Immediately absorbs all ticks & finalized trendbar closes in drained batch into `cache` (latest_market_state).
+    2. Replays every event chronologically through `engine.evaluate(..., allow_dispatch=False)`.
+    3. Runs full dispatch-time safety revalidation ONCE against the LATEST authoritative market state!
+    """
     _get_zf()
     q: OrderedEventQueue = _ZF_RUNTIME["queue"]
     ev = asyncio.Event()
     _ZF_RUNTIME["wakeup"] = ev
     q.bind_loop_event(ev)
     ct.add_spot_listener(_on_spot_event)
+    ct.add_bar_close_listener(_on_bar_close_event)
     was_connected = ct.ready.is_set()
     try:
         while True:
@@ -1431,7 +1569,7 @@ async def zf_v6_event_loop():
             was_connected = is_conn
             if not is_conn:
                 continue
-            # Refresh closed-bar cache off the hot path when >= 60s stale
+            # Refresh closed-bar cache off the hot path when >= 60s stale (fallback only; trendbar closes arrive immediately!)
             for sym in active_syms:
                 last_sync = _ZF_RUNTIME["last_cache_sync_ms"].get(sym, 0)
                 if now - last_sync >= 60_000:
@@ -1446,21 +1584,34 @@ async def zf_v6_event_loop():
             if not events:
                 for sym in active_syms:
                     try:
-                        await _zf_evaluate_symbol(sym, now)
+                        await _zf_evaluate_symbol(sym, now, allow_dispatch=True)
                     except Exception as e:
                         log.warning("zf_v6 periodic check %s: %s", sym, e)
                 continue
+            # PHASE 5B.1 RACE FIX: update latest_market_state from ALL events in this batch FIRST!
+            cache: EventMarketCache = _ZF_RUNTIME["cache"]
+            for item in events:
+                if item.kind == "TICK" and item.tick is not None:
+                    cache.ingest_tick(item.tick)
+                elif item.kind == "BAR_CLOSE" and item.bar is not None:
+                    cache.ingest_closed_bar(item.symbol, item.bar)
+            # Replay chronologically for historical evaluation & first_eligible tracking (NO dispatch mid-batch!)
             for item in events:
                 try:
                     if item.kind == "TICK" and item.tick is not None:
-                        await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, tick=item.tick)
+                        await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, tick=item.tick, allow_dispatch=False)
                     elif item.kind == "BAR_CLOSE" and item.bar is not None:
-                        _ZF_RUNTIME["cache"].ingest_closed_bar(item.symbol, item.bar)
-                        await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms)
+                        await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, allow_dispatch=False)
                 except Exception as e:
                     log.warning("zf_v6 event error %s: %s", item.symbol, e)
+            # Single dispatch pass revalidated against the LATEST post-batch authoritative snapshot!
+            try:
+                await _zf_dispatch_outbox(now)
+            except Exception as e:
+                log.warning("zf_v6 dispatch error: %s", e)
     finally:
         ct.remove_spot_listener(_on_spot_event)
+        ct.remove_bar_close_listener(_on_bar_close_event)
         _ZF_RUNTIME["wakeup"] = None
 
 

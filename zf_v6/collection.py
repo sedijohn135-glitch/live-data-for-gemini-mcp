@@ -86,9 +86,17 @@ def _check_sweep(
     sd_req: dict,
     rej_def: dict,
 ) -> dict:
-    """Step 1: Verify BSL sweep (SHORT) or SSL sweep (LONG) + rejection/Shadow Delta on finalized bars."""
+    """Step 1: Verify BSL sweep (SHORT) or SSL sweep (LONG) + rejection/Shadow Delta on finalized bars.
+
+    Decouples observable evidence strictly (Phase 5B.10):
+      - wick_penetration_confirmed (bar wicked beyond pool)
+      - rejection_close_back_confirmed (sweep bar closed back inside pool)
+      - shadow_delta (directional wick >= min_ratio * body)
+    """
     require_close_back = bool(rej_def.get("require_close_back", True))
     sd_tf_check = sd_req.get("timeframe")
+    saw_wick_only: tuple[Bar, Decimal] | None = None
+    saw_close_back: tuple[Bar, Decimal, dict] | None = None
     for idx, b in enumerate(bars):
         if b.close_ms < min_ts_ms:
             continue
@@ -99,13 +107,23 @@ def _check_sweep(
             else:
                 swept = b.low < lvl
                 closed_back = (b.close > lvl) if require_close_back else True
-            if not (swept and closed_back):
+            if not swept:
+                continue
+            if saw_wick_only is None:
+                saw_wick_only = (b, lvl)
+            if not closed_back:
                 continue
             sd = evaluate_shadow_delta(b, side, sd_req)
+            if saw_close_back is None:
+                saw_close_back = (b, lvl, sd)
             if sd["status"] == "CONFLICT_UNRESOLVED":
                 return {
                     "status": "CONFLICT_UNRESOLVED",
                     "confirmed": False,
+                    "wick_penetration_confirmed": True,
+                    "wick_penetration_bar_id": b.bar_id,
+                    "rejection_close_back_confirmed": bool(require_close_back),
+                    "rejection_bar_id": b.bar_id if require_close_back else None,
                     "sweep_idx": idx,
                     "sweep_bar": b,
                     "sweep_level": lvl,
@@ -118,6 +136,10 @@ def _check_sweep(
                 return {
                     "status": "PASS",
                     "confirmed": True,
+                    "wick_penetration_confirmed": True,
+                    "wick_penetration_bar_id": b.bar_id,
+                    "rejection_close_back_confirmed": bool(require_close_back),
+                    "rejection_bar_id": b.bar_id if require_close_back else None,
                     "sweep_idx": idx,
                     "sweep_bar": b,
                     "sweep_level": lvl,
@@ -127,9 +149,47 @@ def _check_sweep(
                     "detail": f"{'BSL' if side == 'SHORT' else 'SSL'} swept @ {lvl} ({b.bar_id}), {sd['detail']}"
                               + (f" [sd_tf={sd_tf_check}]" if sd_tf_check else ""),
                 }
+    if saw_close_back is not None:
+        sb, slvl, ssd = saw_close_back
+        return {
+            "status": "PENDING",
+            "confirmed": False,
+            "wick_penetration_confirmed": True,
+            "wick_penetration_bar_id": sb.bar_id,
+            "rejection_close_back_confirmed": bool(require_close_back),
+            "rejection_bar_id": sb.bar_id if require_close_back else None,
+            "sweep_idx": None,
+            "sweep_bar": None,
+            "sweep_level": slvl,
+            "sweep_extreme": sb.high if side == "SHORT" else sb.low,
+            "sweep_ts_ms": None,
+            "shadow_delta": ssd,
+            "detail": f"wick + close-back observed ({sb.bar_id}), Shadow Delta failed: {ssd.get('detail')}",
+        }
+    if saw_wick_only is not None:
+        wb, wlvl = saw_wick_only
+        return {
+            "status": "PENDING",
+            "confirmed": False,
+            "wick_penetration_confirmed": True,
+            "wick_penetration_bar_id": wb.bar_id,
+            "rejection_close_back_confirmed": False,
+            "rejection_bar_id": None,
+            "sweep_idx": None,
+            "sweep_bar": None,
+            "sweep_level": wlvl,
+            "sweep_extreme": wb.high if side == "SHORT" else wb.low,
+            "sweep_ts_ms": None,
+            "shadow_delta": {"status": "PENDING", "detail": "wick breached pool without close-back rejection"},
+            "detail": f"wick penetration only @ {wlvl} ({wb.bar_id}); awaiting close-back rejection",
+        }
     return {
         "status": "PENDING",
         "confirmed": False,
+        "wick_penetration_confirmed": False,
+        "wick_penetration_bar_id": None,
+        "rejection_close_back_confirmed": False,
+        "rejection_bar_id": None,
         "sweep_idx": None,
         "sweep_bar": None,
         "sweep_level": None,

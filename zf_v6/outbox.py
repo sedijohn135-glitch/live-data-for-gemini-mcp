@@ -1,17 +1,18 @@
-"""Phase 3: Transactional Telegram Outbox with Pre-Dispatch Revalidation.
+"""Phase 3 / 5B.1 / 5B.2 / 5B.4: Transactional Outbox with Full Dispatch-Time Revalidation.
 
 Guarantees:
-- Never marks a Telegram alert SENT before actual successful delivery ACK.
-- Immediately before dispatch, revalidates the LATEST current executable Bid/Ask against
-  `valid_entry_range`, invalidation, feed health, news/spread safety, and expiration.
-- Prevents stale `ENTER NOW` delivery on OUTSIDE -> INSIDE -> OUTSIDE sequences!
-- Handles ambiguous Telegram network exceptions without blindly retrying/duplicating alerts
-  (transitions to `AMBIGUOUS_MANUAL_CHECK`).
-- Keeps production delivery strictly disabled when `mode != 'live'` or `live_enter_now_enabled == False`.
+- Never marks DELIVERY_ACKNOWLEDGED/SENT before actual successful transport ACK.
+- Immediately before dispatch, revalidates against the LATEST safely received authoritative snapshot
+  (catches OUTSIDE -> INSIDE -> OUTSIDE even within a single drained batch!).
+- Supports full `revalidate_dispatch_fn` returning updated Telegram ticket using the LATEST approved
+  executable quote (while keeping `first_eligible_quote` retained for audit!).
+- Explicit states: OUTBOX_PENDING / PENDING, DISPATCH_REVALIDATING, DISPATCH_ABORTED,
+  DISPATCH_ATTEMPTED / IN_FLIGHT, DELIVERY_ACKNOWLEDGED / SENT, DELIVERY_AMBIGUOUS, SUPPRESSED_PAPER.
+- Does NOT permanently consume a retracement-capable setup when a tentative candidate is aborted!
+- Handles ambiguous Telegram network exceptions WITHOUT blind duplicate retry.
 """
 import asyncio
 from collections.abc import Awaitable, Callable
-from decimal import Decimal
 
 from .config import ZFConfig
 from .db import ZFDatabase
@@ -31,39 +32,57 @@ class OutboxDispatcher:
         latest_tick_fn: Callable[[str], Tick | None],
         safety_ok_fn: Callable[[str, str, int], tuple[bool, str]],
         now_ms_fn: Callable[[], int],
+        revalidate_dispatch_fn: Callable[[dict, Tick, int], tuple[bool, str, str | None, dict]] | None = None,
+        on_delivery_fn: Callable[[dict, str, int, dict | None], None] | None = None,
+        on_abort_fn: Callable[[dict, str, int], None] | None = None,
     ) -> list[dict]:
-        """Drain all PENDING outbox items immediately with pre-dispatch live revalidation.
-
-        Returns list of dispatch result dicts for audit logging & tests.
-        """
+        """Drain all PENDING/OUTBOX_PENDING outbox items with full dispatch-time revalidation."""
         results: list[dict] = []
+        pending_items = self.db.list_outbox(states=("PENDING", "OUTBOX_PENDING"))
         if self.config.mode != "live" or not self.config.live_enter_now_enabled:
-            # Hard safety boundary: NEVER transmit real Telegram messages in paper mode
-            for item in self.db.list_outbox(states=("PENDING",)):
+            for item in pending_items:
                 now = now_ms_fn()
                 self.db.update_outbox_state(
                     item["outbox_id"], "SUPPRESSED_PAPER", now,
                     last_error="live delivery disabled (paper mode or ZF_V6_LIVE_ENTER_NOW=false)",
                 )
+                if on_delivery_fn is not None:
+                    on_delivery_fn(item, "SUPPRESSED_PAPER", now, None)
                 results.append({"outbox_id": item["outbox_id"], "state": "SUPPRESSED_PAPER", "sent": False})
             return results
 
-        for item in self.db.list_outbox(states=("PENDING",)):
+        for item in pending_items:
             now = now_ms_fn()
             oid = item["outbox_id"]
             sym = item["symbol"]
             side = item["side"]
 
-            # 1. Pre-dispatch revalidation against LATEST current tick (catches OUTSIDE -> INSIDE -> OUTSIDE!)
+            self.db.update_outbox_state(oid, "DISPATCH_REVALIDATING", now)
+
+            # 1. Basic quote existence, validity & freshness check against LATEST received tick
             tick = latest_tick_fn(sym)
             if tick is None or tick.bid <= 0 or tick.ask <= 0:
-                self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error="missing latest quote at dispatch")
-                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": "missing_tick"})
+                reason = "missing or invalid latest quote at dispatch"
+                self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                if on_abort_fn is not None:
+                    on_abort_fn(item, reason, now)
+                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": reason})
+                continue
+
+            if tick.quote_validity in ("MISSING_SIDE", "INVALID_PRICE", "CROSSED_QUOTE", "STALE_OPPOSITE_SIDE"):
+                reason = f"QUOTE_INVALID_AT_DISPATCH:{tick.quote_validity}"
+                self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                if on_abort_fn is not None:
+                    on_abort_fn(item, reason, now)
+                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": reason})
                 continue
 
             if tick.timestamp_ms is not None and (now - tick.timestamp_ms) > self.config.max_tick_age_ms:
-                self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error="stale latest quote at dispatch")
-                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": "stale_tick"})
+                reason = "stale latest quote at dispatch"
+                self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                if on_abort_fn is not None:
+                    on_abort_fn(item, reason, now)
+                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": reason})
                 continue
 
             live_px = tick.ask if side == "LONG" else tick.bid
@@ -72,47 +91,85 @@ class OutboxDispatcher:
             if not (v_lo <= live_px <= v_hi):
                 reason = f"STALE_OUT_OF_RANGE: live {live_px} left [{v_lo}, {v_hi}] before dispatch"
                 self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
-                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": reason})
+                if on_abort_fn is not None:
+                    on_abort_fn(item, reason, now)
+                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": reason})
                 continue
 
             ok_safety, safety_reason = safety_ok_fn(item["setup_id"], sym, item["setup_version"])
             if not ok_safety:
-                self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=f"SAFETY_ABORT: {safety_reason}")
-                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": safety_reason})
+                reason = f"SAFETY_ABORT: {safety_reason}"
+                self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                if on_abort_fn is not None:
+                    on_abort_fn(item, reason, now)
+                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": safety_reason})
                 continue
 
-            # 2. Mark IN_FLIGHT atomically BEFORE network call
+            # 2. Full authoritative snapshot revalidation (Phase 5B.2):
+            # Re-checks spread, news, newly closed M5/M15 invalidation, window, RR, agents, QC, FinalInspector!
+            # Updates Telegram ticket text to LATEST approved executable quote!
+            text_to_send = item["telegram_text"]
+            dispatch_audit: dict | None = None
+            if revalidate_dispatch_fn is not None:
+                ok_reval, reval_reason, fresh_text, dispatch_audit = revalidate_dispatch_fn(item, tick, now)
+                if not ok_reval:
+                    reason = f"DISPATCH_REVALIDATION_ABORT: {reval_reason}"
+                    self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                    if on_abort_fn is not None:
+                        on_abort_fn(item, reason, now)
+                    results.append({
+                        "outbox_id": oid, "state": "FAILED_EXPIRED",
+                        "dispatch_state": "DISPATCH_ABORTED", "sent": False,
+                        "reason": reval_reason, "dispatch_audit": dispatch_audit,
+                    })
+                    continue
+                if fresh_text:
+                    text_to_send = fresh_text
+
+            # 3. Mark IN_FLIGHT atomically BEFORE network call (DISPATCH_ATTEMPTED)
             attempts = int(item["attempts"]) + 1
             self.db.update_outbox_state(oid, "IN_FLIGHT", now, attempts=attempts)
 
-            # 3. Call Telegram delivery; handle ambiguous timeout/exception WITHOUT blind duplicate retry!
+            # 4. Call Telegram transport; NO blind duplicate retry on ambiguous timeout/exception!
             try:
-                acked = await send_fn(item["telegram_text"])
+                acked = await send_fn(text_to_send)
             except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+                done_ms = now_ms_fn()
                 self.db.update_outbox_state(
-                    oid, "AMBIGUOUS_MANUAL_CHECK", now_ms_fn(),
+                    oid, "AMBIGUOUS_MANUAL_CHECK", done_ms,
                     attempts=attempts,
-                    last_error=f"ambiguous network failure (not retried to avoid duplicate ENTER NOW): {exc!r}",
+                    last_error=f"DELIVERY_AMBIGUOUS (not retried to avoid duplicate ENTER NOW): {exc!r}",
                 )
-                results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK", "sent": False, "reason": str(exc)})
+                if on_delivery_fn is not None:
+                    on_delivery_fn(item, "DELIVERY_AMBIGUOUS", done_ms, dispatch_audit)
+                results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK", "dispatch_state": "DELIVERY_AMBIGUOUS", "sent": False, "reason": str(exc)})
                 continue
             except Exception as exc:
+                done_ms = now_ms_fn()
                 self.db.update_outbox_state(
-                    oid, "FAILED_RETRYABLE", now_ms_fn(),
+                    oid, "FAILED_RETRYABLE", done_ms,
                     attempts=attempts, last_error=f"send error: {exc!r}",
                 )
-                results.append({"outbox_id": oid, "state": "FAILED_RETRYABLE", "sent": False, "reason": str(exc)})
+                results.append({"outbox_id": oid, "state": "FAILED_RETRYABLE", "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": str(exc)})
                 continue
 
             done_ms = now_ms_fn()
             if acked:
                 self.db.update_outbox_state(oid, "SENT", done_ms, attempts=attempts, dispatch_ts_ms=done_ms)
                 self.db.mark_signal_delivered(item["dedup_key"], done_ms)
-                results.append({"outbox_id": oid, "state": "SENT", "sent": True, "dispatch_ts_ms": done_ms})
+                if on_delivery_fn is not None:
+                    on_delivery_fn(item, "DELIVERY_ACKNOWLEDGED", done_ms, dispatch_audit)
+                results.append({
+                    "outbox_id": oid, "state": "SENT", "dispatch_state": "DELIVERY_ACKNOWLEDGED",
+                    "sent": True, "dispatch_ts_ms": done_ms,
+                    "dispatch_quote": str(live_px), "dispatch_audit": dispatch_audit,
+                })
             else:
                 self.db.update_outbox_state(
                     oid, "AMBIGUOUS_MANUAL_CHECK", done_ms, attempts=attempts,
-                    last_error="Telegram returned False/non-ACK (verify manually before resending)",
+                    last_error="DELIVERY_AMBIGUOUS: Telegram returned False/non-ACK (verify manually before resending)",
                 )
-                results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK", "sent": False, "reason": "non_ack"})
+                if on_delivery_fn is not None:
+                    on_delivery_fn(item, "DELIVERY_AMBIGUOUS", done_ms, dispatch_audit)
+                results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK", "dispatch_state": "DELIVERY_AMBIGUOUS", "sent": False, "reason": "non_ack"})
         return results

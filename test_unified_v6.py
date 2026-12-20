@@ -790,10 +790,15 @@ def test_all_40_scenarios():
 
     # 33. Tick sequence OUTSIDE -> INSIDE -> OUTSIDE MUST NOT send a stale entry!
     async def test_out_in_out():
+        import zf_v6.shared_facts as _sf
         live_test_cfg = ZFConfig(mode="live", live_enter_now_enabled=True)  # MOCK send_fn only — zero real Telegram!
         db = ZFDatabase(":memory:")
         pipe = UnifiedV6Pipeline(db, live_test_cfg)
         pipe.register_contract(c_ict, BTC_SPEC, T0)
+        # First verify Phase 5B.10: unapproved live policy FAILS CLOSED!
+        t_probe = Tick.from_raw("BTCUSD", "47034.00", "47044.00", T0 + 14 * MIN_MS + 100, T0 + 14 * MIN_MS + 100, 99)
+        o_block = pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_probe, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS + 100, news_events=[], spread_baseline=10.0, persist=False)
+        assert o_block.final_decision != "ENTER NOW"
         cache = EventMarketCache()
         sent = []
 
@@ -801,32 +806,38 @@ def test_all_40_scenarios():
             sent.append(txt)
             return True
 
-        # Tick 1: OUTSIDE (46920)
-        t_out1 = Tick.from_raw("BTCUSD", "46920.00", "46930.00", T0 + 14 * MIN_MS, T0 + 14 * MIN_MS, 1)
-        cache.ingest_tick(t_out1)
-        o_a = pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_out1, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS, news_events=[], spread_baseline=10.0)
-        assert o_a.final_decision == "WAIT"
-        # Tick 2: INSIDE (47034, RR=2.03 >= 2.00) -> enqueues candidate in outbox
-        t_in = Tick.from_raw("BTCUSD", "47034.00", "47044.00", T0 + 14 * MIN_MS + 100, T0 + 14 * MIN_MS + 100, 2)
-        cache.ingest_tick(t_in)
-        o_b = pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_in, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS + 100, news_events=[], spread_baseline=10.0)
-        assert o_b.should_enqueue_outbox is True
-        # Tick 3: OUTSIDE (46910) BEFORE dispatch!
-        t_out2 = Tick.from_raw("BTCUSD", "46910.00", "46920.00", T0 + 14 * MIN_MS + 200, T0 + 14 * MIN_MS + 200, 3)
-        cache.ingest_tick(t_out2)
-        disp = OutboxDispatcher(db, live_test_cfg)
-        res = await disp.dispatch_pending(
-            send_fn=mock_send, latest_tick_fn=cache.latest_tick,
-            safety_ok_fn=lambda s, sym, v: (True, "ok"),
-            now_ms_fn=lambda: T0 + 14 * MIN_MS + 250,
-        )
-        assert not sent and res[0]["state"] == "FAILED_EXPIRED" and "STALE_OUT_OF_RANGE" in res[0]["reason"]
+        orig_approved = _sf.is_approved_for_live
+        _sf.is_approved_for_live = lambda cid, res: True  # test-only mock for transport ACK check
+        try:
+            # Tick 1: OUTSIDE (46920)
+            t_out1 = Tick.from_raw("BTCUSD", "46920.00", "46930.00", T0 + 14 * MIN_MS, T0 + 14 * MIN_MS, 1)
+            cache.ingest_tick(t_out1)
+            o_a = pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_out1, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS, news_events=[], spread_baseline=10.0)
+            assert o_a.final_decision == "WAIT"
+            # Tick 2: INSIDE (47034, RR=2.03 >= 2.00) -> enqueues candidate in outbox
+            t_in = Tick.from_raw("BTCUSD", "47034.00", "47044.00", T0 + 14 * MIN_MS + 100, T0 + 14 * MIN_MS + 100, 2)
+            cache.ingest_tick(t_in)
+            o_b = pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_in, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS + 100, news_events=[], spread_baseline=10.0)
+            assert o_b.should_enqueue_outbox is True
+            # Tick 3: OUTSIDE (46910) BEFORE dispatch!
+            t_out2 = Tick.from_raw("BTCUSD", "46910.00", "46920.00", T0 + 14 * MIN_MS + 200, T0 + 14 * MIN_MS + 200, 3)
+            cache.ingest_tick(t_out2)
+            disp = OutboxDispatcher(db, live_test_cfg)
+            res = await disp.dispatch_pending(
+                send_fn=mock_send, latest_tick_fn=cache.latest_tick,
+                safety_ok_fn=lambda s, sym, v: (True, "ok"),
+                now_ms_fn=lambda: T0 + 14 * MIN_MS + 250,
+            )
+            assert not sent and res[0]["state"] == "FAILED_EXPIRED" and "STALE_OUT_OF_RANGE" in res[0]["reason"]
+        finally:
+            _sf.is_approved_for_live = orig_approved
         db.close()
 
     asyncio.run(test_out_in_out())
 
     # 34. Tick sequence OUTSIDE -> INSIDE -> STILL VALID dispatches first eligible event & preserves provenance!
     async def test_out_in_valid():
+        import zf_v6.shared_facts as _sf
         live_test_cfg = ZFConfig(mode="live", live_enter_now_enabled=True)  # MOCK send_fn only!
         db = ZFDatabase(":memory:")
         pipe = UnifiedV6Pipeline(db, live_test_cfg)
@@ -838,30 +849,35 @@ def test_all_40_scenarios():
             sent.append(txt)
             return True
 
-        t_out1 = Tick.from_raw("BTCUSD", "46920.00", "46930.00", T0 + 14 * MIN_MS, T0 + 14 * MIN_MS, 1)
-        t_in = Tick.from_raw("BTCUSD", "47034.00", "47044.00", T0 + 14 * MIN_MS + 100, T0 + 14 * MIN_MS + 100, 2)
-        t_still = Tick.from_raw("BTCUSD", "47036.00", "47046.00", T0 + 14 * MIN_MS + 200, T0 + 14 * MIN_MS + 200, 3)
-        cache.ingest_tick(t_out1)
-        pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_out1, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS, news_events=[], spread_baseline=10.0)
-        cache.ingest_tick(t_in)
-        ob = pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_in, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS + 100, news_events=[], spread_baseline=10.0)
-        cache.ingest_tick(t_still)
-        disp = OutboxDispatcher(db, live_test_cfg)
-        res = await disp.dispatch_pending(
-            send_fn=mock_send, latest_tick_fn=cache.latest_tick,
-            safety_ok_fn=lambda s, sym, v: (True, "ok"),
-            now_ms_fn=lambda: T0 + 14 * MIN_MS + 250,
-        )
-        assert len(sent) == 1 and res[0]["state"] == "SENT"
-        assert "LIVE ENTRY BID: 47034.00" in sent[0]
-        assert "MANUAL EXECUTION ONLY" in sent[0]
-        assert "DO NOT CHASE OUTSIDE VALID ENTRY" in sent[0]
-        assert ob.first_eligible_event_ts_ms == T0 + 14 * MIN_MS + 100
-        # Also test ambiguous Telegram network error -> AMBIGUOUS_MANUAL_CHECK (no blind retry!)
-        db.enqueue_outbox({**ob.outbox_item, "outbox_id": "OBX:AMB", "dedup_key": "AMB:1", "state": "PENDING"})
-        async def boom(_): raise TimeoutError("network hang")
-        res_amb = await disp.dispatch_pending(send_fn=boom, latest_tick_fn=cache.latest_tick, safety_ok_fn=lambda s, sym, v: (True, "ok"), now_ms_fn=lambda: T0 + 14 * MIN_MS + 300)
-        assert res_amb[0]["state"] == "AMBIGUOUS_MANUAL_CHECK"
+        orig_approved = _sf.is_approved_for_live
+        _sf.is_approved_for_live = lambda cid, res: True  # test-only mock for transport ACK check
+        try:
+            t_out1 = Tick.from_raw("BTCUSD", "46920.00", "46930.00", T0 + 14 * MIN_MS, T0 + 14 * MIN_MS, 1)
+            t_in = Tick.from_raw("BTCUSD", "47034.00", "47044.00", T0 + 14 * MIN_MS + 100, T0 + 14 * MIN_MS + 100, 2)
+            t_still = Tick.from_raw("BTCUSD", "47036.00", "47046.00", T0 + 14 * MIN_MS + 200, T0 + 14 * MIN_MS + 200, 3)
+            cache.ingest_tick(t_out1)
+            pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_out1, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS, news_events=[], spread_baseline=10.0)
+            cache.ingest_tick(t_in)
+            ob = pipe.evaluate("BTC-SCEN-A-SHORT", 1, tick=t_in, raw_bars_by_tf=bars_full, connected=True, now_ms=T0 + 14 * MIN_MS + 100, news_events=[], spread_baseline=10.0)
+            cache.ingest_tick(t_still)
+            disp = OutboxDispatcher(db, live_test_cfg)
+            res = await disp.dispatch_pending(
+                send_fn=mock_send, latest_tick_fn=cache.latest_tick,
+                safety_ok_fn=lambda s, sym, v: (True, "ok"),
+                now_ms_fn=lambda: T0 + 14 * MIN_MS + 250,
+            )
+            assert len(sent) == 1 and res[0]["state"] == "SENT"
+            assert "LIVE ENTRY BID: 47034.00" in sent[0]
+            assert "MANUAL EXECUTION ONLY" in sent[0]
+            assert "DO NOT CHASE OUTSIDE VALID ENTRY" in sent[0]
+            assert ob.first_eligible_event_ts_ms == T0 + 14 * MIN_MS + 100
+            # Also test ambiguous Telegram network error -> AMBIGUOUS_MANUAL_CHECK (no blind retry!)
+            db.enqueue_outbox({**ob.outbox_item, "outbox_id": "OBX:AMB", "dedup_key": "AMB:1", "state": "PENDING"})
+            async def boom(_): raise TimeoutError("network hang")
+            res_amb = await disp.dispatch_pending(send_fn=boom, latest_tick_fn=cache.latest_tick, safety_ok_fn=lambda s, sym, v: (True, "ok"), now_ms_fn=lambda: T0 + 14 * MIN_MS + 300)
+            assert res_amb[0]["state"] == "AMBIGUOUS_MANUAL_CHECK"
+        finally:
+            _sf.is_approved_for_live = orig_approved
         db.close()
 
     asyncio.run(test_out_in_valid())
@@ -920,12 +936,20 @@ def test_all_40_scenarios():
     pipe = UnifiedV6Pipeline(db, PAPER_CFG)
     pipe.register_contract(scenario_a_short(), BTC_SPEC, T0)
     ps = PostSignalMonitor(db)
+    rec_pre = ps.record_signal_emitted(
+        setup_id="BTC-SCEN-A-SHORT", setup_version=1, symbol="BTCUSD", side="SHORT",
+        mode="live", reference_alert_price="46990.00", sl="47480.00",
+        tp1="46129.13", tp2="45535.87", tp3="45036.87", now_ms=T0 + 15 * MIN_MS,
+        delivery_acked=False,
+    )
+    assert rec_pre["status"] == "CANDIDATE_ELIGIBLE" and rec_pre["actual_entry_price"] is None
     rec = ps.record_signal_emitted(
         setup_id="BTC-SCEN-A-SHORT", setup_version=1, symbol="BTCUSD", side="SHORT",
         mode="live", reference_alert_price="46990.00", sl="47480.00",
         tp1="46129.13", tp2="45535.87", tp3="45036.87", now_ms=T0 + 15 * MIN_MS,
+        delivery_acked=True,
     )
-    assert rec["status"] == "SIGNAL_SENT" and rec["actual_entry_price"] is None
+    assert rec["status"] == "DELIVERY_ACKNOWLEDGED" and rec["actual_entry_price"] is None
     hyp = ps.evaluate_hypothetical_outcome("BTC-SCEN-A-SHORT", 1, [mk_bar("M1", T0, 16, 46990, 47020, 46100, 46120)], T0 + 17 * MIN_MS)
     assert hyp["status"] == "HYPOTHETICAL_OUTCOME" and hyp["hypothetical_outcome"] == "HYPOTHETICAL_TP1"
     assert json.loads(hyp["notes_json"])["is_real_trade"] is False

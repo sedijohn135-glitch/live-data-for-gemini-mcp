@@ -320,6 +320,7 @@ class UnifiedV6Pipeline:
         daily_losses_today: int = 0,
         external_facts: dict | None = None,
         persist: bool = True,
+        for_dispatch_revalidation: bool = False,
     ) -> UnifiedOutcome:
         row = self.db.get_setup(setup_id, setup_version)
         if row is None:
@@ -341,7 +342,7 @@ class UnifiedV6Pipeline:
         if row["engine_status"] == "CANCELLED":
             return self._terminal(setup_id, setup_version, symbol, side, "CANCELLED", "CANCELLED",
                                   ["setup cancelled"], state)
-        if row["engine_status"] == "EXECUTABLE_ALERTED":
+        if row["engine_status"] == "EXECUTABLE_ALERTED" and not for_dispatch_revalidation:
             # Monitor post-confirmation invalidation cleanly without re-alerting
             from .market_feed import closed_only as _co
             from .shared_facts import _effective_resolutions, evaluate_invalidation_v2
@@ -569,11 +570,13 @@ class UnifiedV6Pipeline:
             state["technical_confirmation_ts_ms"] = conf_ts_ms
         eff_conf_ts = state.get("technical_confirmation_ts_ms") or conf_ts_ms
 
-        # Freshness & dedup check
+        # Freshness & dedup check (re-armed aborted candidates use distinct :aN attempt suffix so they do NOT collide with genuinely delivered alerts!)
         wb = col_res["structure_shift"].get("winning_break")
         exec_event_key = wb["break_candle_id"] if wb else f"CONF:{eff_conf_ts}"
-        dedup_key = f"{setup_id}:v{setup_version}:{exec_event_key}"
-        is_dup = bool(state.get("alerted_dedup_key") == dedup_key)
+        rearm_n = len(state.get("aborted_dispatches") or [])
+        base_dedup_key = f"{setup_id}:v{setup_version}:{exec_event_key}"
+        dedup_key = base_dedup_key if rearm_n == 0 else f"{base_dedup_key}:a{rearm_n}"
+        is_dup = (not for_dispatch_revalidation) and bool(state.get("alerted_dedup_key") in (base_dedup_key, dedup_key) and state.get("alerted_dedup_key") is not None)
         gate("U32_OUTBOX_DEDUP_FRESHNESS", FAIL if is_dup else PASS,
              "duplicate signal suppressed" if is_dup else f"fresh dedup_key={dedup_key}")
 
@@ -646,6 +649,14 @@ class UnifiedV6Pipeline:
         if enter_now and tick is not None and tg_text is not None:
             vr = model_res["valid_entry_range"]
             outbox_state = "PENDING" if (self.config.mode == "live" and self.config.live_enter_now_enabled) else "SUPPRESSED_PAPER"
+            # Track first-eligible audit details immutably across the lifecycle
+            if state.get("first_eligible_event_id") is None:
+                state["first_eligible_event_id"] = shared["event_id"]
+                state["first_eligible_quote"] = risk_res["executable_price"]
+                state["first_eligible_timestamp"] = first_eligible_ts or now_ms
+            if state.get("technical_confirmation_event_id") is None and confirmation_complete:
+                state["technical_confirmation_event_id"] = shared["event_id"]
+                state["technical_confirmation_available_at_ms"] = eff_conf_ts or now_ms
             outbox_item = {
                 "outbox_id": f"OBX:{dedup_key}",
                 "dedup_key": dedup_key,
@@ -662,7 +673,7 @@ class UnifiedV6Pipeline:
                 "candidate_exec_price": risk_res["executable_price"],
                 "quote_side": risk_res["quote_side"],
                 "confirmation_ts_ms": eff_conf_ts or now_ms,
-                "first_eligible_event_ts_ms": first_eligible_ts or now_ms,
+                "first_eligible_event_ts_ms": state.get("first_eligible_timestamp") or first_eligible_ts or now_ms,
                 "dispatch_ts_ms": None,
                 "last_error": None,
                 "created_at_ms": now_ms,
@@ -689,9 +700,14 @@ class UnifiedV6Pipeline:
                         "trigger_summary": exec_event_key, "collection_grade": col_res["grade"],
                         "conviction": live_conviction, "confirmation_ts_ms": eff_conf_ts or now_ms,
                         "signal_ts_ms": now_ms, "telegram_text": tg_text, "delivered_at_ms": None,
-                        "evidence_json": json.dumps({"paper_only_assumptions": shared["paper_assumptions"],
-                                                     "valid_entry_range": vr, "quote_ts_ms": shared["quote_ts_ms"]},
-                                                    default=str),
+                        "evidence_json": json.dumps({
+                            "paper_only_assumptions": shared["paper_assumptions"],
+                            "valid_entry_range": vr, "quote_ts_ms": shared["quote_ts_ms"],
+                            "event_id": shared["event_id"], "snapshot_id": shared["snapshot_id"],
+                            "first_eligible_event_id": state.get("first_eligible_event_id"),
+                            "first_eligible_quote": state.get("first_eligible_quote"),
+                            "first_eligible_timestamp": state.get("first_eligible_timestamp"),
+                        }, default=str),
                         "shadow_legacy_comparison_json": None, "created_at_ms": now_ms,
                     })
             else:
@@ -700,9 +716,13 @@ class UnifiedV6Pipeline:
 
         trace_event = {
             "ts_ms": now_ms,
+            "processing_ts_ms": shared["processing_ts_ms"],
+            "event_id": shared["event_id"],
+            "snapshot_id": shared["snapshot_id"],
             "quote_ts_ms": shared["quote_ts_ms"],
             "bid": str(tick.bid) if tick else None,
             "ask": str(tick.ask) if tick else None,
+            "quote_validity": tick.quote_validity if tick else "MISSING",
             "decision": decision,
             "engine_status": eng_status,
             "setup_valid": setup_valid,
@@ -712,6 +732,11 @@ class UnifiedV6Pipeline:
             "collection_grade": col_res["grade"],
             "collection_steps": col_res["steps_met"],
             "conviction": live_conviction,
+            "technical_confirmation_event_id": state.get("technical_confirmation_event_id"),
+            "technical_confirmation_available_at_ms": state.get("technical_confirmation_available_at_ms"),
+            "first_eligible_event_id": state.get("first_eligible_event_id"),
+            "first_eligible_quote": state.get("first_eligible_quote"),
+            "first_eligible_timestamp": state.get("first_eligible_timestamp"),
             "blocking_reasons": blocking[:8],
             "paper_only_assumptions": shared["paper_assumptions"],
         }
@@ -803,6 +828,36 @@ class UnifiedV6Pipeline:
             alert_dispatch_ts_ms=state.get("alert_dispatch_ts_ms"),
             paper_only_assumptions=[], evidence={}, trace_event={"decision": decision, "reasons": reasons},
         )
+
+    def rearm_after_aborted_dispatch(self, setup_id: str, setup_version: int, reason: str, now_ms: int) -> dict:
+        """When a tentative outbox candidate is aborted before delivery:
+        - If the setup supports retracement re-arming (allow_retracement_rearm != False),
+          transition back to CONFIRMED_AWAITING_ENTRY (NEVER permanently consuming the setup!).
+        - If the setup is strictly immediate-entry-only, transition to explicit MISSED_ENTRY
+          (NEVER silently converting an immediate-entry model into a retracement setup!).
+        Always preserves original first_eligible_* audit fields.
+        """
+        row = self.db.get_setup(setup_id, setup_version)
+        if row is None or row["permanent_invalidation"] or row["engine_status"] in ("INVALIDATED", "CANCELLED", "EXPIRED"):
+            return {"action": "NOOP_TERMINAL"}
+        contract = json.loads(row["contract_json"])
+        state = json.loads(row["state_json"])
+        em = contract.get("execution_model", {})
+        allow_rearm = bool(em["allow_retracement_rearm"]) if "allow_retracement_rearm" in em else bool(em.get("retracement_required", False))
+        state.setdefault("aborted_dispatches", []).append({"ts_ms": now_ms, "reason": reason})
+        if allow_rearm:
+            row["engine_status"] = "CONFIRMED_AWAITING_ENTRY"
+            row["execution_valid"] = 0
+            state["alerted_dedup_key"] = None
+            action = "REARMED_CONFIRMED_AWAITING_ENTRY"
+        else:
+            row["engine_status"] = "MISSED_ENTRY"
+            row["execution_valid"] = 0
+            action = "MARKED_MISSED_ENTRY"
+        row["state_json"] = json.dumps(state, ensure_ascii=False, sort_keys=True)
+        row["updated_at_ms"] = now_ms
+        self.db.upsert_setup(row)
+        return {"action": action, "reason": reason}
 
     def status_summary(self, symbol: str | None = None) -> dict:
         rows = self.db.list_setups(symbol=symbol)

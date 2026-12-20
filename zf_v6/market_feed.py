@@ -38,6 +38,19 @@ class Tick:
     timestamp_ms: int | None
     received_ms: int
     sequence: int = 0
+    # Independent per-side quote integrity fields (Phase 5B.3)
+    event_id: str | None = None
+    bid_broker_ts_ms: int | None = None
+    ask_broker_ts_ms: int | None = None
+    bid_receive_ts_ms: int | None = None
+    ask_receive_ts_ms: int | None = None
+    last_bid_update_event_id: str | None = None
+    last_ask_update_event_id: str | None = None
+    quote_pair_skew_ms: int | None = None
+    quote_validity: str = "VALID"
+    connection_epoch: int = 0
+    local_ingress_sequence: int = 0
+    broker_sequence: int | None = None  # None when broker does not supply one!
 
     @property
     def spread(self) -> Decimal:
@@ -47,15 +60,60 @@ class Tick:
     def effective_ts_ms(self) -> int:
         return self.timestamp_ms if self.timestamp_ms is not None else self.received_ms
 
+    def bid_age_ms(self, now_ms: int) -> int | None:
+        rx = self.bid_receive_ts_ms if self.bid_receive_ts_ms is not None else self.received_ms
+        return now_ms - rx if rx is not None else None
+
+    def ask_age_ms(self, now_ms: int) -> int | None:
+        rx = self.ask_receive_ts_ms if self.ask_receive_ts_ms is not None else self.received_ms
+        return now_ms - rx if rx is not None else None
+
     @classmethod
-    def from_raw(cls, symbol: str, bid, ask, timestamp_ms: int | None, received_ms: int, sequence: int = 0) -> "Tick":
+    def from_raw(
+        cls,
+        symbol: str,
+        bid,
+        ask,
+        timestamp_ms: int | None,
+        received_ms: int,
+        sequence: int = 0,
+        *,
+        event_id: str | None = None,
+        bid_broker_ts_ms: int | None = None,
+        ask_broker_ts_ms: int | None = None,
+        bid_receive_ts_ms: int | None = None,
+        ask_receive_ts_ms: int | None = None,
+        last_bid_update_event_id: str | None = None,
+        last_ask_update_event_id: str | None = None,
+        quote_pair_skew_ms: int | None = None,
+        quote_validity: str = "VALID",
+        connection_epoch: int = 0,
+        local_ingress_sequence: int = 0,
+        broker_sequence: int | None = None,
+    ) -> "Tick":
+        b_rx = bid_receive_ts_ms if bid_receive_ts_ms is not None else received_ms
+        a_rx = ask_receive_ts_ms if ask_receive_ts_ms is not None else received_ms
+        skew = quote_pair_skew_ms if quote_pair_skew_ms is not None else abs(b_rx - a_rx)
+        ev_id = event_id or f"T:{symbol.upper()}:{timestamp_ms}:{broker_sequence if broker_sequence is not None else sequence}:{bid}:{ask}"
         return cls(
             symbol=symbol.upper(),
             bid=to_decimal(bid),
             ask=to_decimal(ask),
             timestamp_ms=timestamp_ms,
             received_ms=received_ms,
-            sequence=sequence,
+            sequence=broker_sequence if broker_sequence is not None else sequence,
+            event_id=ev_id,
+            bid_broker_ts_ms=bid_broker_ts_ms if bid_broker_ts_ms is not None else timestamp_ms,
+            ask_broker_ts_ms=ask_broker_ts_ms if ask_broker_ts_ms is not None else timestamp_ms,
+            bid_receive_ts_ms=b_rx,
+            ask_receive_ts_ms=a_rx,
+            last_bid_update_event_id=last_bid_update_event_id or ev_id,
+            last_ask_update_event_id=last_ask_update_event_id or ev_id,
+            quote_pair_skew_ms=skew,
+            quote_validity=quote_validity,
+            connection_epoch=connection_epoch,
+            local_ingress_sequence=local_ingress_sequence or sequence,
+            broker_sequence=broker_sequence,
         )
 
 
@@ -306,9 +364,19 @@ def check_data_health(
         if tick_age is not None and tick_age > max_tick_age_ms:
             issues.append(f"STALE_TICK({tick_age}ms>{max_tick_age_ms}ms)")
         if spec is not None and tick.bid > 0 and tick.ask > 0:
-            # Verify no corrupted precision
             if tick.spread < 0:
                 issues.append("NEGATIVE_SPREAD")
+        # Independent per-side freshness & validity checks (Phase 5B.3)
+        if tick.quote_validity in ("MISSING_SIDE", "INVALID_PRICE", "CROSSED_QUOTE", "STALE_OPPOSITE_SIDE"):
+            issues.append(f"QUOTE_INVALID({tick.quote_validity})")
+        if tick.quote_pair_skew_ms is not None and tick.quote_pair_skew_ms > max_tick_age_ms:
+            issues.append(f"STALE_OPPOSITE_QUOTE_SIDE(skew={tick.quote_pair_skew_ms}ms>{max_tick_age_ms}ms)")
+        b_age = tick.bid_age_ms(now_ms)
+        a_age = tick.ask_age_ms(now_ms)
+        if b_age is not None and b_age > max_tick_age_ms:
+            issues.append(f"STALE_BID_SIDE({b_age}ms>{max_tick_age_ms}ms)")
+        if a_age is not None and a_age > max_tick_age_ms:
+            issues.append(f"STALE_ASK_SIDE({a_age}ms>{max_tick_age_ms}ms)")
 
     m1_lag = None
     for tf in required_tfs:

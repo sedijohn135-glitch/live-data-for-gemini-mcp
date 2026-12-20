@@ -1,17 +1,27 @@
-"""Phase 13: Exact Decimal SL, TP, Live Spread, and Live RR validation engine.
+"""Phase 13 / 5B.8: Exact Decimal SL, TP, Live Spread, Cost Separation & Live RR Engine.
 
 Hard rules:
-- Preserves Gemini's exact structural SL and TP1/TP2/TP3 unless explicit recalculation rule applies.
-- NEVER tightens SL or widens TP artificially to force RR compliance.
+- Preserves Gemini's exact structural SL and TP1/TP2/TP3; NEVER distorts SL/TP to force RR.
 - Calculates live RR strictly from executable quote: ASK for BUY/LONG, BID for SELL/SHORT.
-- Enforces dynamic ADDITIONS 3 Rule 5 SL rules for BTCUSD and XAUUSD.
-- Respects unresolved strategy conflicts C01 (1:3 vs 1:2 RR), C11 (PDA vs sweep SL), C13 (XAUUSD pip size).
+- Authorizes strictly on UNROUNDED Decimal ratios (display rounding ROUND_DOWN NEVER promotes 1.999 -> 2.00!).
+- Cross-field validation prevents unauthorized Main DOL substitution (e.g., TP3 replacing authorized objective).
+- Separates gross RR from estimated net RR and marks unknown commission/slippage explicitly.
+- Zero double-counting of spread (entry/exit quote-side already reflects bid-ask spread!).
 """
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 
 from .conflicts import resolve_conflict
 from .decimal_utils import SymbolSpec, fmt_price, fmt_ratio, to_decimal
 from .market_feed import Tick, executable_quote
+
+DISPLAY_ROUNDING = "ROUND_DOWN"
+AUTH_COMPARISON = "UNROUNDED_DECIMAL"
+
+
+def _fmt_rr_down(val: Decimal | None) -> str | None:
+    if val is None:
+        return None
+    return str(val.quantize(Decimal("0.01"), rounding=ROUND_DOWN))
 
 
 def evaluate_risk_and_rr(
@@ -20,10 +30,13 @@ def evaluate_risk_and_rr(
     spec: SymbolSpec,
     *,
     sweep_extreme: Decimal | None = None,
+    commission_per_unit: Decimal | None = None,
+    slippage_price_units: Decimal | None = None,
 ) -> dict:
-    """Validate executable quote, spread, SL protection, dynamic SL rules, and live RR."""
+    """Validate executable quote, spread, SL protection, cross-field objective integrity, and live RR."""
     ident = contract["identity"]
     lv = contract["original_levels"]
+    ilos = contract["ilos_context"]
     fg = contract["final_gates"]
     resolutions = contract.get("conflict_resolutions")
     side = ident["side"]
@@ -39,29 +52,82 @@ def evaluate_risk_and_rr(
     tp1 = to_decimal(lv["tp1"])
     tp2 = to_decimal(lv["tp2"]) if lv.get("tp2") is not None else None
     tp3 = to_decimal(lv["tp3"]) if lv.get("tp3") is not None else None
-    dol = to_decimal(contract["ilos_context"]["current_dol"]["level"])
 
-    # Live risk & RR computed strictly from executable ASK (BUY) / BID (SELL)
+    # Resolve Main DOL strictly from authorized institutional objective (NOT by TP index or largest reward!)
+    scen_obj = ilos.get("scenario_objective") or ilos["current_dol"]
+    orig_obj = ilos.get("original_primary_objective") or ilos["primary_liquidity_objective"]
+    dol = to_decimal(ilos["current_dol"]["level"])
+
+    # Cross-field objective / target integrity validation (Phase 5B.8)
+    cross_field_issues: list[str] = []
+    if to_decimal(scen_obj["level"]) != dol:
+        cross_field_issues.append(
+            f"OBJECTIVE_MISMATCH: current_dol {dol} != authorized scenario_objective {scen_obj['level']}"
+        )
+    # Prevent choosing a more distant DOL purely to inflate RR beyond the scenario objective
+    if (dol > to_decimal(scen_obj["level"]) if s > 0 else dol < to_decimal(scen_obj["level"])):
+        cross_field_issues.append(
+            f"UNAUTHORIZED_DOL_EXTENSION: current_dol {dol} extends beyond authorized objective {scen_obj['level']}"
+        )
+    if ilos["current_dol"]["side"] != ("BSL" if s > 0 else "SSL"):
+        cross_field_issues.append(
+            f"OBJECTIVE_SIDE_MISMATCH: current_dol side {ilos['current_dol']['side']} incompatible with {side}"
+        )
+    if tp2 is not None and ((tp2 <= tp1) if s > 0 else (tp2 >= tp1)):
+        cross_field_issues.append(f"TP_ORDER_INVALID: tp2 {tp2} not beyond tp1 {tp1}")
+    if tp3 is not None and tp2 is not None and ((tp3 <= tp2) if s > 0 else (tp3 >= tp2)):
+        cross_field_issues.append(f"TP_ORDER_INVALID: tp3 {tp3} not beyond tp2 {tp2}")
+
+    # Live risk & RR computed strictly from executable ASK (BUY) / BID (SELL) — NEVER projected_entry!
     risk = (exec_price - sl) * s
     if risk <= 0:
         return {
             "status": "FAIL",
             "executable_price": fmt_price(exec_price, spec.digits),
             "quote_side": quote_side,
+            "projected_entry_used": False,
             "spread": fmt_price(spread, spec.digits),
             "spread_ok": spread_ok,
             "sl": fmt_price(sl, spec.digits),
             "sl_ok": False,
+            "main_dol": fmt_price(dol, spec.digits),
+            "original_primary_objective": fmt_price(to_decimal(orig_obj["level"]), spec.digits),
             "live_rr_tp1": None,
             "live_rr_target": None,
             "live_rr_formatted": "—",
+            "cross_field_issues": cross_field_issues,
             "reason": f"SL {fmt_price(sl, spec.digits)} already breached or on wrong side of live {quote_side} {fmt_price(exec_price, spec.digits)}",
         }
 
-    rr_tp1 = ((tp1 - exec_price) * s) / risk
-    rr_tp2 = (((tp2 - exec_price) * s) / risk) if tp2 is not None else None
-    rr_tp3 = (((tp3 - exec_price) * s) / risk) if tp3 is not None else None
-    rr_dol = ((dol - exec_price) * s) / risk
+    rew_tp1 = (tp1 - exec_price) * s
+    rew_tp2 = ((tp2 - exec_price) * s) if tp2 is not None else None
+    rew_tp3 = ((tp3 - exec_price) * s) if tp3 is not None else None
+    rew_dol = (dol - exec_price) * s
+
+    # Unrounded exact Decimal gross RR (used for ALL gate comparisons!)
+    rr_tp1 = rew_tp1 / risk
+    rr_tp2 = (rew_tp2 / risk) if rew_tp2 is not None else None
+    rr_tp3 = (rew_tp3 / risk) if rew_tp3 is not None else None
+    rr_dol = rew_dol / risk
+
+    # Estimated net RR (trading costs) — NEVER invent commission or slippage!
+    # Entry spread is NOT subtracted again because entry uses ASK (BUY) / BID (SELL).
+    # Exit slippage / commission are applied ONLY if explicitly supplied.
+    has_comm = commission_per_unit is not None
+    has_slip = slippage_price_units is not None
+    if has_comm or has_slip:
+        extra_cost = (commission_per_unit or Decimal("0")) + (slippage_price_units or Decimal("0"))
+        adj_risk = risk + extra_cost
+        est_net = {
+            "tp1": str(((rew_tp1 - extra_cost) / adj_risk).quantize(Decimal("0.01"), rounding=ROUND_DOWN)),
+            "tp2": str(((rew_tp2 - extra_cost) / adj_risk).quantize(Decimal("0.01"), rounding=ROUND_DOWN)) if rew_tp2 is not None else None,
+            "tp3": str(((rew_tp3 - extra_cost) / adj_risk).quantize(Decimal("0.01"), rounding=ROUND_DOWN)) if rew_tp3 is not None else None,
+            "main_dol": str(((rew_dol - extra_cost) / adj_risk).quantize(Decimal("0.01"), rounding=ROUND_DOWN)),
+        }
+        cost_status = "ESTIMATED_WITH_SUPPLIED_COSTS"
+    else:
+        est_net = {"tp1": None, "tp2": None, "tp3": None, "main_dol": None}
+        cost_status = "UNAVAILABLE_UNKNOWN_COMMISSION_SLIPPAGE"
 
     # Check C11: SL placement beyond sweep/trap extreme vs PDA only
     c11 = resolve_conflict(resolutions, "C11_SL_BEYOND_PDA_VS_SWEEP")
@@ -71,7 +137,6 @@ def evaluate_risk_and_rr(
         sl_ok = False
         sl_issues.append("C11_SL_BEYOND_PDA_VS_SWEEP unresolved")
     elif c11 == "BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD" and sweep_extreme is not None:
-        # Must sit strictly beyond sweep extreme + live spread buffer
         min_safe_sl = (sweep_extreme - spread) if s > 0 else (sweep_extreme + spread)
         if (sl >= min_safe_sl) if s > 0 else (sl <= min_safe_sl):
             sl_ok = False
@@ -80,20 +145,15 @@ def evaluate_risk_and_rr(
                 f"{fmt_price(sweep_extreme, spec.digits)} + spread {fmt_price(spread, spec.digits)}"
             )
 
-    # ADDITIONS 3 Rule 5 dynamic SL sanity from skill/master-v6/SKILL.md lines 118-119:
-    # - XAUUSD: standard 10-20 pip (expansion up to 25-30 pip or beyond trap extreme w/ explicit reason; C13 pip unit!)
-    # - BTCUSD: standard $50-$150 in calm markets; expansion up to 0.5%-1.2% of price w/ explicit reason
-    #   beyond trap/pool extreme + spread while preserving RR >= 1:2.
+    # ADDITIONS 3 Rule 5 dynamic SL sanity
     sl_override_reason = lv.get("sl_override_reason")
     if symbol.startswith("BTC"):
-        pct_cap = exec_price * Decimal("0.012")  # 1.2% max volatility expansion ceiling
+        pct_cap = exec_price * Decimal("0.012")
         if risk < Decimal("50"):
             sl_issues.append(f"BTCUSD SL distance ${risk:.2f} below ADDITIONS 3 Rule 5 min $50")
             sl_ok = False
         elif risk > pct_cap:
-            sl_issues.append(
-                f"BTCUSD SL distance ${risk:.2f} exceeds ADDITIONS 3 Rule 5 1.2% ceiling (${pct_cap:.2f})"
-            )
+            sl_issues.append(f"BTCUSD SL distance ${risk:.2f} exceeds ADDITIONS 3 Rule 5 1.2% ceiling (${pct_cap:.2f})")
             sl_ok = False
         elif risk > Decimal("150") and not sl_override_reason:
             sl_issues.append(
@@ -121,7 +181,7 @@ def evaluate_risk_and_rr(
                 sl_issues.append(f"XAUUSD SL {sl_pips:.1f} pips > 20 pips requires explicit sl_override_reason")
                 sl_ok = False
 
-    # Check C01: minimum RR conflict (1:3 vs 1:2) + provisional dual-target evaluation
+    # Check C01: UNROUNDED Decimal gate comparisons!
     c01 = resolve_conflict(resolutions, "C01_MIN_RR")
     min_rr_raw = fg.get("minimum_rr")
     rr_target_key = fg.get("minimum_rr_target", "UNRESOLVED")
@@ -129,12 +189,16 @@ def evaluate_risk_and_rr(
     rr_measured = rr_target_map.get(rr_target_key)
     dual_cfg = fg.get("dual_target_rr")
     dual_eval = {
-        "tp1_rr": str(rr_tp1.quantize(Decimal("0.01"))),
-        "dol_rr": str(rr_dol.quantize(Decimal("0.01"))),
+        "tp1_rr_exact": str(rr_tp1),
+        "dol_rr_exact": str(rr_dol),
+        "tp1_rr": _fmt_rr_down(rr_tp1),
+        "dol_rr": _fmt_rr_down(rr_dol),
         "tp1_min_2_ok": rr_tp1 >= Decimal("2.0"),
         "dol_min_3_ok": rr_dol >= Decimal("3.0"),
         "pure_07a_tp1_3_ok": rr_tp1 >= Decimal("3.0"),
         "pure_07d_tp1_2_ok": rr_tp1 >= Decimal("2.0"),
+        "comparison_mode": AUTH_COMPARISON,
+        "display_rounding": DISPLAY_ROUNDING,
     }
 
     if c01 is None:
@@ -143,14 +207,20 @@ def evaluate_risk_and_rr(
     elif c01 == "DUAL_TP1_2_DOL_3":
         tp1_min = Decimal(str((dual_cfg or {}).get("tp1_min_rr", "2.0")))
         dol_min = Decimal(str((dual_cfg or {}).get("dol_min_rr", "3.0")))
-        ok_tp1 = rr_tp1 >= tp1_min
-        ok_dol = rr_dol >= dol_min
+        ok_tp1 = rr_tp1 >= tp1_min      # STRICT UNROUNDED DECIMAL!
+        ok_dol = rr_dol >= dol_min      # STRICT UNROUNDED DECIMAL!
         if ok_tp1 and ok_dol:
             rr_status = "PASS"
-            rr_reason = f"dual-target RR PASS: TP1={fmt_ratio(rr_tp1)}>={fmt_ratio(tp1_min)} AND DOL={fmt_ratio(rr_dol)}>={fmt_ratio(dol_min)}"
+            rr_reason = (
+                f"dual-target RR PASS (unrounded): TP1={_fmt_rr_down(rr_tp1)}>={tp1_min} "
+                f"AND MainDOL({fmt_price(dol, spec.digits)})={_fmt_rr_down(rr_dol)}>={dol_min}"
+            )
         else:
             rr_status = "FAIL"
-            rr_reason = f"dual-target RR FAIL: TP1={fmt_ratio(rr_tp1)} (min {fmt_ratio(tp1_min)}), DOL={fmt_ratio(rr_dol)} (min {fmt_ratio(dol_min)})"
+            rr_reason = (
+                f"dual-target RR FAIL (unrounded): TP1={_fmt_rr_down(rr_tp1)} (min {tp1_min}), "
+                f"MainDOL({fmt_price(dol, spec.digits)})={_fmt_rr_down(rr_dol)} (min {dol_min})"
+            )
         rr_measured = rr_tp1
         rr_target_key = "TP1+DOL"
     elif min_rr_raw is None or rr_target_key == "UNRESOLVED":
@@ -163,12 +233,15 @@ def evaluate_risk_and_rr(
         min_rr = Decimal(str(min_rr_raw))
         if rr_measured >= min_rr:
             rr_status = "PASS"
-            rr_reason = f"live RR on {rr_target_key} = {fmt_ratio(rr_measured)} >= {fmt_ratio(min_rr)}"
+            rr_reason = f"live RR on {rr_target_key} = {_fmt_rr_down(rr_measured)} >= {min_rr} (unrounded)"
         else:
             rr_status = "FAIL"
-            rr_reason = f"live RR on {rr_target_key} = {fmt_ratio(rr_measured)} < {fmt_ratio(min_rr)} (never distort SL/TP)"
+            rr_reason = f"live RR on {rr_target_key} = {_fmt_rr_down(rr_measured)} < {min_rr} (unrounded; never distort SL/TP)"
 
-    if not spread_ok:
+    if cross_field_issues:
+        overall = "FAIL"
+        reason = "; ".join(cross_field_issues)
+    elif not spread_ok:
         overall = "FAIL"
         reason = f"spread {fmt_price(spread, spec.digits)} exceeds maximum_spread {fmt_price(max_spread, spec.digits)}"
     elif any("unresolved" in i for i in sl_issues) or rr_status == "CONFLICT_UNRESOLVED":
@@ -187,23 +260,49 @@ def evaluate_risk_and_rr(
     return {
         "status": overall,
         "executable_price": fmt_price(exec_price, spec.digits),
+        "selected_entry_price": fmt_price(exec_price, spec.digits),
         "quote_side": quote_side,
+        "bid": fmt_price(tick.bid, spec.digits),
+        "ask": fmt_price(tick.ask, spec.digits),
         "spread": fmt_price(spread, spec.digits),
         "spread_ok": spread_ok,
+        "projected_entry_used": False,
         "sl": fmt_price(sl, spec.digits),
+        "structural_sl": fmt_price(sl, spec.digits),
         "sl_ok": sl_ok,
         "sl_issues": sl_issues,
         "risk_distance": fmt_price(risk, spec.digits),
         "tp1": fmt_price(tp1, spec.digits),
         "tp2": fmt_price(tp2, spec.digits) if tp2 is not None else None,
         "tp3": fmt_price(tp3, spec.digits) if tp3 is not None else None,
-        "live_rr_tp1": str(rr_tp1.quantize(Decimal("0.01"))),
-        "live_rr_tp2": str(rr_tp2.quantize(Decimal("0.01"))) if rr_tp2 is not None else None,
-        "live_rr_tp3": str(rr_tp3.quantize(Decimal("0.01"))) if rr_tp3 is not None else None,
-        "live_rr_dol": str(rr_dol.quantize(Decimal("0.01"))),
+        "main_dol": fmt_price(dol, spec.digits),
+        "original_primary_objective": fmt_price(to_decimal(orig_obj["level"]), spec.digits),
+        "reward_distances": {
+            "tp1": fmt_price(rew_tp1, spec.digits),
+            "tp2": fmt_price(rew_tp2, spec.digits) if rew_tp2 is not None else None,
+            "tp3": fmt_price(rew_tp3, spec.digits) if rew_tp3 is not None else None,
+            "main_dol": fmt_price(rew_dol, spec.digits),
+        },
+        "gross_rr_per_target": {
+            "tp1": str(rr_tp1),
+            "tp2": str(rr_tp2) if rr_tp2 is not None else None,
+            "tp3": str(rr_tp3) if rr_tp3 is not None else None,
+            "main_dol": str(rr_dol),
+        },
+        "estimated_net_rr_per_target": est_net,
+        "cost_assumptions": cost_status,
+        "commission_model": "SUPPLIED" if has_comm else "UNKNOWN_NOT_INVENTED",
+        "slippage_assumption": "SUPPLIED" if has_slip else "UNKNOWN_NOT_INVENTED",
+        "spread_handling": "EMBEDDED_IN_EXECUTABLE_QUOTE_SIDE_NO_DOUBLE_COUNT",
+        "rounding_policy": {"authorization": AUTH_COMPARISON, "display": DISPLAY_ROUNDING},
+        "cross_field_issues": cross_field_issues,
+        "live_rr_tp1": _fmt_rr_down(rr_tp1),
+        "live_rr_tp2": _fmt_rr_down(rr_tp2),
+        "live_rr_tp3": _fmt_rr_down(rr_tp3),
+        "live_rr_dol": _fmt_rr_down(rr_dol),
         "dual_target_comparison": dual_eval,
-        "live_rr_target": str(rr_measured.quantize(Decimal("0.01"))) if rr_measured is not None else None,
+        "live_rr_target": _fmt_rr_down(rr_measured),
         "live_rr_target_label": rr_target_key,
-        "live_rr_formatted": fmt_ratio(rr_measured if rr_measured is not None else rr_tp1),
+        "live_rr_formatted": f"1:{_fmt_rr_down(rr_measured if rr_measured is not None else rr_tp1)}",
         "reason": reason,
     }

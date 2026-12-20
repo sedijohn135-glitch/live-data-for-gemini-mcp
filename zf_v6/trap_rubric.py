@@ -112,15 +112,22 @@ def compute_proposed_trap_score(
     shadow_delta_ok: bool,
     displacement_ok: bool,
     shift_ok: bool,
-    no_disqualifier: bool,
+    no_disqualifier: bool | None,
     kill_zone_ok: bool,
+    data_sufficient: bool = True,
     initial_reported_score: int | None = None,
+    original_gemini_trap_phase: str | None = None,
+    live_trap_phase: str | None = None,
+    component_evidence: dict[str, str] | None = None,
+    component_reset_evidence: dict[str, str] | None = None,
 ) -> dict:
     """Compute the proposed 9-component Trap Score (0..9) without double counting.
 
-    Always tags `status = PROPOSED_UNAPPROVED_FOR_PROD` so production authorization
-    cannot silently rely on this unapproved rubric.
+    Always tags `rubric_status = PROPOSED_UNAPPROVED_FOR_PROD`.
+    Missing evidence (`no_disqualifier=None` or `data_sufficient=False`) NEVER scores 1!
+    Separates Gemini's original snapshot score/phase from live computed score/phase.
     """
+    no_disq_pass = bool(data_sufficient and no_disqualifier is True)
     flags = {
         "liquidity_pool_defined": bool(pool_defined),
         "trap_location_engaged": bool(location_engaged),
@@ -129,24 +136,38 @@ def compute_proposed_trap_score(
         "shadow_delta_3x": bool(shadow_delta_ok),
         "displacement_post_sweep": bool(displacement_ok),
         "structure_shift_post_sweep": bool(shift_ok),
-        "no_active_trap_disqualifier": bool(no_disqualifier),
+        "no_active_trap_disqualifier": no_disq_pass,
         "kill_zone_timing_valid": bool(kill_zone_ok),
     }
     score = sum(1 for v in flags.values() if v)
+    ev = component_evidence or {}
+    rst = component_reset_evidence or {}
     return {
         "rubric_version": RUBRIC_VERSION,
         "rubric_status": RUBRIC_STATUS,
         "score": score,
+        "score_excluding_kz": sum(1 for k, v in flags.items() if k != "kill_zone_timing_valid" and v),
         "max_score": 9,
         "meets_7_of_9": score >= 7,
+        "data_sufficient": bool(data_sufficient),
+        "original_gemini_trap_score": initial_reported_score,
+        "original_gemini_trap_phase": original_gemini_trap_phase,
+        "live_trap_score": score,
+        "live_trap_phase": live_trap_phase,
+        "live_trap_rubric_version": RUBRIC_VERSION,
         "initial_reported_score": initial_reported_score,
+        "equivalence_to_gemini_original_established": False,
         "components": flags,
+        "component_evidence": ev,
+        "component_reset_evidence": rst,
         "definitions": [
             {
                 "index": c.index,
                 "key": c.key,
                 "title": c.title,
                 "passed": flags[c.key],
+                "evidence": ev.get(c.key),
+                "reset_evidence": rst.get(c.key),
                 "timing": c.timing,
                 "reset_rule": c.reset_rule,
                 "directional_rule": c.directional_rule,

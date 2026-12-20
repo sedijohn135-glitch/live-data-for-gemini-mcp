@@ -60,16 +60,19 @@ class CTrader:
         self.symbols = {}                 # NAME -> symbolId
         self.digits = {}                  # symbolId -> price digits
         self.symbol_specs = {}            # symbolId -> {digits, pip_position, tick_size, min_volume, step_volume}
-        self.prices = {}                  # symbolId -> {"bid": float, "ask": float}
-        self.tick_meta = {}               # symbolId -> {bid, ask, timestamp_ms, received_ms, sequence}
+        self.prices = {}                  # symbolId -> {"bid": float, "ask": float} (legacy-clean!)
+        self._quote_sides = {}            # symbolId -> independent per-side BID/ASK timestamps & event IDs
+        self.tick_meta = {}               # symbolId -> full independent per-side metadata dict
         self.live_bars = {}               # (symbolId, tf) -> the candle still forming, from spot events
         self.subscribed = set()
         self.hist_lock = asyncio.Lock()
         self.last_hist = 0.0
         self.connected_at_ms = None
         self.last_event_ms = None
-        self._tick_seq = 0
+        self.connection_epoch = 0         # bumped on every WebSocket session start/reconnect
+        self._local_ingress_seq = 0       # local arrival counter ONLY — NOT a broker sequence!
         self._spot_listeners = []         # sync callbacks receiving tick_meta dicts (read-only)
+        self._bar_close_listeners = []    # sync callbacks receiving finalized trendbars on rollover
 
     def add_spot_listener(self, fn):
         """Register a read-only callback invoked on each SPOT_EVENT tick update."""
@@ -80,12 +83,131 @@ class CTrader:
         if fn in self._spot_listeners:
             self._spot_listeners.remove(fn)
 
+    def add_bar_close_listener(self, fn):
+        """Register a read-only callback invoked when a live trendbar rolls to a new open timestamp."""
+        if fn not in self._bar_close_listeners:
+            self._bar_close_listeners.append(fn)
+
+    def remove_bar_close_listener(self, fn):
+        if fn in self._bar_close_listeners:
+            self._bar_close_listeners.remove(fn)
+
     def latest_tick_meta(self, name):
-        """Return latest tick metadata dict (bid, ask, timestamp_ms, received_ms, sequence) for symbol."""
+        """Return latest independent per-side tick metadata dict for symbol."""
         sid = self.symbols.get(name.strip().upper().replace("/", ""))
         if sid is None:
             return None
         return self.tick_meta.get(sid)
+
+    def _handle_spot_payload(self, payload: dict, now_ms: int, max_side_skew_ms: int = 30_000) -> dict | None:
+        """Parse one cTrader SPOT_EVENT payload preserving independent BID/ASK metadata.
+
+        - Never silently refreshes the timestamp of an unchanged opposite side.
+        - Tracks local_ingress_sequence separately from broker_sequence (None unless supplied).
+        - Detects missing side, non-positive price, crossed quote, and stale opposite side.
+        - Emits finalized trendbars on live rollover (previous candle finalized when new open_ms arrives).
+        """
+        sid = int(payload["symbolId"])
+        self.last_event_ms = now_ms
+        raw_ts = payload.get("timestamp")
+        broker_ts_ms = int(raw_ts) if raw_ts is not None else None
+        raw_broker_seq = payload.get("sequence") or payload.get("tickSequence")
+        broker_seq = int(raw_broker_seq) if raw_broker_seq is not None else None
+
+        price_state = self.prices.setdefault(sid, {})
+        side_state = self._quote_sides.setdefault(sid, {})
+        self._local_ingress_seq += 1
+        seq = self._local_ingress_seq
+        ev_id = f"CT:{self.connection_epoch}:{sid}:{seq}:{broker_ts_ms if broker_ts_ms is not None else 'NOTS'}"
+
+        bid_updated = "bid" in payload and payload["bid"] is not None
+        ask_updated = "ask" in payload and payload["ask"] is not None
+        if bid_updated:
+            b_val = int(payload["bid"]) / 1e5
+            price_state["bid"] = b_val
+            side_state["bid_str"] = f"{b_val:.5f}"
+            side_state["bid_broker_ts_ms"] = broker_ts_ms
+            side_state["bid_receive_ts_ms"] = now_ms
+            side_state["last_bid_update_event_id"] = ev_id
+        if ask_updated:
+            a_val = int(payload["ask"]) / 1e5
+            price_state["ask"] = a_val
+            side_state["ask_str"] = f"{a_val:.5f}"
+            side_state["ask_broker_ts_ms"] = broker_ts_ms
+            side_state["ask_receive_ts_ms"] = now_ms
+            side_state["last_ask_update_event_id"] = ev_id
+
+        # Check live trendbar rollovers -> previous forming bar is now finalized!
+        for bar in payload.get("trendbar", []):
+            tf = PERIOD_OF.get(str(bar.get("period")))
+            if tf and "utcTimestampInMinutes" in bar:
+                decoded = decode(bar)
+                prev = self.live_bars.get((sid, tf))
+                if prev is not None and decoded[0] > prev[0]:
+                    # Previous candle rolled over to a strictly newer open timestamp -> finalized!
+                    for bl in list(self._bar_close_listeners):
+                        try:
+                            bl(sid, tf, prev, now_ms)
+                        except Exception:
+                            log.exception("bar close listener error")
+                self.live_bars[(sid, tf)] = decoded
+
+        if not (bid_updated or ask_updated):
+            return None
+
+        has_bid = "bid" in price_state
+        has_ask = "ask" in price_state
+        bid_rx = side_state.get("bid_receive_ts_ms")
+        ask_rx = side_state.get("ask_receive_ts_ms")
+        bid_age = (now_ms - bid_rx) if bid_rx is not None else None
+        ask_age = (now_ms - ask_rx) if ask_rx is not None else None
+        skew_ms = abs(bid_rx - ask_rx) if (bid_rx is not None and ask_rx is not None) else None
+
+        validity = "VALID"
+        if not (has_bid and has_ask):
+            validity = "MISSING_SIDE"
+        elif price_state["bid"] <= 0 or price_state["ask"] <= 0:
+            validity = "INVALID_PRICE"
+        elif price_state["bid"] > price_state["ask"]:
+            validity = "CROSSED_QUOTE"
+        elif skew_ms is not None and skew_ms > max_side_skew_ms:
+            validity = "STALE_OPPOSITE_SIDE"
+        elif broker_ts_ms is None and (side_state.get("bid_broker_ts_ms") is None or side_state.get("ask_broker_ts_ms") is None):
+            validity = "VALID_NO_BROKER_TS"
+
+        meta = {
+            "event_id": ev_id,
+            "symbolId": sid,
+            "bid": side_state.get("bid_str"),
+            "ask": side_state.get("ask_str"),
+            "bid_price": price_state.get("bid"),
+            "ask_price": price_state.get("ask"),
+            "bid_broker_ts_ms": side_state.get("bid_broker_ts_ms"),
+            "ask_broker_ts_ms": side_state.get("ask_broker_ts_ms"),
+            "bid_receive_ts_ms": bid_rx,
+            "ask_receive_ts_ms": ask_rx,
+            "last_bid_update_event_id": side_state.get("last_bid_update_event_id"),
+            "last_ask_update_event_id": side_state.get("last_ask_update_event_id"),
+            "bid_age_ms": bid_age,
+            "ask_age_ms": ask_age,
+            "quote_pair_skew_ms": skew_ms,
+            "quote_validity": validity,
+            "connection_epoch": self.connection_epoch,
+            "timestamp_ms": broker_ts_ms,
+            "received_ms": now_ms,
+            "local_ingress_sequence": seq,
+            "broker_sequence": broker_seq,  # explicitly None when cTrader does not supply one!
+            "sequence": broker_seq or 0,    # backward compat: never pass local counter as broker seq
+            "bid_updated": bid_updated,
+            "ask_updated": ask_updated,
+        }
+        self.tick_meta[sid] = meta
+        for listener in list(self._spot_listeners):
+            try:
+                listener(meta)
+            except Exception:
+                log.exception("spot listener error")
+        return meta
 
     def symbol_spec(self, name):
         """Return broker precision spec dict for symbol, or None if not yet fetched."""
@@ -119,10 +241,13 @@ class CTrader:
             try:
                 await self._login()
                 self.error = None
-                self.connected_at_ms = int(time.time() * 1000)
+                self.connection_epoch += 1
+                self.prices.clear()       # clear stale pre-disconnect per-side quotes on reconnect
+                self._quote_sides.clear()
+                self.tick_meta.clear()
                 self.ready.set()
-                log.info("cTrader ready: %s account %s", "live" if self.live else "demo",
-                         self.account.get("traderLogin"))
+                log.info("cTrader ready: %s account %s (epoch=%d)", "live" if self.live else "demo",
+                         self.account.get("traderLogin"), self.connection_epoch)
                 await reader
                 self.error = "connection closed"
             finally:
@@ -143,35 +268,7 @@ class CTrader:
                     else:
                         fut.set_result(payload)
                 elif kind == SPOT_EVENT:
-                    sid = int(payload["symbolId"])
-                    now_ms = int(time.time() * 1000)
-                    self.last_event_ms = now_ms
-                    price = self.prices.setdefault(sid, {})
-                    for side in ("bid", "ask"):
-                        if side in payload:
-                            price[side] = int(payload[side]) / 1e5
-                    raw_ts = payload.get("timestamp")
-                    ts_ms = int(raw_ts) if raw_ts is not None else None
-                    if "bid" in price and "ask" in price:
-                        self._tick_seq += 1
-                        meta = {
-                            "symbolId": sid,
-                            "bid": f"{int(payload['bid']) / 1e5:.5f}" if "bid" in payload else f"{price['bid']:.5f}",
-                            "ask": f"{int(payload['ask']) / 1e5:.5f}" if "ask" in payload else f"{price['ask']:.5f}",
-                            "timestamp_ms": ts_ms,
-                            "received_ms": now_ms,
-                            "sequence": self._tick_seq,
-                        }
-                        self.tick_meta[sid] = meta
-                        for listener in list(self._spot_listeners):
-                            try:
-                                listener(meta)
-                            except Exception:
-                                log.exception("spot listener error")
-                    for bar in payload.get("trendbar", []):  # live candles: no close yet, the caller uses the bid
-                        tf = PERIOD_OF.get(str(bar.get("period")))
-                        if tf and "utcTimestampInMinutes" in bar:
-                            self.live_bars[(sid, tf)] = decode(bar)
+                    self._handle_spot_payload(payload, int(time.time() * 1000))
                 elif kind in (TOKEN_INVALIDATED, CLIENT_DISCONNECT, ACCOUNT_DISCONNECT):
                     log.warning("cTrader event %s: %s", kind, payload)
                     self.need_refresh |= kind == TOKEN_INVALIDATED

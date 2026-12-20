@@ -67,11 +67,24 @@ class OrderedEventQueue:
         broker_ts_ms: int | None,
         receive_ts_ms: int,
         sequence: int = 0,
+        *,
+        event_id: str | None = None,
+        bid_broker_ts_ms: int | None = None,
+        ask_broker_ts_ms: int | None = None,
+        bid_receive_ts_ms: int | None = None,
+        ask_receive_ts_ms: int | None = None,
+        last_bid_update_event_id: str | None = None,
+        last_ask_update_event_id: str | None = None,
+        quote_pair_skew_ms: int | None = None,
+        quote_validity: str = "VALID",
+        connection_epoch: int = 0,
+        local_ingress_sequence: int = 0,
+        broker_sequence: int | None = None,
     ) -> tuple[bool, str]:
-        """Enqueue a tick event in arrival order. Returns (accepted, status)."""
+        """Enqueue a tick event in arrival order preserving independent per-side quote metadata."""
         sym = symbol.upper()
         bid_d, ask_d = to_decimal(bid), to_decimal(ask)
-        dedup_key = f"T:{sym}:{broker_ts_ms}:{sequence}:{bid_d}:{ask_d}"
+        dedup_key = event_id or f"T:{sym}:{connection_epoch}:{broker_ts_ms}:{broker_sequence if broker_sequence is not None else local_ingress_sequence or sequence}:{bid_d}:{ask_d}"
         if dedup_key in self._seen_set:
             self.duplicate_count += 1
             return False, "DUPLICATE"
@@ -93,13 +106,14 @@ class OrderedEventQueue:
                 self.out_of_order_symbols.add(sym)
             else:
                 self._last_broker_ts[sym] = broker_ts_ms
-        if sequence:
+        # Only treat broker-supplied sequence as authoritative ordering (NOT local_ingress_sequence!)
+        if broker_sequence:
             last_sq = self._last_seq.get(sym)
-            if last_sq is not None and sequence < last_sq:
+            if last_sq is not None and broker_sequence < last_sq:
                 chron_status = "OUT_OF_ORDER_SEQ"
                 self.out_of_order_symbols.add(sym)
             else:
-                self._last_seq[sym] = sequence
+                self._last_seq[sym] = broker_sequence
 
         if len(self._seen_keys) == self._seen_keys.maxlen:
             old = self._seen_keys.popleft()
@@ -107,12 +121,25 @@ class OrderedEventQueue:
         self._seen_keys.append(dedup_key)
         self._seen_set.add(dedup_key)
 
-        tick = Tick(symbol=sym, bid=bid_d, ask=ask_d, timestamp_ms=broker_ts_ms,
-                    received_ms=receive_ts_ms, sequence=sequence)
+        tick = Tick.from_raw(
+            sym, bid_d, ask_d, broker_ts_ms, receive_ts_ms, sequence,
+            event_id=dedup_key,
+            bid_broker_ts_ms=bid_broker_ts_ms,
+            ask_broker_ts_ms=ask_broker_ts_ms,
+            bid_receive_ts_ms=bid_receive_ts_ms,
+            ask_receive_ts_ms=ask_receive_ts_ms,
+            last_bid_update_event_id=last_bid_update_event_id,
+            last_ask_update_event_id=last_ask_update_event_id,
+            quote_pair_skew_ms=quote_pair_skew_ms,
+            quote_validity=quote_validity,
+            connection_epoch=connection_epoch,
+            local_ingress_sequence=local_ingress_sequence or sequence,
+            broker_sequence=broker_sequence,
+        )
         ev = MarketEvent(
             event_id=dedup_key, symbol=sym, kind="TICK",
             broker_ts_ms=broker_ts_ms, receive_ts_ms=receive_ts_ms,
-            sequence=sequence, tick=tick,
+            sequence=broker_sequence or 0, tick=tick,
         )
         self._buf.append(ev)
         self._notify()
@@ -261,6 +288,14 @@ class EventMarketCache:
         self._latest_tick[sym] = tick
         if tick.bid > 0 and tick.ask >= tick.bid:
             self._spreads.setdefault(sym, deque(maxlen=self.spread_window)).append(float(tick.spread))
+
+    def set_partner_bars(self, partner_symbol: str, bars: list[Bar]) -> None:
+        self._partner_bars[partner_symbol.upper()] = [b for b in bars if b.closed]
+
+    def get_partner_bars(self, partner_symbols: tuple[str, ...] | list[str] = ()) -> dict[str, list[Bar]]:
+        if not partner_symbols:
+            return dict(self._partner_bars)
+        return {p.upper(): self._partner_bars[p.upper()] for p in partner_symbols if p.upper() in self._partner_bars}
 
     def set_news(self, events: list[dict] | None, now_ms: int) -> None:
         self._news = list(events) if events is not None else None

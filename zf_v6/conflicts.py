@@ -211,34 +211,61 @@ STRATEGY_CONFLICTS: dict[str, StrategyConflict] = {
 }
 
 
-# Provisional PAPER-ONLY development profile for testing C01-C14.
+# Canonical, single-source-of-truth PAPER-ONLY development profile for C01-C14.
+# EVERY `resolution` string is strictly validated against STRATEGY_CONFLICTS[id].allowed_resolutions!
 # NEVER active in production (`live`) mode — unapproved conflicts stay FAIL-CLOSED in live!
 PAPER_ONLY_DEV_PROFILE: dict[str, dict] = {
     "C01_MIN_RR": {
-        "resolution": "DUAL_TARGET_TP1_2_DOL_3",
+        "resolution": "DUAL_TP1_2_DOL_3",
         "paper_only": True,
         "tp1_min_rr": "2.0",
         "dol_min_rr": "3.0",
-        "note": "Provisional dual-target comparison vs pure 07.A (3:1 lowest) and 07.D (2:1).",
+        "note": "Provisional dual-target PAPER comparison vs pure 07.A (3:1 lowest) and 07.D (2:1). Not prod-approved.",
     },
     "C02_SINGLE_VS_MULTI_MODEL": {"resolution": "STRICT_SINGLE_PRIMARY_MODEL", "paper_only": True},
-    "C03_MSS_TIMEFRAME_OP": {"resolution": "EXPLICIT_PER_CONTRACT_M1_M5", "paper_only": True},
+    "C03_MSS_TIMEFRAME_OP": {"resolution": "M1_OR_M5", "paper_only": True},
     "C04_INVALIDATION_TIMEFRAME_OP": {"resolution": "ANY_OF_LISTED_TFS", "paper_only": True},
     "C05_DISPLACEMENT_DEFINITION": {"resolution": "CONTRACT_EXPLICIT_PARAMS", "paper_only": True},
     "C06_MSS_SWING_DEFINITION": {"resolution": "CONTRACT_EXPLICIT_SWING_RULE", "paper_only": True},
-    "C07_FVG_BOUNDARY_BODY_VS_WICK": {"resolution": "EXPLICIT_FAR_BOUNDARY_BODY_CLOSE", "paper_only": True},
+    "C07_FVG_BOUNDARY_BODY_VS_WICK": {
+        "resolution": "WICK_BOUNDARY",
+        "paper_only": True,
+        "note": "Models #1/#6/#7/#8 independently mandate BODY_BOUNDARY regardless of global C07 default.",
+    },
     "C08_SHADOW_DELTA_TIMEFRAME": {"resolution": "CONTRACT_EXPLICIT_SHADOW_DELTA", "paper_only": True},
     "C09_CONVICTION_B_HTF_ALIGNMENT": {"resolution": "REQUIRE_HTF_ALIGNMENT_FOR_B", "paper_only": True},
-    "C10_TRAP_SCORE_FORMULA": {"resolution": "PROPOSED_9_COMPONENT_RUBRIC_PAPER_ONLY", "paper_only": True},
+    "C10_TRAP_SCORE_FORMULA": {"resolution": "PROPOSED_9_COMPONENT_PAPER_ONLY", "paper_only": True},
     "C11_SL_BEYOND_PDA_VS_SWEEP": {"resolution": "BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD", "paper_only": True},
     "C12_KILL_ZONE_WINDOWS": {"resolution": "EXPLICIT_CONTRACT_ALLOWED_KILL_ZONES", "paper_only": True},
     "C13_XAUUSD_PIP_SIZE": {"resolution": "BROKER_PIP_POSITION", "paper_only": True},
     "C14_MODULE_03_VS_05_ORDER": {"resolution": "NON_CIRCULAR_SHIFT_COMPLETES_COLLECTION_THEN_VALIDATES_DELIVERY", "paper_only": True},
 }
 
+# Server-controlled approved LIVE production resolutions.
+# EMPTY until explicitly signed off by the operator — Gemini contracts CANNOT approve themselves!
+APPROVED_LIVE_POLICIES: dict[str, tuple[str, ...]] = {}
+
+# Fail-fast import-time verification: zero enum drift allowed between registry and PAPER profile!
+for _cid, _entry in PAPER_ONLY_DEV_PROFILE.items():
+    assert _cid in STRATEGY_CONFLICTS, f"Unknown conflict ID in PAPER_ONLY_DEV_PROFILE: {_cid}"
+    assert _entry["resolution"] in STRATEGY_CONFLICTS[_cid].allowed_resolutions, (
+        f"Enum drift on {_cid}: {_entry['resolution']!r} not in {STRATEGY_CONFLICTS[_cid].allowed_resolutions}"
+    )
+
+
+def canonical_paper_resolutions() -> dict[str, str]:
+    """Return the single canonical PAPER-only conflict resolution map (never used in live!)."""
+    return {cid: entry["resolution"] for cid, entry in PAPER_ONLY_DEV_PROFILE.items()}
+
+
+def is_approved_for_live(conflict_id: str, value: str) -> bool:
+    """Return True ONLY if operator explicitly approved (conflict_id, value) in APPROVED_LIVE_POLICIES."""
+    allowed = APPROVED_LIVE_POLICIES.get(conflict_id, ())
+    return isinstance(value, str) and value in allowed
+
 
 def resolve_conflict(contract_resolutions: dict | None, conflict_id: str) -> str | None:
-    """Return the explicitly approved resolution string for `conflict_id`, or None (fail-closed)."""
+    """Return the explicitly valid resolution string for `conflict_id`, or None (fail-closed)."""
     if not isinstance(contract_resolutions, dict):
         return None
     spec = STRATEGY_CONFLICTS.get(conflict_id)
