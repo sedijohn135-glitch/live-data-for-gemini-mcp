@@ -1,5 +1,5 @@
-"""Stop Hunt Hunter: one process, after the SL is taken or the zone breaks. Watches 60 minutes for a proven reclaim
-that turns the manipulation into a new setup (-SH) for the whole line to judge from zero, or declares the setup dead."""
+"""Stop Hunt Hunter: follows a post-invalidation move (or an already-entered trade's recorded SL) for 60 minutes.
+A proven reclaim creates a fresh advisory setup (-SH) for the whole line to judge from zero, or the move is declared dead."""
 from core import displacement, swings
 
 from ..contract import MIN, NEVER, Spec, body, fmt, hm, lower, report, rng, since, up
@@ -7,8 +7,9 @@ from ..contract import MIN, NEVER, Spec, body, fmt, hm, lower, report, rng, sinc
 SPEC = Spec(
     name="StopHuntAgent", key="hunter",
     role="One process, after an SL / broken zone: hunts a proven reclaim (a new -SH setup) or calls the setup dead.",
-    prompt="""You are the Stop Hunt Agent. Your one process begins after the setup's SL is taken or its zone breaks:
-for 60 minutes you watch live candles to see whether the break was a stop hunt or a real move against the setup. An M5
+    prompt="""You are the Stop Hunt Agent. For an unentered setup, follow-up begins only after its explicit scenario invalidation
+closed. For an entered setup, it begins after the recorded trade SL closes. For 60 minutes you watch live candles to see
+whether the break was a stop hunt or a real move against the setup. An M5
 close back beyond the swept level after the deepest point and after the last close beyond it, together with at least
 two more proofs (the sweep candle rejected, M5 displacement back, an M1 structure shift, two M1 closes back), spawns a
 new setup that every worker judges from zero. A break deeper than 1R, 6 M5 closes beyond without a reclaim, or the

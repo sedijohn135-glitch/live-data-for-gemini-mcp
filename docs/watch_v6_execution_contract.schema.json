@@ -1,0 +1,839 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://live-data-for-gemini-mcp/schemas/watch_v6_execution_contract.schema.json",
+  "title": "MULTISNIPER07 v6.0 Zero Float Execution Contract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "identity",
+    "original_levels",
+    "ilos_context",
+    "trap_context",
+    "collection_requirements",
+    "pda_context",
+    "execution_model",
+    "final_gates"
+  ],
+  "properties": {
+    "identity": {
+      "type": "object",
+      "required": [
+        "setup_id",
+        "setup_version",
+        "strategy_version",
+        "symbol",
+        "side",
+        "scenario_priority",
+        "created_at",
+        "valid_until"
+      ],
+      "properties": {
+        "setup_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "setup_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "strategy_version": {
+          "const": "MULTISNIPER07_v6.0"
+        },
+        "contract_version": {
+          "const": "6.1"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "side": {
+          "enum": [
+            "LONG",
+            "SHORT"
+          ]
+        },
+        "scenario_priority": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "valid_until": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "scenario_status": {
+          "enum": [
+            "WATCH",
+            "NO_TRADE_CONDITIONAL",
+            "ZERO_FLOAT"
+          ]
+        },
+        "original_conviction": {
+          "enum": [
+            "A",
+            "B",
+            "C"
+          ]
+        },
+        "failed_original_gates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "display_label": {
+          "type": "string",
+          "description": "Display only; NEVER parsed as logic."
+        }
+      }
+    },
+    "original_levels": {
+      "type": "object",
+      "required": [
+        "real_zone_low",
+        "real_zone_high",
+        "projected_entry",
+        "structural_sl",
+        "tp1",
+        "invalidation_level",
+        "invalidation_timeframes",
+        "invalidation_operator"
+      ],
+      "properties": {
+        "real_zone_low": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+        },
+        "real_zone_high": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+        },
+        "projected_entry": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+        },
+        "structural_sl": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+        },
+        "tp1": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+        },
+        "tp2": {
+          "oneOf": [
+            {
+              "type": [
+                "string",
+                "number"
+              ],
+              "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tp3": {
+          "oneOf": [
+            {
+              "type": [
+                "string",
+                "number"
+              ],
+              "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "invalidation_level": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+        },
+        "invalidation_timeframes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": [
+              "M1",
+              "M5",
+              "M15",
+              "M30",
+              "H1",
+              "H4",
+              "D1",
+              "W1"
+            ]
+          }
+        },
+        "invalidation_operator": {
+          "enum": [
+            "ANY_OF",
+            "ALL_OF",
+            "M5_ONLY",
+            "M15_ONLY",
+            "UNRESOLVED"
+          ]
+        },
+        "sl_recalc_rule": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "sl_override_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ilos_context": {
+      "type": "object",
+      "required": [
+        "primary_liquidity_objective",
+        "current_dol",
+        "objective_lock_status",
+        "thesis_direction",
+        "d1_bias",
+        "h4_bias",
+        "h1_bias",
+        "relevant_htf_conditions",
+        "thesis_invalidation_conditions"
+      ],
+      "properties": {
+        "primary_liquidity_objective": {
+          "type": "object",
+          "required": [
+            "level",
+            "side"
+          ]
+        },
+        "original_primary_objective": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "scenario_objective": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "objective_collection_required": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "objective_transition_conditions": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/condition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "secondary_liquidity_objective": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "current_dol": {
+          "type": "object",
+          "required": [
+            "level",
+            "side"
+          ]
+        },
+        "objective_lock_status": {
+          "enum": [
+            "LOCKED",
+            "UNLOCKED"
+          ]
+        },
+        "thesis_direction": {
+          "enum": [
+            "LONG",
+            "SHORT"
+          ]
+        },
+        "d1_bias": {
+          "enum": [
+            "BULLISH",
+            "BEARISH",
+            "NEUTRAL",
+            "UNCLEAR",
+            "UNKNOWN"
+          ]
+        },
+        "h4_bias": {
+          "enum": [
+            "BULLISH",
+            "BEARISH",
+            "NEUTRAL",
+            "UNCLEAR",
+            "UNKNOWN"
+          ]
+        },
+        "h1_bias": {
+          "enum": [
+            "BULLISH",
+            "BEARISH",
+            "NEUTRAL",
+            "UNCLEAR",
+            "UNKNOWN"
+          ]
+        },
+        "relevant_htf_conditions": {
+          "$ref": "#/$defs/condition"
+        },
+        "thesis_invalidation_conditions": {
+          "$ref": "#/$defs/condition"
+        }
+      }
+    },
+    "trap_context": {
+      "type": "object",
+      "required": [
+        "trap_type",
+        "trap_location",
+        "trap_phase",
+        "required_trap_completion",
+        "required_liquidity_events"
+      ],
+      "properties": {
+        "trap_type": {
+          "enum": [
+            "TYPE_1_EQH_BREAKOUT_TRAP",
+            "TYPE_2_EQL_BREAKDOWN_TRAP",
+            "TYPE_3_FALSE_BOS_TRAP",
+            "TYPE_4_CHOCH_CONFIRMATION_TRAP",
+            "TYPE_5_RANGE_HL_EARLY_SELLERS_TRAP",
+            "TYPE_6_DISPLACEMENT_AS_LURE_TRAP",
+            "TYPE_0_UNCLASSIFIED"
+          ]
+        },
+        "trap_secondary_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "TYPE_1_EQH_BREAKOUT_TRAP",
+            "TYPE_2_EQL_BREAKDOWN_TRAP",
+            "TYPE_3_FALSE_BOS_TRAP",
+            "TYPE_4_CHOCH_CONFIRMATION_TRAP",
+            "TYPE_5_RANGE_HL_EARLY_SELLERS_TRAP",
+            "TYPE_6_DISPLACEMENT_AS_LURE_TRAP",
+            "TYPE_0_UNCLASSIFIED",
+            null
+          ]
+        },
+        "trap_location": {
+          "type": "object",
+          "required": [
+            "low",
+            "high"
+          ]
+        },
+        "trap_phase": {
+          "enum": [
+            "ENGINEERING",
+            "ACTIVE",
+            "COMPLETE"
+          ]
+        },
+        "trap_score": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9
+        },
+        "required_trap_completion": {
+          "$ref": "#/$defs/condition"
+        },
+        "required_liquidity_events": {
+          "type": "array",
+          "minItems": 1
+        }
+      }
+    },
+    "collection_requirements": {
+      "type": "object",
+      "required": [
+        "required_sweep_levels",
+        "sweep_side",
+        "sweep_sequence",
+        "sweep_timeframe",
+        "rejection_definition",
+        "shadow_delta_requirement",
+        "displacement_definition",
+        "displacement_timeframe",
+        "displacement_candle_window",
+        "structure_shift_definition",
+        "mss_reference_rule",
+        "mss_timeframes",
+        "mss_timeframe_operator"
+      ],
+      "properties": {
+        "required_sweep_levels": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": [
+              "string",
+              "number"
+            ],
+            "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+          }
+        },
+        "sweep_side": {
+          "enum": [
+            "BSL",
+            "SSL"
+          ]
+        },
+        "sweep_sequence": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "sweep_timeframe": {
+          "enum": [
+            "M1",
+            "M5",
+            "M15",
+            "M30",
+            "H1",
+            "H4",
+            "D1",
+            "W1"
+          ]
+        },
+        "rejection_definition": {
+          "type": "object"
+        },
+        "shadow_delta_requirement": {
+          "type": "object"
+        },
+        "displacement_definition": {
+          "type": "object"
+        },
+        "displacement_timeframe": {
+          "enum": [
+            "M1",
+            "M5",
+            "M15",
+            "M30",
+            "H1",
+            "H4",
+            "D1",
+            "W1"
+          ]
+        },
+        "displacement_candle_window": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        },
+        "structure_shift_definition": {
+          "type": "object"
+        },
+        "mss_reference_rule": {
+          "type": "object"
+        },
+        "mss_timeframes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": [
+              "M1",
+              "M5",
+              "M15",
+              "M30",
+              "H1",
+              "H4",
+              "D1",
+              "W1"
+            ]
+          }
+        },
+        "mss_timeframe_operator": {
+          "enum": [
+            "ANY_OF",
+            "ALL_OF",
+            "UNRESOLVED"
+          ]
+        }
+      }
+    },
+    "pda_context": {
+      "type": "object",
+      "required": [
+        "pda_type",
+        "pda_low",
+        "pda_high",
+        "pda_rank",
+        "pda_anchor",
+        "pda_validity_conditions",
+        "breaker_precedence_conditions",
+        "opposing_fvg_rules",
+        "existing_opposing_fvgs",
+        "dynamic_opposing_fvg_detection",
+        "ifvg_confirmation_rules"
+      ],
+      "properties": {
+        "pda_type": {
+          "enum": [
+            "BREAKER_BLOCK",
+            "MITIGATION_BLOCK",
+            "LIQUIDITY_VOID",
+            "FVG",
+            "ORDER_BLOCK",
+            "REJECTION_BLOCK",
+            "IFVG",
+            "IOFED",
+            "PROPULSION_BLOCK",
+            "OLD_HIGH",
+            "OLD_LOW",
+            "BPR",
+            "SUSPENSION_BLOCK",
+            "RECLAIMED_FVG",
+            "INVERSION_BREAKER_BLOCK",
+            "KILL_CANDLE"
+          ]
+        },
+        "pda_low": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+        },
+        "pda_high": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+        },
+        "nested_subzone_authorized": {
+          "type": "boolean"
+        },
+        "nested_subzone_reason": {
+          "type": "string"
+        },
+        "pda_rank": {
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        "pda_anchor": {
+          "type": "object"
+        },
+        "pda_validity_conditions": {
+          "$ref": "#/$defs/condition"
+        },
+        "breaker_precedence_conditions": {
+          "type": "object"
+        },
+        "opposing_fvg_rules": {
+          "type": "object"
+        },
+        "existing_opposing_fvgs": {
+          "type": "array"
+        },
+        "dynamic_opposing_fvg_detection": {
+          "type": "boolean"
+        },
+        "ifvg_confirmation_rules": {
+          "type": "object"
+        }
+      }
+    },
+    "execution_model": {
+      "type": "object",
+      "required": [
+        "primary_entry_model",
+        "model_parameters",
+        "execution_method",
+        "entry_anchor_rule",
+        "entry_price_formula",
+        "post_confirmation_action",
+        "retracement_required",
+        "dynamic_entry_refinement_allowed",
+        "authorized_execution_boundaries",
+        "missed_entry_condition"
+      ],
+      "properties": {
+        "primary_entry_model": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 22
+        },
+        "confluence_models": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 22
+          }
+        },
+        "model_parameters": {
+          "type": "object"
+        },
+        "execution_method": {
+          "enum": [
+            "MARKET_ON_CONFIRMED_CLOSE",
+            "FIRST_VALID_RETRACEMENT",
+            "FVG_ENTRY",
+            "FVG_CE_ENTRY",
+            "IFVG_RETEST",
+            "OB_OPEN_ENTRY",
+            "OB_MEAN_THRESHOLD_ENTRY",
+            "CISD_ENTRY",
+            "BREAKER_RETEST",
+            "OTE_ENTRY",
+            "MODEL_SPECIFIC_ENTRY"
+          ]
+        },
+        "entry_anchor_rule": {
+          "type": "object"
+        },
+        "entry_price_formula": {
+          "type": "object"
+        },
+        "post_confirmation_action": {
+          "enum": [
+            "EXECUTE_IMMEDIATELY_ON_QUOTE",
+            "WAIT_FOR_RETRACEMENT_TOUCH",
+            "WAIT_FOR_FVG_TOUCH",
+            "WAIT_FOR_IFVG_RETEST",
+            "WAIT_FOR_PDA_TOUCH"
+          ]
+        },
+        "retracement_required": {
+          "type": "boolean"
+        },
+        "retracement_definition": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "dynamic_entry_refinement_allowed": {
+          "type": "boolean"
+        },
+        "authorized_execution_boundaries": {
+          "type": "object",
+          "required": [
+            "low",
+            "high"
+          ]
+        },
+        "missed_entry_condition": {
+          "type": "object"
+        }
+      }
+    },
+    "final_gates": {
+      "type": "object",
+      "required": [
+        "allowed_kill_zones",
+        "macro_conditions",
+        "collection_grade_required",
+        "conviction_required",
+        "minimum_rr",
+        "minimum_rr_target",
+        "maximum_spread",
+        "re_evaluation_conditions",
+        "mandatory_gates",
+        "forbidden_conditions"
+      ],
+      "properties": {
+        "allowed_kill_zones": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": [
+              "LONDON_OPEN_KZ",
+              "NY_PRE_MARKET_KZ",
+              "NY_PRE_OPEN_KZ",
+              "NY_RTH_OPEN_KZ",
+              "NY_AM_KZ",
+              "PM_SESSION_KZ",
+              "LONDON_SB",
+              "AM_SB",
+              "PM_SB",
+              "ANY_NON_LUNCH"
+            ]
+          }
+        },
+        "macro_conditions": {
+          "$ref": "#/$defs/condition"
+        },
+        "collection_grade_required": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": [
+              "A",
+              "B"
+            ]
+          }
+        },
+        "conviction_required": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": [
+              "A",
+              "B"
+            ]
+          }
+        },
+        "minimum_rr": {
+          "type": [
+            "string",
+            "number",
+            "null"
+          ]
+        },
+        "minimum_rr_target": {
+          "enum": [
+            "TP1",
+            "TP2",
+            "TP3",
+            "DOL",
+            "UNRESOLVED"
+          ]
+        },
+        "dual_target_rr": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "maximum_spread": {
+          "type": [
+            "string",
+            "number"
+          ],
+          "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"
+        },
+        "re_evaluation_conditions": {
+          "$ref": "#/$defs/condition"
+        },
+        "mandatory_gates": {
+          "$ref": "#/$defs/condition"
+        },
+        "forbidden_conditions": {
+          "$ref": "#/$defs/condition"
+        }
+      }
+    },
+    "conflict_resolutions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Explicit operator-approved resolutions for STRATEGY_CONFLICTS (C01..C14). Omit to fail closed."
+    }
+  },
+  "$defs": {
+    "condition": {
+      "type": "object",
+      "required": [
+        "op"
+      ],
+      "properties": {
+        "op": {
+          "enum": [
+            "FACT",
+            "ALL_OF",
+            "ANY_OF",
+            "SEQUENCE",
+            "IF_THEN",
+            "NOT"
+          ]
+        },
+        "key": {
+          "type": "string"
+        },
+        "equals": {},
+        "in": {
+          "type": "array"
+        },
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        },
+        "max_window_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "conditions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/condition"
+          }
+        },
+        "if": {
+          "$ref": "#/$defs/condition"
+        },
+        "then": {
+          "$ref": "#/$defs/condition"
+        },
+        "condition": {
+          "$ref": "#/$defs/condition"
+        }
+      }
+    }
+  }
+}

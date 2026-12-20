@@ -164,7 +164,7 @@ def group(bars, minutes):
 
 
 DERIVED = ("-SH", "-RT")  # setups born from a stop hunt / a retest: followed, never derived again
-HUNT = ("SL_TOUCHED", "CLOSE_BEYOND_INVALIDATION", "ZONE_BROKEN_ACCEPTED", "OPPOSITE_DISPLACEMENT")
+HUNT = ("CLOSE_BEYOND_INVALIDATION",)  # only an explicit scenario-boundary close may start a hunt follow-up
 
 
 def follow_mode(decision, inv_type, setup_id, touched):

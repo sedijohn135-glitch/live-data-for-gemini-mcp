@@ -1,105 +1,108 @@
-"""Agent 8 · Invalidation: clear, hard invalidation only. The only agent that may propose INVALIDATED (or EXPIRED);
-when the evidence is not strong it says CAUTION / WAIT, never INVALIDATED."""
-from core import displacement
-
-from ..contract import MIN, NEVER, Spec, body, fmt, hm, report, rng, since, up
+"""Agent 8 · Invalidation: hard-invalidates only at the setup's explicit scenario boundary."""
+from ..contract import MIN, NEVER, Spec, fmt, hm, report
 
 SPEC = Spec(
     name="InvalidationAgent", key="invalidation",
-    role="Detects clear hard invalidation of the setup, and nothing weaker.",
-    prompt="""You are the Invalidation Agent. Your responsibility is to detect clear hard invalidation only. You must
-not invalidate from weak evidence. You must not be overly strict. You invalidate only when the setup is clearly no
-longer valid: a close clearly beyond the invalidation level; the SL touched before confirmation; the zone fully broken
-and accepted beyond; structure breaking clearly against the setup; the setup expired; strong, confirmed opposite
-momentum; repeated consumption of the zone. If you are not sure, do not call it INVALIDATED: give CAUTION or WAIT.
-invalidated=true with high confidence means the Final Decision Agent can never give ENTER NOW.""",
-    inputs=("setup", "geo", "touch", "m1", "m5", "bid", "now", "maxAgeMin"),
-    forbidden=NEVER + ("invalidate from weak or single-candle M1 evidence", "support an entry"),
-    scoring="Hard (BLOCK, INVALIDATE, score 0), first match: SL touched by an M1 extreme or the live Bid (99); an M5 "
-            "close beyond the invalidation level after registration, the operator's v6 rule (95); the zone broken "
-            "and accepted: 2 consecutive M5 closes, or one M15 close, beyond the far edge after the touch (90); an "
-            "opposite displacement M5 candle (body >= 60%, range >= 2 ATR10) closing beyond the far edge (85); a "
-            "4th visit of the zone (80); setup older than CONFIRMATION_MAX_SETUP_AGE_MINUTES -> EXPIRED (100). "
-            "Soft (CAUTION, WAIT): one M5 close beyond the far edge 60, an M1 close beyond it 75, price within "
-            "0.25R of the invalidation 80, M5 missing while M1 closed beyond the invalidation 60. Else PASS 100.",
-    output={"invalidated": "bool", "invalidationType": "SL_TOUCHED | CLOSE_BEYOND_INVALIDATION | "
-            "ZONE_BROKEN_ACCEPTED | OPPOSITE_DISPLACEMENT | ZONE_CONSUMED | EXPIRED | null", "reason": "str",
-            "evidence": "[str]"},
+    role="Detects a closed M5/M15 body breach of the explicit scenario invalidation, expiry, and non-terminal risk warnings.",
+    prompt="""You are the Invalidation Agent. The scenario's explicit `invalidation` level has priority. Permanently
+invalidate only after a CLOSED M5 or M15 candle body closes strictly beyond that explicit level after registration.
+A wick, a close beyond the zone edge but still inside the explicit invalidation, repeated zone visits, opposite
+momentum, or a forming candle is not permanent invalidation. A protective SL touch before any valid entry is not thesis invalidation, but it is a durable pre-entry risk fact:
+record it and keep the setup active as CAUTION / WAIT. The Final Decision gate must block ENTER NOW for this setup;
+do not set invalidated=true. If uncertain, return CAUTION / WAIT.
+Expiry is EXPIRED, not a candle invalidation.""",
+    inputs=("setup", "geo", "touch", "m1", "m5", "m15", "bid", "now", "maxAgeMin"),
+    forbidden=NEVER + ("invalidate from zone-edge close alone", "invalidate from a wick or forming candle",
+                       "treat a protective SL touch as permanent thesis invalidation", "support an entry"),
+    scoring="Hard BLOCK / INVALIDATE (95): first closed M5 or M15 body close strictly beyond the explicit scenario "
+            "invalidation after registration; price between zone far edge and explicit invalidation is degradation / "
+            "CAUTION only. Protective SL reached by a closed pre-entry M1 candle -> record preEntrySLTouched=true; "
+            "Final must block ENTER NOW for this setup without setting invalidated=true. Expired at "
+            "CONFIRMATION_MAX_SETUP_AGE_MINUTES "
+            "-> EXPIRED. Soft: one M5 close beyond the zone edge but not the explicit invalidation, or price within "
+            "0.25R of invalidation; no hard judgment from M1 wick/forming candles. Else PASS.",
+    output={"invalidated": "bool", "invalidationType": "CLOSE_BEYOND_INVALIDATION | EXPIRED | null", "reason": "str",
+            "invalidationTs": "closed-candle close timestamp or null", "invalidationTimeframe": "M5 | M15 | null",
+            "preEntrySLTouched": "bool", "preEntrySLTs": "closed M1 close timestamp or null", "evidence": "[str]"},
     recommendations=("INVALIDATE", "WAIT", "NO_INVALIDATION"),
 )
 
 
-def m15_closes(m5):
-    """(start, close) of the M15 candles fully built from closed M5 candles."""
-    groups = {}
-    for b in m5:
-        groups.setdefault(b[0] // (15 * MIN), []).append(b)
-    return [(k * 15 * MIN, g[-1][4]) for k, g in sorted(groups.items()) if len(g) == 3]
-
-
-def hard(g, t, m1, m5, bid, d, created):
-    """-> (type, reason, confidence) of the first clear invalidation, or None."""
-    p = g.px(bid)
-    sl_bar = next((b for b in m1[since(m1, created):] if b[3] <= g.sl), None)
-    if sl_bar or (p is not None and p <= g.sl):
-        where = f"M1 {hm(sl_bar[0])}" if sl_bar else f"the live Bid {fmt(bid, d)}"
-        return "SL_TOUCHED", f"the SL {fmt(g.px(g.sl), d)} was touched ({where}) before any confirmation", 99
-    b = next((b for b in m5[since(m5, created):] if b[4] < g.inv), None)
-    if b:
-        return ("CLOSE_BEYOND_INVALIDATION", f"M5 {hm(b[0])} closed {fmt(g.px(b[4]), d)} beyond the invalidation "
-                f"{fmt(g.px(g.inv), d)}", 95)
-    if not t["touched"]:
-        return None
-    since5 = [b for b in m5 if b[0] + 5 * MIN > t["touchTime"]]
-    pair = next((b for a, b in zip(since5, since5[1:]) if a[4] < g.far and b[4] < g.far and b[0] - a[0] == 5 * MIN),
-                None)
-    m15 = next(((t15, c) for t15, c in m15_closes(m5) if t15 + 15 * MIN > t["touchTime"] and c < g.far), None)
-    if pair or m15:
-        what = f"two M5 closes, the last {hm(pair[0])}" if pair else f"an M15 close {hm(m15[0])}"
-        return ("ZONE_BROKEN_ACCEPTED", f"the zone broke and price was accepted beyond {fmt(g.px(g.far), d)} "
-                f"({what})", 90)
-    j0 = since(m5, t["touchTime"] // (5 * MIN) * (5 * MIN))
-    j = next((j for j in range(max(j0, 10), len(m5)) if not up(m5[j]) and body(m5[j]) >= 0.6 * rng(m5[j])
-              and displacement(m5, j) >= 2 and m5[j][4] < g.far), None)
-    if j is not None:
-        return ("OPPOSITE_DISPLACEMENT", f"M5 {hm(m5[j][0])} displacement candle ({displacement(m5, j):.1f}x ATR) "
-                f"closed through the zone", 85)
-    if t["touchCount"] >= 4:
-        return "ZONE_CONSUMED", f"visit {t['touchCount']} of the zone: consumed", 80
+def hard(g, m1, m5, m15, d, created, now):
+    """Return explicit permanent invalidation, if any; zone edges and protective SL are not hard invalidation."""
+    breaches = []
+    for tf, bars, span in (("M5", m5, 5 * MIN), ("M15", m15, 15 * MIN)):
+        for b in bars:
+            close_ms = b[0] + span
+            if close_ms > created and close_ms <= now and b[4] < g.inv:
+                breaches.append((close_ms, tf, b[4]))
+    if breaches:
+        close_ms, tf, close = min(breaches, key=lambda x: x[0])
+        return ("CLOSE_BEYOND_INVALIDATION",
+                f"{tf} closed at {hm(close_ms)} ({fmt(g.px(close), d)}) beyond the explicit invalidation "
+                f"{fmt(g.px(g.inv), d)}",
+                95, close_ms, tf)
     return None
 
 
 def run(ctx):
-    st, g, t, m1, m5, now = ctx["setup"], ctx["geo"], ctx["touch"], ctx["m1"], ctx["m5"], ctx["now"]
+    st, g, t, now = ctx["setup"], ctx["geo"], ctx["touch"], ctx["now"]
     d, created = st["digits"], st["timestamp"]
-    found = hard(g, t, m1, m5, ctx["bid"], d, created)
+    # Defense in depth: only fully closed, post-registration observations are eligible, even in offline replays.
+    # An M1 candle that opened before registration can contain a pre-registration SL wick; do not infer a
+    # post-registration touch from its OHLC. M5/M15 invalidation is close-based, so a close after registration is usable.
+    m1 = [b for b in ctx["m1"] if b[0] >= created and b[0] + MIN <= now]
+    m5 = [b for b in ctx["m5"] if b[0] + 5 * MIN > created and b[0] + 5 * MIN <= now]
+    m15 = [b for b in (ctx.get("m15") or ()) if b[0] + 15 * MIN > created and b[0] + 15 * MIN <= now]
+
+    sl_bar = next((b for b in m1 if b[3] <= g.sl), None)
+    sl_ts = sl_bar[0] + MIN if sl_bar else None
+    found = hard(g, m1, m5, m15, d, created, now)
     age = (now - created) / MIN
-    if not found and age >= ctx["maxAgeMin"]:
-        found = "EXPIRED", f"no confirmed entry within {ctx['maxAgeMin']} min of the analysis", 100
     if found:
-        kind, reason, conf = found
-        return report(SPEC, "BLOCK", 0, conf, evidence_against=[reason], flags=[kind], hard_block=True,
+        kind, reason, conf, event_ms, event_tf = found
+        evidence = [reason]
+        flags = [kind]
+        if sl_bar:
+            sl_evidence = f"protective SL {fmt(g.px(g.sl), d)} was touched before a valid entry at {hm(sl_ts)}"
+            evidence.append(sl_evidence)
+            flags.append("PRE_ENTRY_SL_TOUCHED")
+        return report(SPEC, "BLOCK", 0, conf, evidence_against=evidence, flags=flags, hard_block=True,
                       summary=f"INVALIDATED: {reason}", recommendation="INVALIDATE", invalidated=True,
-                      invalidationType=kind, reason=reason, evidence=[reason])
-    soft, score, after = [], 100, m5[since(m5, t["touchTime"] // (5 * MIN) * (5 * MIN)):] if t["touched"] else []
+                      invalidationType=kind, reason=reason, invalidationTs=event_ms, invalidationTimeframe=event_tf,
+                      preEntrySLTouched=bool(sl_bar), preEntrySLTs=sl_ts, evidence=evidence)
+    if age >= ctx["maxAgeMin"]:
+        reason = f"no confirmed entry within {ctx['maxAgeMin']} min of the analysis"
+        evidence = [reason]
+        flags = ["EXPIRED"]
+        if sl_bar:
+            sl_evidence = f"protective SL {fmt(g.px(g.sl), d)} was touched before a valid entry at {hm(sl_ts)}"
+            evidence.append(sl_evidence)
+            flags.append("PRE_ENTRY_SL_TOUCHED")
+        return report(SPEC, "BLOCK", 0, 100, evidence_against=evidence, flags=flags, hard_block=True,
+                      summary=f"EXPIRED: {reason}", recommendation="INVALIDATE", invalidated=True,
+                      invalidationType="EXPIRED", reason=reason, invalidationTs=now, invalidationTimeframe=None,
+                      preEntrySLTouched=bool(sl_bar), preEntrySLTs=sl_ts, evidence=evidence)
+    soft, score = [], 100
+    after = [b for b in m5 if t.get("touched") and b[0] + 5 * MIN > (t.get("touchTime") or created)]
     if any(b[4] < g.far for b in after):
-        soft.append("one M5 candle closed through the zone (not accepted yet)")
-        score = 60
-    elif t["touched"] and any(b[4] < g.far for b in m1[since(m1, t["touchTime"]):]):
-        soft.append("an M1 candle closed through the zone")
-        score = 75
-    if not m5 and any(b[4] < g.inv for b in m1[since(m1, created):]):
-        soft.append("M1 closed beyond the invalidation, M5 not available to confirm")
+        soft.append("an M5 candle closed beyond the zone's far edge but not beyond the explicit invalidation")
+        score = min(score, 60)
+    if sl_bar:
+        soft.append(f"protective SL {fmt(g.px(g.sl), d)} was touched before a valid entry; this is not permanent invalidation")
         score = min(score, 60)
     p = g.px(ctx["bid"])
     if p is not None and (p - g.inv) / g.risk < 0.25:
-        soft.append(f"price within 0.25R of the invalidation {fmt(g.px(g.inv), d)}")
+        soft.append(f"price within 0.25R of the explicit invalidation {fmt(g.px(g.inv), d)}")
         score = min(score, 80)
     if soft:
-        return report(SPEC, "CAUTION", score, 70, evidence_against=soft, flags=["INVALIDATION_RISK"],
-                      summary="not invalidated, but: " + "; ".join(soft), recommendation="WAIT", invalidated=False,
-                      invalidationType=None, reason="; ".join(soft), evidence=soft)
-    return report(SPEC, "PASS", 100, 85, evidence_for=[f"SL {fmt(g.px(g.sl), d)} and invalidation "
-                                                         f"{fmt(g.px(g.inv), d)} intact, zone not broken"],
-                  summary="no hard invalidation", recommendation="NO_INVALIDATION", invalidated=False,
-                  invalidationType=None, reason="", evidence=[])
+        return report(SPEC, "CAUTION", score, 70, evidence_against=soft,
+                      flags=["PRE_ENTRY_SL_TOUCHED"] if sl_bar else ["INVALIDATION_RISK"],
+                      summary="not permanently invalidated, but: " + "; ".join(soft), recommendation="WAIT",
+                      invalidated=False, invalidationType=None, reason="; ".join(soft), invalidationTs=None,
+                      invalidationTimeframe=None, preEntrySLTouched=bool(sl_bar), preEntrySLTs=sl_ts, evidence=soft)
+    return report(SPEC, "PASS", 100, 85,
+                  evidence_for=[f"explicit invalidation {fmt(g.px(g.inv), d)} intact; zone edge alone is not permanent"],
+                  summary="no explicit hard invalidation", recommendation="NO_INVALIDATION", invalidated=False,
+                  invalidationType=None, reason="", invalidationTs=None, invalidationTimeframe=None,
+                  preEntrySLTouched=False, preEntrySLTs=None, evidence=[])

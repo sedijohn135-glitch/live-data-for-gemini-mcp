@@ -1,4 +1,5 @@
 """Agent 1 · Setup Intake: validates and normalizes a Master V6 or V13 setup before live confirmation."""
+import math
 import re
 
 from ..contract import MIN, NEVER, Spec, report
@@ -14,10 +15,11 @@ source; that the BUY/SELL logic is right and the stop loss is on the correct sid
 illogical setup is rejected and never passed to live confirmation.""",
     inputs=("raw", "now", "maxAgeMin"),
     forbidden=NEVER + ("read prices or candles", "judge or invalidate a setup from market movement"),
-    scoring="100 for a complete, consistent setup, -10 per warning (entry outside the zone, invalidation beyond the "
-            "SL or missing, no TP, no timeframe/source, SL buffer > 3x the zone width). Rejected (BLOCK, AVOID) "
-            "when a required field is missing or a level is on the wrong side, or the timestamp is in the future "
-            "or older than CONFIRMATION_MAX_SETUP_AGE_MINUTES.",
+    scoring="100 for a complete, consistent setup, -10 per warning (entry outside the zone, explicit invalidation "
+            "beyond the protective SL, no TP, no timeframe/source, SL buffer > 3x the zone width). Invalidation is "
+            "required; explicit 0 means use the SL. Never silently substitute or clamp an explicit invalidation. "
+            "Rejected (BLOCK, AVOID) when a required field is missing or a level is on the wrong side, or the timestamp "
+            "is in the future or older than CONFIRMATION_MAX_SETUP_AGE_MINUTES.",
     output={"valid": "bool", "rejected": "bool", "warnings": "[str]", "missingFields": "[str]",
             "normalizedSymbol": "str", "setup": "the normalized setup, null when rejected"},
     recommendations=("NO_OPINION", "AVOID"),
@@ -36,6 +38,8 @@ def normalize_symbol(name):
 def run(ctx):
     raw, now = ctx["raw"], ctx["now"]
     missing = [k for k in REQUIRED if raw.get(k) in (None, "", [], 0)]
+    if raw.get("invalidation") in (None, ""):
+        missing.append("invalidation")
     problems, warnings = [], []
     side = SIDES.get(str(raw.get("direction", "")).strip().upper())
     if raw.get("direction") and not side:
@@ -43,19 +47,41 @@ def run(ctx):
     num = {}
     for k in ("zoneLow", "zoneHigh", "stopLoss", "entry", "invalidation", "momentumTrigger"):
         v = raw.get(k)
-        if v in (None, "", 0):
+        if v in (None, "") or (v == 0 and k != "invalidation"):
+            continue
+        if isinstance(v, bool):
+            problems.append(f"{k} {v!r} is not a number")
             continue
         try:
             num[k] = float(v)
-        except (TypeError, ValueError):
-            problems.append(f"{k} {v!r} is not a number")
+        except (TypeError, ValueError, OverflowError):
+            problems.append(f"{k} {v!r} is not a finite number")
             continue
-        if num[k] <= 0:
+        if not math.isfinite(num[k]):
+            problems.append(f"{k} must be finite")
+            continue
+        if num[k] < 0 or (num[k] == 0 and k != "invalidation"):
             problems.append(f"{k} must be > 0")
-    try:
-        tps = [float(t) for t in raw.get("takeProfits") or [] if t]
-    except (TypeError, ValueError):
-        tps, problems = [], problems + ["takeProfits must be numbers"]
+    raw_tps = raw.get("takeProfits") or []
+    tps = []
+    if not isinstance(raw_tps, (list, tuple)):
+        problems.append("takeProfits must be a list of prices")
+    else:
+        for i, value in enumerate(raw_tps, 1):
+            if isinstance(value, bool):
+                problems.append(f"takeProfits[{i}] must be a finite positive price, not a boolean")
+                continue
+            if value in (None, "", 0):  # zero is the legacy 'no further TP' placeholder
+                continue
+            try:
+                tp = float(value)
+            except (TypeError, ValueError, OverflowError):
+                problems.append(f"takeProfits[{i}] must be numeric")
+                continue
+            if not math.isfinite(tp) or tp <= 0:
+                problems.append(f"takeProfits[{i}] must be finite and > 0")
+                continue
+            tps.append(tp)
     if not missing and not problems:
         s = 1 if side == "BUY" else -1
         lo, hi, sl = num["zoneLow"], num["zoneHigh"], num["stopLoss"]
@@ -76,14 +102,16 @@ def run(ctx):
             problems.append("take profits must run away from the entry (TP1, TP2, TP3)")
         if not tps:
             warnings.append("no take profit: RR cannot be measured")
-        inv = num.get("invalidation")
-        if not inv:
-            warnings.append("no invalidation level: the stop loss is used")
-            inv = sl
-        elif (inv - sl) * s < 0:
-            warnings.append("invalidation beyond the stop loss: the stop loss is used")
-            inv = sl
-        elif (entry - inv) * s <= 0:
+        invalidation_input = raw.get("invalidationInput")
+        if invalidation_input is None:
+            invalidation_input = raw.get("invalidation")
+        invalidation_source = raw.get("invalidationSource") or (
+            "SL_DEFAULT" if num["invalidation"] == 0 else "EXPLICIT"
+        )
+        inv = sl if num["invalidation"] == 0 else num["invalidation"]
+        if (inv - sl) * s < 0:
+            warnings.append("explicit invalidation is beyond the protective SL; a pre-entry SL touch still blocks entry")
+        if (entry - inv) * s <= 0:
             problems.append("invalidation must be on the stop-loss side of the entry")
         if lo < hi and abs((lo if s > 0 else hi) - sl) > 3 * (hi - lo):
             warnings.append("very wide SL buffer (> 3x the zone width)")
@@ -104,6 +132,8 @@ def run(ctx):
     setup = {"setupId": str(raw["setupId"]), "source": raw.get("source") or "MASTER_V6", "pair": str(raw["pair"]),
              "symbol": symbol, "direction": side, "zoneLow": lo, "zoneHigh": hi, "entry": entry, "stopLoss": sl,
              "takeProfits": tps, "invalidation": inv, "momentumTrigger": num.get("momentumTrigger"),
+             "invalidationInput": invalidation_input, "invalidationSource": invalidation_source,
+             "legacyContract": bool(raw.get("legacyContract", False)),
              "notBefore": raw.get("notBefore"), "notAfter": raw.get("notAfter"),
              "requireMss": bool(raw.get("requireMss", False)), "requiredSweep": raw.get("requiredSweep"),
              "requiredIfvgLevel": raw.get("requiredIfvgLevel"),

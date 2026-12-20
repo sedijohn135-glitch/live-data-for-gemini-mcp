@@ -104,7 +104,7 @@ def confidence(r, qc, cons):
                  - {"LOW": 0, "MEDIUM": 5, "HIGH": 15}[cons["conflictLevel"]])
 
 
-GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
+GATE_KEYS = ("quality", "hardBlock", "preEntrySL", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
              "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "institution", "magnets",
              "resumption", "riskReward", "liveRR",
              "falseProof", "htfObstacle", "histEdge", "coreSupporters", "conflict", "confidence", "majorRisks",
@@ -205,6 +205,8 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, 
                           + (f"; {qc['issues'][0]}" if qc["issues"] else "") + ")"),
         (not blocks, "blocked by " + ", ".join(f"{k} ({', '.join(r[k]['riskFlags']) or r[k]['summary']})"
                                               for k in blocks)),
+        (not bool(r["invalidation"].get("preEntrySLTouched")),
+         "the protective SL was touched before entry; do not dispatch ENTER NOW for this setup"),
         (zt["touchQuality"] in OK_TOUCH and zt["status"] != "FAIL", f"zone interaction: {zt['summary']}"),
         (window_ok, "outside the setup's explicit entry time window"),
         (sweep_ok, "setup's required liquidity level has not been swept and reclaimed after the zone touch"),
@@ -283,6 +285,9 @@ def run(ctx):
     zt, inv, rk = r["zoneTouch"], r["invalidation"], r["riskReward"]
     score, conf = cons["confidenceAdjustedScore"], confidence(r, qc, cons)
     setup = ctx["setup"]
+    if setup.get("source") == "MASTER_V6" and setup.get("legacyContract") and not getattr(cfg, "allow_legacy_v6", False):
+        return decide(ctx, "CANCELLED", 0, conf,
+                      ["legacy_v0 watch_v6 setup lacks structured execution_json contract; cannot emit ENTER NOW"])
     if setup.get("notAfter") is not None and now > setup["notAfter"]:
         return decide(ctx, "EXPIRED", 0, conf, ["the setup's explicit entry time window ended"])
     if inv["invalidated"] and inv["confidence"] >= 80:
