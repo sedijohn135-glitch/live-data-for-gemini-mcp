@@ -22,7 +22,7 @@ from confirmation.simulate import DEMO, DEMO_CSV, load, replay
 from old import flip
 
 PKG = Path(__file__).parent / "confirmation"
-CFG = Config(enabled=True, mode="simulation", live_acceptance=False, require_new_m1=False, hold_ms=2000)
+CFG = Config(enabled=True, mode="simulation", live_acceptance=False, require_new_m1=False, hold_ms=2000, allow_legacy_v6=True)
 DAY4 = lambda h, m: calendar.timegm((2026, 12, 4, h, m, 0)) * 1000  # noqa: E731  the recorded day (a Friday)
 DAY2 = lambda h, m: calendar.timegm((2026, 12, 2, h, m, 0)) * 1000  # noqa: E731  the made-up day (a Wednesday)
 BUY = dict(side="LONG", zone_low=2000, zone_high=2004, entry=2002, sl=1992, tps=[2025, 2045], invalidation=0, name="")
@@ -183,7 +183,7 @@ def check_real_day():
     try:
         for trend in (True, False, None):
             box, timeline, _ = replay(m1, DEMO, DAY4(15, 11), m1[-1][0] + MIN, 10, trend, 0.25,
-                                     cfg=Config(enabled=True, mode="simulation", max_age_min=600))
+                                     cfg=Config(enabled=True, mode="simulation", max_age_min=600, allow_legacy_v6=True))
             ends = {k[-1]: r["state"] for k, r in box["records"].items() if not k.endswith(DERIVED)}
             assert ends == {"A": "MISSED_MOVE", "B": "INVALIDATED"}, (trend, ends)
             assert not [x for x in timeline if x[1].endswith(":A") and x[3] == "ENTER NOW"], timeline
@@ -245,7 +245,7 @@ def check_live_acceptance_and_new_m1():
         assert not final.live_acceptance(setup, g, bid, ask, [])
         assert not final.live_acceptance(setup, replace(g, inv=g.entry), bid, ask, m5)
 
-    cfg = Config(enabled=True, mode="simulation")
+    cfg = Config(enabled=True, mode="simulation", allow_legacy_v6=True)
     for mirror in (False, True):
         calls = []
         def spy(original, ctx):
@@ -478,7 +478,7 @@ def check_hybrid_gates():
 
     data = textbook()
     base = dict(enabled=True, mode="simulation", live_acceptance=False, require_new_m1=False, hold_ms=2000,
-                profile="hybrid", min_live_rr=1.0, min_footprints=1)
+                profile="hybrid", min_live_rr=1.0, min_footprints=1, allow_legacy_v6=True)
     cfg = Config(**base)
 
     def replay_with(stubber, cfg=cfg):
@@ -655,12 +655,13 @@ def check_real_confirmation():
     rec, snap, now = false_sell_setup()
     ev = orchestrator.evaluate(rec, snap, CFG, now)
     fin, r = ev["final"], ev["reports"]
-    assert r["momentum"]["momentumBias"] == "CHOP" and r["momentum"]["status"] == "CAUTION", r["momentum"]
+    # With the removed fixed +0.5R +10 bonus, the 18 Dec BTCUSD SELL chop now scores 45 (FAIL) instead of 55 (CAUTION).
+    assert r["momentum"]["momentumBias"] == "CHOP" and r["momentum"]["status"] == "FAIL", r["momentum"]
     assert r["priceAction"]["status"] == "PASS" and r["marketStructure"]["status"] == "PASS", (r["priceAction"], r["marketStructure"])
-    assert fin["finalScore"] >= 75 and "reaction" in fin["failedKeys"] and not fin["gatesPassed"], fin
-    assert fin["finalDecision"] == "WAIT" and "a chop is not an entry" in ev["message"], ev["message"]
+    assert "reaction" in fin["failedKeys"] and "momentum" in fin["failedKeys"] and not fin["gatesPassed"], fin
+    assert fin["finalDecision"] in ("WAIT", "AVOID"), fin
     off = orchestrator.evaluate(rec, snap, replace(CFG, no_chop_entry=False), now)["final"]
-    assert off["gatesPassed"] and not off["failedKeys"], off  # without the veto this is the ENTER NOW of 18 Dec
+    assert "reaction" not in off["failedKeys"] and "momentum" in off["failedKeys"] and not off["gatesPassed"], off
 
     entries = []
 
@@ -731,9 +732,9 @@ def check_real_confirmation_vetoes():
     # 18 Dec happened the same way: a fresh 84 that repeated the day's two losses)
     from dataclasses import replace
     rec, snap, now = false_sell_setup()
-    cfg = replace(CFG, no_chop_entry=False)  # the reaction veto off: the moment is otherwise a valid entry
+    cfg = replace(CFG, no_chop_entry=False)  # reaction veto off; cool-down still triggers independently of CHOP
     plain = orchestrator.evaluate(rec, snap, cfg, now)["final"]
-    assert plain["gatesPassed"] and plain["finalScore"] < cfg.enter_score + cfg.cool_down_score, plain
+    assert "coolDown" not in plain["failedKeys"] and plain["finalScore"] < cfg.enter_score + cfg.cool_down_score, plain
     cooled = orchestrator.evaluate(rec, snap, cfg, now, None, 2)["final"]
     assert cooled["finalDecision"] == "WAIT" and "coolDown" in cooled["failedKeys"], cooled
 
@@ -1091,7 +1092,13 @@ def check_hooks():
     v6.register(root, "XAUUSD", 2, 3720.0, DEMO, now)
     try:
         confirmation.JOURNAL = SimpleNamespace(write=lambda event, **f: logged.append((event, f)))
+        # Default production Config MUST keep allow_legacy_v6=False (fail-closed)
+        assert Config().allow_legacy_v6 is False
         confirmation.settings = lambda: Config(enabled=True, mode="live")
+        blocked_txt = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
+        assert "LEGACY_V0 NON-EXECUTABLE" in blocked_txt, blocked_txt
+        # Historical hook verification explicitly opts into allow_legacy_v6=True
+        confirmation.settings = lambda: Config(enabled=True, mode="live", allow_legacy_v6=True)
         text = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
         box = root["confirm"]
         assert "32 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
@@ -1502,7 +1509,7 @@ def check_v13_factory():
     saved_cfg, saved_j, logged = confirmation.settings, confirmation.JOURNAL, []
     try:
         confirmation.JOURNAL = SimpleNamespace(write=lambda event, **f: logged.append((event, f)))
-        confirmation.settings = lambda: Config(enabled=True, mode="live")
+        confirmation.settings = lambda: Config(enabled=True, mode="live", allow_legacy_v6=True)
         root = {}
         v6.register(root, "XAUUSD", 2, 3720.0, DEMO, now)
         confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)

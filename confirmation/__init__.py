@@ -38,10 +38,17 @@ def ensure_state(root):
 
 
 def from_v6(symbol, watch, sc):
-    """A v6 scenario (as v6.register stores it) -> the raw setup the Setup Intake Agent checks."""
+    """A v6 scenario (as v6.register stores it) -> the raw setup the Setup Intake Agent checks.
+
+    Fixed 0.5R momentum triggers are permanently removed: momentumTrigger is always None.
+    Legacy v0 scenarios lacking a structured v6.0 execution contract are tagged legacyContract=True
+    and blocked from emitting ENTER NOW unless CONFIRMATION_ALLOW_LEGACY_V6 is explicitly enabled
+    for historical unit tests.
+    """
     return {"setupId": f"{watch['id']}:{sc['slot']}", "source": "MASTER_V6", "pair": symbol, "direction": sc["side"],
             "zoneLow": sc["zone"][0], "zoneHigh": sc["zone"][1], "entry": sc["entry"], "stopLoss": sc["sl"],
-            "takeProfits": list(sc["tps"]), "invalidation": sc["inv"], "momentumTrigger": sc["trigger"],
+            "takeProfits": list(sc["tps"]), "invalidation": sc["inv"], "momentumTrigger": None,
+            "legacyContract": bool(sc.get("contract_version") == "legacy_v0" or sc.get("non_executable")),
             "notBefore": sc.get("not_before"), "notAfter": sc.get("not_after"), "requireMss": sc.get("require_mss", False),
             "requiredSweep": sc.get("required_sweep"), "requiredIfvgLevel": sc.get("required_ifvg_level"),
             "timestamp": watch["created"], "timeframe": "H1", "digits": watch["digits"], "name": sc.get("name", "")}
@@ -159,7 +166,14 @@ def on_register(root, symbol, watch, now):
              "no order)."
              + (" v6's own Telegram messages are off while it runs live." if cfg.mode == "live" else "")]
     for sc in watch["scenarios"]:
-        rec, rep = register(box, from_v6(symbol, watch, sc), now, cfg)
+        raw = from_v6(symbol, watch, sc)
+        if raw.get("legacyContract") and not getattr(cfg, "allow_legacy_v6", False):
+            lines.append(
+                f"- {sc['slot']} {sc['side']}: LEGACY_V0 NON-EXECUTABLE (missing structured execution_json contract; "
+                "cannot emit REAL CONFIRMATION — ENTER NOW)"
+            )
+            continue
+        rec, rep = register(box, raw, now, cfg)
         lines.append(f"- {sc['slot']} {sc['side']}: " + (f"{rec['state']} (intake {rep['summary']})" if rec
                                                          else f"REJECTED by the intake agent: {rep['summary']}"))
     if announce(box, now, cfg, f"Zëvendëson analizën e mëparshme të {symbol}." if replaced else ""):

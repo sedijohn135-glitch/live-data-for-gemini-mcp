@@ -1,0 +1,236 @@
+"""SQLite persistence & forward schema migration runner for MULTISNIPER07 v6.0.
+
+Survives Railway restarts deterministically:
+- Stores full structured execution contracts, ILOS/Trap/Collection/PDA/Model state,
+  processed tick/bar watermarks (deduplication & out-of-order protection),
+  append-only event audit log, deduplicated signals with market evidence JSON,
+  legacy non-executable watches, and deterministic replay run metrics.
+"""
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+MIGRATIONS_DIR = Path(__file__).with_name("migrations")
+
+
+class ZFDatabase:
+    def __init__(self, db_path: str | Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA foreign_keys=ON;")
+        self.conn.execute("PRAGMA busy_timeout=10000;")
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def migrate(self, now_ms: int = 0) -> list[int]:
+        """Apply all unapplied SQL migrations in sorted version order. Returns newly applied versions."""
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at_ms INTEGER NOT NULL
+            )
+            """
+        )
+        applied = {
+            int(row["version"])
+            for row in self.conn.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        newly: list[int] = []
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+            prefix = path.name.split("_", 1)[0]
+            version = int(prefix)
+            if version in applied:
+                continue
+            sql = path.read_text(encoding="utf-8")
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                # executescript commits implicitly in sqlite3; run statements manually inside transaction
+                for stmt in _split_sql(sql):
+                    self.conn.execute(stmt)
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                    (version, path.name, now_ms),
+                )
+                self.conn.execute("COMMIT")
+                newly.append(version)
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+        return newly
+
+    def schema_version(self) -> int:
+        row = self.conn.execute("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations").fetchone()
+        return int(row["v"]) if row else 0
+
+    def upsert_setup(self, row: dict[str, Any]) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO zf_setups (
+                setup_id, setup_version, strategy_version, contract_version, symbol, side,
+                scenario_priority, scenario_status, engine_status,
+                setup_valid, confirmation_complete, execution_valid, zero_float_status,
+                permanent_invalidation, invalidation_reason, invalidation_ts_ms,
+                needs_reanalysis_reason, objective_status,
+                created_at_ms, valid_until_ms, last_tick_ms, last_tick_seq,
+                last_closed_bar_ms_json, contract_json, state_json, updated_at_ms
+            ) VALUES (
+                :setup_id, :setup_version, :strategy_version, :contract_version, :symbol, :side,
+                :scenario_priority, :scenario_status, :engine_status,
+                :setup_valid, :confirmation_complete, :execution_valid, :zero_float_status,
+                :permanent_invalidation, :invalidation_reason, :invalidation_ts_ms,
+                :needs_reanalysis_reason, :objective_status,
+                :created_at_ms, :valid_until_ms, :last_tick_ms, :last_tick_seq,
+                :last_closed_bar_ms_json, :contract_json, :state_json, :updated_at_ms
+            )
+            ON CONFLICT(setup_id, setup_version) DO UPDATE SET
+                engine_status=excluded.engine_status,
+                setup_valid=excluded.setup_valid,
+                confirmation_complete=excluded.confirmation_complete,
+                execution_valid=excluded.execution_valid,
+                zero_float_status=excluded.zero_float_status,
+                permanent_invalidation=excluded.permanent_invalidation,
+                invalidation_reason=excluded.invalidation_reason,
+                invalidation_ts_ms=excluded.invalidation_ts_ms,
+                needs_reanalysis_reason=excluded.needs_reanalysis_reason,
+                objective_status=excluded.objective_status,
+                last_tick_ms=excluded.last_tick_ms,
+                last_tick_seq=excluded.last_tick_seq,
+                last_closed_bar_ms_json=excluded.last_closed_bar_ms_json,
+                state_json=excluded.state_json,
+                updated_at_ms=excluded.updated_at_ms
+            """,
+            row,
+        )
+
+    def get_setup(self, setup_id: str, setup_version: int) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM zf_setups WHERE setup_id = ? AND setup_version = ?",
+            (setup_id, setup_version),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_setups(self, symbol: str | None = None, active_only: bool = False) -> list[dict]:
+        clauses, params = [], []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if active_only:
+            clauses.append("engine_status IN ('WATCHING', 'CONFIRMED_AWAITING_ENTRY')")
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM zf_setups {where} ORDER BY symbol, scenario_priority, updated_at_ms DESC",
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_symbol(self, symbol: str, now_ms: int, reason: str = "cleared with clear_v6") -> int:
+        cur = self.conn.execute(
+            """
+            UPDATE zf_setups
+            SET engine_status = 'CANCELLED',
+                execution_valid = 0,
+                zero_float_status = 'DENIED',
+                updated_at_ms = ?,
+                needs_reanalysis_reason = ?
+            WHERE symbol = ? AND engine_status IN ('WATCHING', 'CONFIRMED_AWAITING_ENTRY')
+            """,
+            (now_ms, reason, symbol.upper()),
+        )
+        return cur.rowcount
+
+    def record_event(self, event_key: str, setup_id: str, setup_version: int,
+                     event_type: str, event_ts_ms: int, payload: dict, now_ms: int) -> bool:
+        """Append-only idempotent event. Returns True if newly inserted, False if duplicate."""
+        cur = self.conn.execute(
+            """
+            INSERT OR IGNORE INTO zf_events
+                (event_key, setup_id, setup_version, event_type, event_ts_ms, payload_json, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (event_key, setup_id, setup_version, event_type, event_ts_ms,
+             json.dumps(payload, ensure_ascii=False, sort_keys=True), now_ms),
+        )
+        return cur.rowcount == 1
+
+    def list_events(self, setup_id: str, setup_version: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM zf_events WHERE setup_id = ? AND setup_version = ? ORDER BY event_ts_ms, id",
+            (setup_id, setup_version),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def insert_signal(self, sig: dict[str, Any]) -> bool:
+        """Insert a deduplicated final signal atomically. Returns True if newly inserted."""
+        cur = self.conn.execute(
+            """
+            INSERT OR IGNORE INTO zf_signals (
+                dedup_key, setup_id, setup_version, execution_event_key, symbol, side, mode,
+                executable_price, quote_side, sl, tp1, tp2, tp3, live_rr, spread,
+                primary_model_id, primary_model_name, execution_method, trigger_summary,
+                collection_grade, conviction, confirmation_ts_ms, signal_ts_ms,
+                telegram_text, delivered_at_ms, evidence_json, shadow_legacy_comparison_json, created_at_ms
+            ) VALUES (
+                :dedup_key, :setup_id, :setup_version, :execution_event_key, :symbol, :side, :mode,
+                :executable_price, :quote_side, :sl, :tp1, :tp2, :tp3, :live_rr, :spread,
+                :primary_model_id, :primary_model_name, :execution_method, :trigger_summary,
+                :collection_grade, :conviction, :confirmation_ts_ms, :signal_ts_ms,
+                :telegram_text, :delivered_at_ms, :evidence_json, :shadow_legacy_comparison_json, :created_at_ms
+            )
+            """,
+            sig,
+        )
+        return cur.rowcount == 1
+
+    def mark_signal_delivered(self, dedup_key: str, delivered_at_ms: int) -> None:
+        self.conn.execute(
+            "UPDATE zf_signals SET delivered_at_ms = ? WHERE dedup_key = ?",
+            (delivered_at_ms, dedup_key),
+        )
+
+    def list_signals(self, symbol: str | None = None, setup_id: str | None = None) -> list[dict]:
+        clauses, params = [], []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if setup_id:
+            clauses.append("setup_id = ?")
+            params.append(setup_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(f"SELECT * FROM zf_signals {where} ORDER BY signal_ts_ms, id", params).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_legacy_watch(self, symbol: str, slot: str, side: str, watch_data: dict, now_ms: int) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO zf_legacy_watches
+                (symbol, slot, side, contract_version, non_executable, watch_json, created_at_ms, updated_at_ms)
+            VALUES (?, ?, ?, 'legacy_v0', 1, ?, ?, ?)
+            """,
+            (symbol.upper(), slot, side.upper(), json.dumps(watch_data, ensure_ascii=False), now_ms, now_ms),
+        )
+
+    def record_replay_run(self, run_id: str, setup_id: str, setup_version: int, source_type: str,
+                          intrabar_ordering_verified: bool, metrics: dict, now_ms: int) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO zf_replay_runs
+                (run_id, setup_id, setup_version, source_type, intrabar_ordering_verified, metrics_json, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, setup_id, setup_version, source_type, int(intrabar_ordering_verified),
+             json.dumps(metrics, ensure_ascii=False, sort_keys=True), now_ms),
+        )
+
+
+def _split_sql(sql: str) -> list[str]:
+    """Split a migration SQL script into executable statements, ignoring comment-only fragments."""
+    cleaned_lines = [line for line in sql.splitlines() if not line.strip().startswith("--")]
+    cleaned = "\n".join(cleaned_lines)
+    return [part.strip() for part in cleaned.split(";") if part.strip()]

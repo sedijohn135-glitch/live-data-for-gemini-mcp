@@ -488,9 +488,10 @@ async def check_http():
         async with Client(f"http://127.0.0.1:8765{path}") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == {"get_prices", "get_market_data", "watch_setup", "log_no_trade", "watch_v6", "clear_v6",
-                                  "get_v6_status", "get_confirmation_status"}
+                                  "get_v6_status", "get_v6_contract_schema", "get_confirmation_status"}
             assert {n for n, t in tools.items() if t.annotations.read_only_hint} == {"get_prices", "get_market_data",
-                                                                                   "get_v6_status", "get_confirmation_status"}
+                                                                                   "get_v6_status", "get_v6_contract_schema",
+                                                                                   "get_confirmation_status"}
             assert tools["get_market_data"].input_schema["properties"]["symbol"]["enum"] == ["XAUUSD", "BTCUSD"]
             result = await client.call_tool("get_market_data", {"symbol": "BTCUSD", "timeframes": "M15", "bars": 3})
             assert "## M15 — 3 candles" in result.content[0].text
@@ -506,10 +507,11 @@ async def check_http():
         async with Client("http://127.0.0.1:8765/raw/test-secret-0123456789") as client:
             tools = {t.name: t for t in (await client.list_tools()).tools}
             assert set(tools) == {"get_prices", "get_market_data", "get_v11_data", "set_alarms", "watch_v6", "clear_v6",
-                                  "get_v6_status", "get_confirmation_status", "watch_v13", "clear_v13", "get_v13_status"}
+                                  "get_v6_status", "get_v6_contract_schema", "get_confirmation_status", "watch_v13",
+                                  "clear_v13", "get_v13_status"}
             assert all(tools[n].annotations.read_only_hint for n in ("get_prices", "get_market_data", "get_v11_data",
-                                                                     "get_v6_status", "get_confirmation_status",
-                                                                     "get_v13_status"))
+                                                                     "get_v6_status", "get_v6_contract_schema",
+                                                                     "get_confirmation_status", "get_v13_status"))
             assert tools["watch_v13"].annotations.read_only_hint is False
             v13_args = tools["watch_v13"].input_schema["properties"]  # Zero Float only: no model_type
             assert v13_args["side"]["enum"] == ["LONG", "SHORT"] and "model_type" not in v13_args, v13_args
@@ -572,12 +574,15 @@ async def check_http():
             bad = await client.call_tool("watch_v6", {"symbol": "XAUUSD", **a, "a_sl": 2631, "a_entry": 2633})
             assert bad.is_error and "the SL must be beyond the zone" in bad.content[0].text, bad.content[0].text
             text = (await client.call_tool("watch_v6", {"symbol": "xauusd", **a, **b})).content[0].text
-            assert text.startswith("XAUUSD: 2 scenario(s) watched until ") and \
-                "- A LONG zone 2630.00-2640.00: waiting; HYR TANI on an M1 close above 2647.50" in text and \
-                "- B SHORT zone 2660.00-2668.00: waiting; HYR TANI on an M1 close below 2654.50" in text and \
-                "IFVG close beyond 2645.00 required" in text, text
+            assert text.startswith("XAUUSD: 2 legacy_v0 scenario(s) watched until ") and \
+                "- A LONG zone 2630.00-2640.00: waiting; legacy_v0 NON-EXECUTABLE" in text and \
+                "- B SHORT zone 2660.00-2668.00: waiting; legacy_v0 NON-EXECUTABLE" in text and \
+                "HYR TANI" not in text, text
             status = (await client.call_tool("get_v6_status", {})).content[0].text
-            assert "A LONG zone 2630.00-2640.00" in status, status
+            assert "A LONG zone 2630.00-2640.00" in status and "MULTISNIPER07 v6.0 Zero Float Engine" in status, status
+            schema_txt = (await client.call_tool("get_v6_contract_schema", {})).content[0].text
+            schema_obj = json.loads(schema_txt)
+            assert len(schema_obj["models"]) == 22 and len(schema_obj["conflicts"]) == 14, schema_obj.keys()
             old_confirmation_flag = os.environ.get("CONFIRMATION_SYSTEM_ENABLED")
             os.environ["CONFIRMATION_SYSTEM_ENABLED"] = "false"
             main.confirmation.config.settings.cache_clear()
@@ -592,7 +597,7 @@ async def check_http():
                     os.environ["CONFIRMATION_SYSTEM_ENABLED"] = old_confirmation_flag
                 main.confirmation.config.settings.cache_clear()
             text = (await client.call_tool("clear_v6", {"symbol": "XAUUSD"})).content[0].text
-            assert text == "XAUUSD: v6 scenarios cleared." and not main.state["v6"]["watches"], text
+            assert text == "XAUUSD: v6 scenarios cleared (zf_v6=0)." and not main.state["v6"]["watches"], text
             # V13 Zero Float: the analysis' levels, fired at the first touch of the zone (Bid 2650.12)
             zf = {"symbol": "xauusd", "side": "SHORT", "kurthi_extreme": 2667, "entry_zone_low": 2660,
                   "entry_zone_high": 2665, "sl": 2672, "tp1": 2640, "tp2": 2630, "tp3": 0, "invalidation": 2667,
@@ -611,6 +616,7 @@ async def check_http():
             assert text == "XAUUSD: 1 V13 setup(s) cleared." and not main.state["v13"]["setups"], text
             main.state["v13"]["outbox"].clear()
             os.environ["CONFIRMATION_SYSTEM_ENABLED"] = "true"
+            os.environ["CONFIRMATION_ALLOW_LEGACY_V6"] = "true"
             main.confirmation.config.settings.cache_clear()
             try:
                 await client.call_tool("watch_v6", {"symbol": "xauusd", **a})
@@ -623,6 +629,7 @@ async def check_http():
                 assert any(r["state"] == "WAITING_FOR_ZONE_TOUCH" for r in main.state["confirm"]["records"].values())
             finally:
                 os.environ.pop("CONFIRMATION_SYSTEM_ENABLED", None)
+                os.environ.pop("CONFIRMATION_ALLOW_LEGACY_V6", None)
                 main.confirmation.config.settings.cache_clear()
                 main.state["v6"]["watches"].clear()
                 main.state["confirm"]["records"].clear()

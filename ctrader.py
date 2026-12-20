@@ -59,11 +59,40 @@ class CTrader:
         self.need_refresh = False
         self.symbols = {}                 # NAME -> symbolId
         self.digits = {}                  # symbolId -> price digits
+        self.symbol_specs = {}            # symbolId -> {digits, pip_position, tick_size, min_volume, step_volume}
         self.prices = {}                  # symbolId -> {"bid": float, "ask": float}
+        self.tick_meta = {}               # symbolId -> {bid, ask, timestamp_ms, received_ms, sequence}
         self.live_bars = {}               # (symbolId, tf) -> the candle still forming, from spot events
         self.subscribed = set()
         self.hist_lock = asyncio.Lock()
         self.last_hist = 0.0
+        self.connected_at_ms = None
+        self.last_event_ms = None
+        self._tick_seq = 0
+        self._spot_listeners = []         # sync callbacks receiving tick_meta dicts (read-only)
+
+    def add_spot_listener(self, fn):
+        """Register a read-only callback invoked on each SPOT_EVENT tick update."""
+        if fn not in self._spot_listeners:
+            self._spot_listeners.append(fn)
+
+    def remove_spot_listener(self, fn):
+        if fn in self._spot_listeners:
+            self._spot_listeners.remove(fn)
+
+    def latest_tick_meta(self, name):
+        """Return latest tick metadata dict (bid, ask, timestamp_ms, received_ms, sequence) for symbol."""
+        sid = self.symbols.get(name.strip().upper().replace("/", ""))
+        if sid is None:
+            return None
+        return self.tick_meta.get(sid)
+
+    def symbol_spec(self, name):
+        """Return broker precision spec dict for symbol, or None if not yet fetched."""
+        sid = self.symbols.get(name.strip().upper().replace("/", ""))
+        if sid is None:
+            return None
+        return self.symbol_specs.get(sid)
 
     async def run(self):
         """Keep one authorised connection alive forever (reconnects with backoff)."""
@@ -90,6 +119,7 @@ class CTrader:
             try:
                 await self._login()
                 self.error = None
+                self.connected_at_ms = int(time.time() * 1000)
                 self.ready.set()
                 log.info("cTrader ready: %s account %s", "live" if self.live else "demo",
                          self.account.get("traderLogin"))
@@ -97,6 +127,7 @@ class CTrader:
                 self.error = "connection closed"
             finally:
                 self.ready.clear()
+                self.connected_at_ms = None
                 beat.cancel()
                 reader.cancel()
 
@@ -113,10 +144,30 @@ class CTrader:
                         fut.set_result(payload)
                 elif kind == SPOT_EVENT:
                     sid = int(payload["symbolId"])
+                    now_ms = int(time.time() * 1000)
+                    self.last_event_ms = now_ms
                     price = self.prices.setdefault(sid, {})
                     for side in ("bid", "ask"):
                         if side in payload:
                             price[side] = int(payload[side]) / 1e5
+                    raw_ts = payload.get("timestamp")
+                    ts_ms = int(raw_ts) if raw_ts is not None else None
+                    if "bid" in price and "ask" in price:
+                        self._tick_seq += 1
+                        meta = {
+                            "symbolId": sid,
+                            "bid": f"{int(payload['bid']) / 1e5:.5f}" if "bid" in payload else f"{price['bid']:.5f}",
+                            "ask": f"{int(payload['ask']) / 1e5:.5f}" if "ask" in payload else f"{price['ask']:.5f}",
+                            "timestamp_ms": ts_ms,
+                            "received_ms": now_ms,
+                            "sequence": self._tick_seq,
+                        }
+                        self.tick_meta[sid] = meta
+                        for listener in list(self._spot_listeners):
+                            try:
+                                listener(meta)
+                            except Exception:
+                                log.exception("spot listener error")
                     for bar in payload.get("trendbar", []):  # live candles: no close yet, the caller uses the bid
                         tf = PERIOD_OF.get(str(bar.get("period")))
                         if tf and "utcTimestampInMinutes" in bar:
@@ -209,7 +260,21 @@ class CTrader:
             raise CTraderError("SYMBOL_NOT_FOUND", f"{name} is not a symbol on this cTrader account")
         if sid not in self.digits:
             res = await self.request(SYMBOL_BY_ID, {"symbolId": [sid]})
-            self.digits[sid] = int(res["symbol"][0]["digits"])
+            sym_info = res["symbol"][0]
+            digits = int(sym_info["digits"])
+            self.digits[sid] = digits
+            pip_pos = sym_info.get("pipPosition")
+            tick_size = sym_info.get("tickSize")
+            min_vol = sym_info.get("minVolume")
+            step_vol = sym_info.get("stepVolume")
+            self.symbol_specs[sid] = {
+                "symbol": name.strip().upper().replace("/", ""),
+                "digits": digits,
+                "pip_position": int(pip_pos) if pip_pos is not None else max(0, digits - 1 if digits >= 3 else digits),
+                "tick_size": str(tick_size) if tick_size is not None else f"{10 ** -digits:.{digits}f}",
+                "min_volume": str(int(min_vol) / 100) if min_vol is not None else "0.01",
+                "step_volume": str(int(step_vol) / 100) if step_vol is not None else "0.01",
+            }
         if sid not in self.subscribed:
             self.subscribed.add(sid)
             try:

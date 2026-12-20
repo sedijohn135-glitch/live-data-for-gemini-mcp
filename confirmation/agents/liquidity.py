@@ -72,10 +72,10 @@ def run(ctx):
     required_ok = False
     if required is not None:
         # Exact price means a wick through the named level, then a later closed M1 candle reclaiming it.
-        # Mirror the conditions for SELL; never infer a short-side sweep from lows below a negative transformed price.
-        target = float(required)
+        # orchestrator.py flips SELL candles by -1, so multiply the target by g.s to compare in flipped BUY space.
+        target = g.s * float(required)
         start = since(m1, t["visitStart"])
-        required_ok = required_sweep_confirmed(m1, start, target, "BUY" if g.s > 0 else "SELL")
+        required_ok = required_sweep_confirmed(m1, start, target, "BUY")
     found = pools(m1, m5, g, cut)
     pool_facts = [{"price": g.px(lv), "tf": tf, "members": n} for lv, tf, n in found]
     i0, k0 = since(m1, cut), since(m1, t["visitStart"])

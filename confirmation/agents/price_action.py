@@ -54,7 +54,8 @@ def run(ctx):
         start1 = since(m1, t["visitStart"])
         start5 = since(m5, t["visitStart"] // (5 * MIN) * (5 * MIN))
         closes = [b[4] for b in m1[start1:]] + [b[4] for b in m5[start5:]]
-        ifvg_confirmed = any((c > float(required_ifvg) if g.s > 0 else c < float(required_ifvg)) for c in closes)
+        # orchestrator.py flips SELL candles by -1, so compare in flipped BUY space via g.s * target.
+        ifvg_confirmed = any(c > g.s * float(required_ifvg) for c in closes)
     k0, j0 = since(m1, t["visitStart"]), since(m5, t["visitStart"] // (5 * MIN) * (5 * MIN))
     post, post5 = range(k0, len(m1)), range(j0, len(m5))
     if not post:

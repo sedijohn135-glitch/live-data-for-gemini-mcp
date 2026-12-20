@@ -41,6 +41,14 @@ import v6
 import telegram_commands
 from core import aggregate, bucket, ny_ms, server_time
 from ctrader import PERIOD_MIN, CTrader, CTraderError
+from zf_v6.config import load_config as zf_load_config
+from zf_v6.conflicts import conflict_report as zf_conflict_report
+from zf_v6.contract import export_json_schema as zf_export_schema
+from zf_v6.db import ZFDatabase
+from zf_v6.decimal_utils import SymbolSpec, default_symbol_spec
+from zf_v6.engine import ZeroFloatEngine
+from zf_v6.market_feed import Bar as ZFBar, Tick as ZFTick
+from zf_v6.models import list_model_registry as zf_model_registry
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)  # one "Terminating session" line per request
@@ -1221,22 +1229,123 @@ async def v6_step(now):
     await v6.step(state, now, quote, history, v6_trend, confirmation.muted(telegram), save)
 
 
+_ZF_RUNTIME = {"db": None, "engine": None, "queue": None, "pending_symbols": set()}
+
+
+def _get_zf():
+    if _ZF_RUNTIME["engine"] is None:
+        cfg = zf_load_config(DATA)
+        db = ZFDatabase(cfg.db_path)
+        _ZF_RUNTIME["db"] = db
+        _ZF_RUNTIME["engine"] = ZeroFloatEngine(db, cfg)
+    return _ZF_RUNTIME["db"], _ZF_RUNTIME["engine"]
+
+
+def _zf_symbol_spec(symbol: str, digits: int) -> SymbolSpec:
+    raw_spec = ct.symbol_spec(symbol)
+    if raw_spec:
+        return SymbolSpec.from_digits(
+            symbol,
+            int(raw_spec["digits"]),
+            pip_position=int(raw_spec["pip_position"]),
+            tick_size=raw_spec["tick_size"],
+        )
+    return default_symbol_spec(symbol, digits)
+
+
+def _on_spot_event(meta: dict) -> None:
+    """Read-only cTrader SPOT_EVENT listener: wakes the Zero Float engine on tick arrival."""
+    q = _ZF_RUNTIME.get("queue")
+    if q is None:
+        return
+    sid = meta.get("symbolId")
+    sym = next((name for name, s in ct.symbols.items() if s == sid), None)
+    if sym and sym not in _ZF_RUNTIME["pending_symbols"]:
+        _ZF_RUNTIME["pending_symbols"].add(sym)
+        try:
+            q.put_nowait(sym)
+        except asyncio.QueueFull:
+            _ZF_RUNTIME["pending_symbols"].discard(sym)
+
+
+async def _zf_evaluate_symbol(symbol: str, now: int) -> None:
+    db, engine = _get_zf()
+    active = db.list_setups(symbol=symbol, active_only=True)
+    if not active:
+        return
+    digits, bid, ask = await quote(symbol)
+    meta = ct.latest_tick_meta(symbol)
+    tick = None
+    if meta and meta.get("bid") and meta.get("ask"):
+        tick = ZFTick.from_raw(symbol, meta["bid"], meta["ask"], meta.get("timestamp_ms"), meta["received_ms"], meta.get("sequence", 0))
+    elif bid and ask:
+        tick = ZFTick.from_raw(symbol, bid, ask, None, now, 0)
+    # Fetch closed Bid candles across required timeframes; forming bars are explicitly excluded by close_ms <= now
+    m1_raw = await history(symbol, "M1", 120, bid, now)
+    m5_raw = await history(symbol, "M5", 100, bid, now)
+    m15_raw = await history(symbol, "M15", 64, bid, now)
+    h1_raw = await history(symbol, "H1", 96, bid, now)
+    bars_by_tf = {
+        "M1": [ZFBar.from_tuple("M1", b, now) for b in m1_raw],
+        "M5": [ZFBar.from_tuple("M5", b, now) for b in m5_raw],
+        "M15": [ZFBar.from_tuple("M15", b, now) for b in m15_raw],
+        "H1": [ZFBar.from_tuple("H1", b, now) for b in h1_raw],
+        "H4": [ZFBar.from_tuple("H4", b, now) for b in aggregate(h1_raw, "H4")],
+    }
+    for row in active:
+        out = engine.evaluate_setup(
+            row["setup_id"], row["setup_version"],
+            tick=tick, raw_bars_by_tf=bars_by_tf,
+            connected=ct.ready.is_set(), now_ms=now, persist=True,
+        )
+        if out.should_emit_signal and out.telegram_text and out.signal_record:
+            if await telegram(out.telegram_text):
+                db.mark_signal_delivered(out.signal_record["dedup_key"], now_ms())
+
+
+async def zf_v6_event_loop():
+    """Event-driven Zero Float evaluation loop: reacts immediately to cTrader SPOT_EVENT ticks."""
+    q: asyncio.Queue = asyncio.Queue(maxsize=256)
+    _ZF_RUNTIME["queue"] = q
+    ct.add_spot_listener(_on_spot_event)
+    try:
+        while True:
+            try:
+                symbol = await asyncio.wait_for(q.get(), timeout=15.0)
+                _ZF_RUNTIME["pending_symbols"].discard(symbol)
+                if ct.ready.is_set():
+                    await _zf_evaluate_symbol(symbol, now_ms())
+            except TimeoutError:
+                if ct.ready.is_set():
+                    db, _ = _get_zf()
+                    for sym in {r["symbol"] for r in db.list_setups(active_only=True)}:
+                        try:
+                            await _zf_evaluate_symbol(sym, now_ms())
+                        except Exception as e:
+                            log.warning("zf_v6 periodic check %s: %s", sym, e)
+            except Exception as e:
+                log.warning("zf_v6 event error: %s", e)
+    finally:
+        ct.remove_spot_listener(_on_spot_event)
+        _ZF_RUNTIME["queue"] = None
+
+
 V6_SIDE = Literal["LONG", "SHORT", ""]
 
 
 async def _run_watch_v6(
     symbol: RAW_SYMBOL,
-    a_side: Annotated[V6_SIDE, Field(description="Scenario A (the side the thesis favours): LONG or SHORT")],
-    a_zone_low: Annotated[float, Field(gt=0, description="Scenario A zone (Zona Reale) low, Bid")],
-    a_zone_high: Annotated[float, Field(gt=0, description="Scenario A zone high, Bid")],
-    a_entry: Annotated[float, Field(gt=0, description="Scenario A projected entry")],
-    a_sl: Annotated[float, Field(gt=0, description="Scenario A SL, beyond the zone")],
-    a_tp1: Annotated[float, Field(gt=0, description="Scenario A TP1")],
-    a_tp2: Annotated[float, Field(ge=0, description="Scenario A TP2; 0 = none")] = 0.0,
-    a_tp3: Annotated[float, Field(ge=0, description="Scenario A TP3; 0 = none")] = 0.0,
-    a_invalidation: Annotated[float, Field(ge=0, description="Scenario A invalidation; 0 = the SL")] = 0.0,
-    a_name: Annotated[str, Field(max_length=80, description="Scenario A name")] = "",
-    b_side: Annotated[V6_SIDE, Field(description="Scenario B (the other side); '' when it has no valid zone")] = "",
+    a_side: Annotated[V6_SIDE, Field(description="Legacy Scenario A side (optional when execution_json is provided)")] = "",
+    a_zone_low: Annotated[float, Field(ge=0, description="Legacy Scenario A zone (Zona Reale) low, Bid")] = 0.0,
+    a_zone_high: Annotated[float, Field(ge=0, description="Legacy Scenario A zone high, Bid")] = 0.0,
+    a_entry: Annotated[float, Field(ge=0, description="Legacy Scenario A projected entry")] = 0.0,
+    a_sl: Annotated[float, Field(ge=0, description="Legacy Scenario A SL, beyond the zone")] = 0.0,
+    a_tp1: Annotated[float, Field(ge=0, description="Legacy Scenario A TP1")] = 0.0,
+    a_tp2: Annotated[float, Field(ge=0, description="Legacy Scenario A TP2; 0 = none")] = 0.0,
+    a_tp3: Annotated[float, Field(ge=0, description="Legacy Scenario A TP3; 0 = none")] = 0.0,
+    a_invalidation: Annotated[float, Field(ge=0, description="Legacy Scenario A invalidation; 0 = the SL")] = 0.0,
+    a_name: Annotated[str, Field(max_length=80, description="Legacy Scenario A display label (never parsed)")] = "",
+    b_side: Annotated[V6_SIDE, Field(description="Legacy Scenario B side; '' when none")] = "",
     b_zone_low: Annotated[float, Field(ge=0)] = 0.0,
     b_zone_high: Annotated[float, Field(ge=0)] = 0.0,
     b_entry: Annotated[float, Field(ge=0)] = 0.0,
@@ -1246,29 +1355,43 @@ async def _run_watch_v6(
     b_tp3: Annotated[float, Field(ge=0)] = 0.0,
     b_invalidation: Annotated[float, Field(ge=0)] = 0.0,
     b_name: Annotated[str, Field(max_length=80)] = "",
-    a_not_before: Annotated[str, Field(max_length=40, description="Optional earliest valid entry time, ISO-8601 with NY UTC offset, e.g. 2026-12-17T07:00:00-05:00")]= "",
+    a_not_before: Annotated[str, Field(max_length=40, description="Optional earliest valid entry time, ISO-8601 with NY UTC offset")]= "",
     a_not_after: Annotated[str, Field(max_length=40, description="Optional latest valid entry time, ISO-8601 with NY UTC offset")]= "",
-    a_require_mss: Annotated[bool, Field(description="Require closed M1/M5 MSS plus a displacement candle before ENTER NOW")]= False,
-    a_required_sweep: Annotated[float, Field(ge=0, description="Optional exact liquidity level that must be swept and reclaimed after zone touch; 0 disables")]= 0.0,
-    a_required_ifvg_level: Annotated[float, Field(ge=0, description="Optional exact IFVG boundary that must be body-closed beyond after zone touch; 0 disables")]= 0.0,
+    a_require_mss: Annotated[bool, Field(description="Legacy flag (use execution_json for v6.0 Zero Float)")]= False,
+    a_required_sweep: Annotated[float, Field(ge=0, description="Legacy flag (use execution_json for v6.0 Zero Float)")]= 0.0,
+    a_required_ifvg_level: Annotated[float, Field(ge=0, description="Legacy flag (use execution_json for v6.0 Zero Float)")]= 0.0,
     b_not_before: Annotated[str, Field(max_length=40, description="Optional earliest valid entry time, ISO-8601 with NY UTC offset")]= "",
     b_not_after: Annotated[str, Field(max_length=40, description="Optional latest valid entry time, ISO-8601 with NY UTC offset")]= "",
-    b_require_mss: Annotated[bool, Field(description="Require closed M1/M5 MSS plus a displacement candle before ENTER NOW")]= False,
-    b_required_sweep: Annotated[float, Field(ge=0, description="Optional exact liquidity level that must be swept and reclaimed after zone touch; 0 disables")]= 0.0,
-    b_required_ifvg_level: Annotated[float, Field(ge=0, description="Optional exact IFVG boundary that must be body-closed beyond after zone touch; 0 disables")]= 0.0,
+    b_require_mss: Annotated[bool, Field(description="Legacy flag (use execution_json for v6.0 Zero Float)")]= False,
+    b_required_sweep: Annotated[float, Field(ge=0, description="Legacy flag (use execution_json for v6.0 Zero Float)")]= 0.0,
+    b_required_ifvg_level: Annotated[float, Field(ge=0, description="Legacy flag (use execution_json for v6.0 Zero Float)")]= 0.0,
+    execution_json: Annotated[str, Field(description="Structured MULTISNIPER07 v6.0 Zero Float Execution Contract JSON (call get_v6_contract_schema first). Required for executable REAL CONFIRMATION — ENTER NOW.")] = "",
 ) -> str:
-    """Only for MULTISNIPER07 v6.0 (master-v6), after a NO TRADE with its Scenario A and B (or a Zero Float entry as
-    Scenario A). Exact levels from the analysis, Bid prices; the server never changes them and never places orders.
-    It follows price and sends Telegram: ZONA U PREK at the first touch; HYR TANI when, after the touch, an M1 candle
-    closes 0.5R beyond the zone (R = entry - SL) within 3 h, before the SL / TP1, with the H4 trend on the trade's
-    side; explicit entry windows, required sweep/reclaim levels, MSS/displacement and IFVG close boundaries are
-    enforced when supplied; a notice when the momentum comes against the H4 trend; ANULUA when an M5 candle closes beyond the
-    invalidation; and a notice whenever a scenario ends without an entry. Replaces the symbol's scenarios; they wait
-    24 h for their touch."""
+    """MULTISNIPER07 v6.0 Zero Float Live Execution Engine registration (manual MT5 execution only; zero order code).
+
+    Pass `execution_json` conforming to `get_v6_contract_schema` for full Zero Float execution monitoring
+    (ILOS, Trap Cycle, 3/3 Collection, non-repainting MSS, Opposing FVG/IFVG, single real PDA, 22-model registry,
+    exact Decimal ASK/BID live RR, ADDITIONS 3 Rule 4 permanent invalidation).
+    Legacy payloads without `execution_json` are tracked as `legacy_v0` (non-executable) and NEVER emit
+    `HYR TANI` or `REAL CONFIRMATION — ENTER NOW` (fixed 0.5R and H4-only logic have been removed)."""
     name = await resolve_symbol(symbol)
     digits, bid, ask = await quote(name)
     if not (bid and ask):
         raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
+    now = now_ms()
+    if execution_json.strip():
+        db, engine = _get_zf()
+        spec = _zf_symbol_spec(name, digits)
+        contract = engine.register_contract(execution_json, spec, now)
+        ident = contract["identity"]
+        return (
+            f"{name}: Zero Float v6.0 contract registered — {ident['setup_id']} v{ident['setup_version']} "
+            f"({ident['side']}, model #{contract['execution_model']['primary_entry_model']}, "
+            f"mode={engine.config.mode}, live_enter_now={engine.config.live_enter_now_enabled}). "
+            "Evaluating event-driven ticks & finalized Bid candles (no order code)."
+        )
+    if not (a_side and a_zone_low > 0 and a_zone_high > 0 and a_entry > 0 and a_sl > 0 and a_tp1 > 0):
+        raise ValueError("Provide either `execution_json` (preferred v6.0 contract) or full legacy Scenario A levels.")
     raw_sc = [("A", dict(side=a_side, zone_low=a_zone_low, zone_high=a_zone_high, entry=a_entry, sl=a_sl,
                          tps=[a_tp1, a_tp2, a_tp3], invalidation=a_invalidation, name=a_name,
                          not_before=a_not_before, not_after=a_not_after, require_mss=a_require_mss,
@@ -1278,7 +1401,9 @@ async def _run_watch_v6(
                                  tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name,
                                  not_before=b_not_before, not_after=b_not_after, require_mss=b_require_mss,
                                  required_sweep=b_required_sweep, required_ifvg_level=b_required_ifvg_level)))
-    now = now_ms()
+    db, _ = _get_zf()
+    for slot, d in raw_sc:
+        db.record_legacy_watch(name, slot, d["side"], d, now)
     out = v6.register(state, name, digits, bid, raw_sc, now)
     out += confirmation.on_register(state, name, v6.ensure_state(state)["watches"][name], now)
     save()
@@ -1289,18 +1414,39 @@ async def _run_clear_v6(symbol: RAW_SYMBOL) -> str:
     """Only for MULTISNIPER07 v6.0: stop following the symbol's scenarios (after a TRADE, or a new analysis)."""
     name = await resolve_symbol(symbol)
     gone = v6.ensure_state(state)["watches"].pop(name, None)
+    db, _ = _get_zf()
+    zf_cleared = db.clear_symbol(name, now_ms())
     note = confirmation.on_clear(state, name, now_ms())
     save()
-    return (f"{name}: v6 scenarios cleared." if gone else f"{name}: no v6 scenarios were watched.") + note
+    return ((f"{name}: v6 scenarios cleared (zf_v6={zf_cleared})." if (gone or zf_cleared)
+             else f"{name}: no v6 scenarios were watched.") + note)
 
 
 async def _run_v6_status() -> str:
-    """Read-only: the MULTISNIPER07 v6.0 scenarios the server follows now, with their status (and, when the
-    multi-agent confirmation runs, each setup's state, decision and agent verdicts)."""
+    """Read-only: the MULTISNIPER07 v6.0 Zero Float & legacy_v0 scenarios currently tracked."""
+    _, engine = _get_zf()
+    zf_summary = engine.status_summary()
     box = v6.ensure_state(state)
-    out = "\n".join(v6.summary(s, w) for s, w in box["watches"].items()) or "No v6 scenarios watched."
+    legacy = "\n".join(v6.summary(s, w) for s, w in box["watches"].items()) or "No legacy_v0 scenarios watched."
     extra = confirmation.status_text(state)
-    return out + ("\n\n" + extra if extra else "")
+    return (
+        f"MULTISNIPER07 v6.0 Zero Float Engine (mode={zf_summary['mode']}, "
+        f"live_enter_now={zf_summary['live_enter_now_enabled']}, schema_v={zf_summary['db_schema_version']}):\n"
+        + json.dumps(zf_summary["setups"], ensure_ascii=False, indent=2)
+        + f"\n\nLegacy watches:\n{legacy}"
+        + ("\n\n" + extra if extra else "")
+    )
+
+
+async def _run_v6_contract_schema() -> str:
+    """Read-only: returns the canonical JSON Schema for `watch_v6(execution_json=...)`,
+    the 22-model entry registry (SUPPORTED / NEEDS_CLARIFICATION / UNSUPPORTED),
+    and the C01-C14 strategy conflict report (default fail-closed)."""
+    return json.dumps({
+        "schema": zf_export_schema(),
+        "models": zf_model_registry(),
+        "conflicts": zf_conflict_report(),
+    }, ensure_ascii=False, indent=2)
 
 
 async def _run_confirmation_status() -> str:
@@ -1337,6 +1483,7 @@ for _server in (raw, mcp):
     tool(_run_watch_v6, annotations=ALARM, on=_server, name="watch_v6")
     tool(_run_clear_v6, annotations=ALARM, on=_server, name="clear_v6")
     tool(_run_v6_status, annotations=READ, on=_server, name="get_v6_status")
+    tool(_run_v6_contract_schema, annotations=READ, on=_server, name="get_v6_contract_schema")
     tool(_run_confirmation_status, annotations=READ, on=_server, name="get_confirmation_status")
 
 
@@ -1549,6 +1696,8 @@ async def health(request):
         confirm_health["next_step"] = "call watch_v6 or watch_v13 to register a setup"
     else:
         confirm_health["next_step"] = "evaluating registered setups"
+    _, zf_engine = _get_zf()
+    zf_sum = zf_engine.status_summary()
     return JSONResponse({
         "status": "ok",
         "ctrader": "connected" if ct.ready.is_set() else "disconnected",
@@ -1556,6 +1705,16 @@ async def health(request):
         "v6_watches": len(v6.ensure_state(state)["watches"]),
         "v13_setups": len(old.ensure_state(state, "v13")["setups"]),
         "confirmation": confirm_health,
+        "zf_v6": {
+            "mode": zf_sum["mode"],
+            "live_enter_now_enabled": zf_sum["live_enter_now_enabled"],
+            "db_schema_version": zf_sum["db_schema_version"],
+            "active_setups": sum(
+                1 for s in zf_sum["setups"] if s["engine_status"] in ("WATCHING", "CONFIRMED_AWAITING_ENTRY")
+            ),
+            "connected_at_ms": getattr(ct, "connected_at_ms", None),
+            "last_event_ms": getattr(ct, "last_event_ms", None),
+        },
     })
 
 
@@ -1597,7 +1756,7 @@ async def main():
     # access_log off: every request line would print the secret URL into the logs
     port = int(env("PORT") or env("SERVER_PORT") or "8080")   # SERVER_PORT: the port a panel such as Wispbyte assigns
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, access_log=False))
-    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), telegram_check(), live.run(HYBRID),
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), zf_v6_event_loop(), telegram_check(), live.run(HYBRID),
                                               confirmation.run(CONFIRM), tunnel(port),
                                               telegram_commands.poll(state, lambda: env("TELEGRAM_BOT_TOKEN"),
                                                                      lambda: env("TELEGRAM_CHAT_ID"), save,

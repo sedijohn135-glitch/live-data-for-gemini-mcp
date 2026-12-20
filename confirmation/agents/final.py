@@ -283,6 +283,9 @@ def run(ctx):
     zt, inv, rk = r["zoneTouch"], r["invalidation"], r["riskReward"]
     score, conf = cons["confidenceAdjustedScore"], confidence(r, qc, cons)
     setup = ctx["setup"]
+    if setup.get("source") == "MASTER_V6" and setup.get("legacyContract") and not getattr(cfg, "allow_legacy_v6", False):
+        return decide(ctx, "CANCELLED", 0, conf,
+                      ["legacy_v0 watch_v6 setup lacks structured execution_json contract; cannot emit ENTER NOW"])
     if setup.get("notAfter") is not None and now > setup["notAfter"]:
         return decide(ctx, "EXPIRED", 0, conf, ["the setup's explicit entry time window ended"])
     if inv["invalidated"] and inv["confidence"] >= 80:

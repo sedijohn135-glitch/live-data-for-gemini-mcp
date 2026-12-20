@@ -31,6 +31,7 @@ class Config:
     min_resumption_vol: float = 1.5  # CONFIRMATION_MIN_RESUMPTION_VOL: the second leg's volume vs the M1 average
     cool_down_after: int = 2      # after this many lost ENTER NOWs today the next one needs a much stronger score (0: off)
     cool_down_score: int = 10     # the extra score the cool-down demands
+    allow_legacy_v6: bool = False # legacy v0 watch_v6 payloads NEVER emit ENTER NOW unless explicitly enabled for historical unit tests
     hold_ms: int = 60_000
     interval_ms: int = 1000
     max_age_min: int = 240
@@ -128,6 +129,7 @@ def settings():
                   min_resumption_vol=min(_float("CONFIRMATION_MIN_RESUMPTION_VOL", 1.5), 10.0),
                   cool_down_after=_int("CONFIRMATION_COOL_DOWN_AFTER", 2, 0, 10),
                   cool_down_score=_int("CONFIRMATION_COOL_DOWN_SCORE", 10, 0, 30),
+                  allow_legacy_v6=_bool("CONFIRMATION_ALLOW_LEGACY_V6", False),
                   hold_ms=_int("CONFIRMATION_HOLD_MS", 60_000, 2_000, 600_000),
                   max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
                   max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),

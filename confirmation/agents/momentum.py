@@ -19,7 +19,7 @@ setup.""",
             "efficiency >= 0.3) +20, AGAINST -25 (unless price broke out >= 1.5 ATR from the visit extreme and holds "
             "outside the zone with >= 50% of that move on low/normal volatility without expanding opposite bodies -> "
             "NEUTRAL pullback), CHOP (efficiency < 0.2) -15; bodies of the last 3 >= 1.5x the 10 before: +10 with / "
-            "-10 against; efficiency >= 0.5 with +5; the v6 +0.5R momentum trigger closed after the touch +10; "
+            "-10 against; efficiency >= 0.5 with +5; "
             "arrival by an impulsive full-body candle into the zone (momentum piercing) -15 while price is still in "
             "the zone. Volatility = ATR5 / baseline: LOW < 0.5 -10, HIGH >= 2 -10, EXTREME >= 3 or a candle >= 6x "
             "baseline: BLOCK against the setup, else CAUTION -20 (do not chase). PASS >= 75 (SUPPORT_ENTRY), CAUTION "
@@ -81,11 +81,7 @@ def run(ctx):
         score += 10 if with_ else -10
         (ev_for if with_ else ev_against).append(
             f"candle bodies expanding {'with' if with_ else 'against'} the setup")
-    if g.trigger is not None:
-        hit = next((b for b in post if b[4] >= g.trigger), None)
-        if hit:
-            score += 10
-            ev_for.append(f"v6 momentum trigger {fmt(g.px(g.trigger), d)} closed {hm(hit[0])} (+0.5R beyond the zone)")
+    # Fixed v6 +0.5R momentum trigger bonus removed (MULTISNIPER07 v6.0 Zero Float Engine).
     arrival = m1[k0]
     if not up(arrival) and body(arrival) >= 0.7 * rng(arrival) and rng(arrival) >= 2 * base and arrival[4] <= g.near \
             and m1[-1][4] <= g.near:  # answered once price closes back out of the zone
