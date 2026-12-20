@@ -4,6 +4,7 @@ profit given back, rejection before the TP, momentum stalled, back into the zone
 from core import displacement, swings
 
 from ..contract import MIN, NEVER, Spec, body, fmt, hm, report, rng, up, upper
+from .magnets import ahead
 
 SPEC = Spec(
     name="TradeHealthManagerAgent", key="manager",
@@ -21,7 +22,8 @@ with the proofs and a plain advice. You never close, modify or open a position: 
             "DANGER: STRUCTURE_BREAK (an M5 close below the last M5 swing low formed after the entry), "
             "DISPLACEMENT_AGAINST (one of the last 3 M5: opposite, body >= 60%, range >= 2 ATR10), PROFIT_FADING (best "
             ">= +1R, now <= 25% of it), ZONE_LOST (an M5 close through the zone's far edge). CAUTION: PROFIT_GIVEBACK "
-            "(best >= +0.8R, now <= 50% of it), REJECTED_BEFORE_TP (the best high within 0.25R of the next TP, its "
+            "(best >= +0.8R, now <= 50% of it), AT_MAGNET (best >= +0.4R and the price at an M5 gap / block / swing "
+            "within 0.35R: where the turn starts), REJECTED_BEFORE_TP (the best high within 0.25R of the next TP, its "
             "M5 wick against >= 50%, 2 lower M5 closes since), MOMENTUM_STALLED (9+ M5 without a new best), "
             "BACK_IN_ZONE (best >= +0.5R, an M5 close back inside the zone). Health = DANGER (a DANGER signal "
             "before TP1: the trade can still turn negative) / CAUTION (any other signal; after TP1 the SL is at "
@@ -93,6 +95,12 @@ def run(ctx):
                                             f"since {px(top[2])}"))
         elif len(post) - k - 1 <= 2:
             ok.append(f"new {'high' if s > 0 else 'low'} {px(top[2])} in the last 3 M5")
+    # The magnet: the M5 level that stopped the last move. A profit taken here is not given back by the turn under it.
+    if best_r >= 0.4:
+        m = ahead(g, m5, now_px, risk, 0.05)
+        if m and m[2] <= 0.35:
+            sig.append(("AT_MAGNET", f"the price is at the M5 {m[1]} {px(m[0])} ({m[2]:.2f}R ahead): the level that "
+                                     "stopped the last move - the turn starts here"))
     if len(post) >= 4 and sum(b[4] > b[1] for b in post[-4:]) >= 3:
         ok.append("3 of the last 4 M5 closed with the trade")
     # DANGER only while the trade can still lose: after TP1 the SL is at break-even, a warning is a CAUTION
@@ -102,6 +110,9 @@ def run(ctx):
         advice = (f"consider closing with the profit or moving the SL to break-even ({px(e)})" if hit == 0 and
                   r_now > 0.3 else f"the setup is weakening; the SL stays {px(stop)}: hold to the SL or exit early, "
                   "your call" if hit == 0 else f"consider protecting the rest (SL {px(stop)} or close a part)")
+    elif health == "CAUTION" and "AT_MAGNET" in [f for f, _ in sig]:
+        advice = (f"take a part here and move the SL to break-even ({px(e)}): the profit at this level is what the "
+                  f"market gives back before the target (SL {px(stop)}, {tp_txt})")
     elif health == "CAUTION":
         advice = f"watch closely, do not add to the position; the plan stays SL {px(stop)}, {tp_txt}"
     else:

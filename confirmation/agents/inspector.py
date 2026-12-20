@@ -22,7 +22,9 @@ approve it and it is sent. You never decide the entry and you never write the me
             "notes; no report with a hard block (but intake) or a severe flag; at least CONFIRMATION_MIN_CORE_SUPPORTERS "
             "core agents support; the reaction is not chop (an impulse or a pullback); no major "
             "false-confirmation proof; no HTF obstacle closer than CONFIRMATION_MIN_OBSTACLE_R before TP1; the entry at the "
-            "live price still gives CONFIRMATION_MIN_LIVE_RR to the last TP; the institution's footprints weigh "
+            "the magnet map is shown when the hybrid profile runs (the way to the target, the level a pull-back "
+            "returns to, the entry mode); an entry at the live price still gives CONFIRMATION_MIN_LIVE_RR to the last "
+            "TP; the institution's footprints weigh "
             "CONFIRMATION_MIN_FOOTPRINTS; the live "
             "price "
             "beyond the SL, before TP1 and within 1R of the zone's near edge; closed M1 data under 3 min old. Any "
@@ -44,7 +46,13 @@ def run(ctx):
                 if not ok]
     if dec == "ENTER NOW":
         g, bid, ask, age = geo(st), ctx["bid"], ctx["ask"], ctx["dataAgeMs"]
-        defects += [f"the message lacks '{x.strip()}'" for x in LINES if x not in msg]
+        # The hybrid profile (the magnet map) must also show the map and the way the entry was taken.
+        hybrid = getattr(cfg, "profile", "zone") == "hybrid"
+        lines = LINES + (("🧲 ", "↩️ Rikthimi normal te:") if hybrid else ())
+        defects += [f"the message lacks '{x.strip()}'" for x in lines if x not in msg]
+        if hybrid and (fin.get("entryMode") not in ("A", "B") or f"Hyrje {fin['entryMode']}" not in msg):
+            defects.append("the hybrid entry mode is not on the message (A: a free way in, B: the pull-back "
+                           "consumed and the second leg closed)")
         if not (fin["finalScore"] > 0 and fin["mainReasons"] and fin["riskNotes"]):
             defects.append("ENTER NOW without a score, reasons and risk notes")
         blocks = [k for k, x in r.items() if x["hardBlock"] and k != "intake"]

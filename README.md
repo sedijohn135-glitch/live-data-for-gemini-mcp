@@ -183,7 +183,7 @@ mos përdor një webhook ose një proces tjetër polling për të njëjtin bot n
 injorohen kur funksioni niset për herë të parë; pas kësaj ruhet offset-i. Botit i duhen `TELEGRAM_BOT_TOKEN` dhe
 `TELEGRAM_CHAT_ID` dhe lidhje dalëse me Telegram. Eksportet ndahen vetëm me chat-in e autorizuar.
 
-## Multi-Agent Confirmation (31 agjentë) mbi skenarët v6 dhe setup-et V13
+## Multi-Agent Confirmation (32 agjentë) mbi skenarët v6 dhe setup-et V13
 `confirmation/` shton një konfirmim të dedikuar te cilësia mbi skenarët e `watch_v6` (`master-v6`) dhe setup-et e
 `watch_v13` (`v13-zero-float-sniper`). **Nuk është bot trading-u:**
 nuk hap, nuk ndryshon dhe nuk mbyll urdhra ose pozicione, nuk përdor MT5 / cTrader për execution (paketa nuk ka fare
@@ -195,7 +195,7 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   - Zone Touch dhe Matematikani (Candle Mathematician) masin çdo qiri, refuzim, engulf, RR, TP dhe mbyllje: vetëm numra.
   - 10 punëtorët bazë e të jashtëm (një proces secili): Price Action, Market Structure, Liquidity, Momentum, Risk & RR,
     Invalidation, Session (ora), News (kalendari USD), Spread dhe Feed (freskia e të dhënave).
-  - Bordi i 7 specialistëve: Candlestick Patterns (rreth 40 modele, strong / medium / weak), HTF (pse aty duhet të
+  - Bordi i 9 specialistëve: Candlestick Patterns (rreth 40 modele, strong / medium / weak), HTF (pse aty duhet të
     reagojë çmimi: FVG / block H1-H4, niveli i ditës së kaluar, swing H4), LTF (M15 / M5 / M1), Volatility,
     Manipulation Detector (stop hunt, kurth likuiditeti, stop run, inducement), False Confirmation, Historiani
     (sa larg dhe sa shpejt shkuan kthesat e ngjashme në historinë live M5 / H1 të simbolit) dhe **Institution
@@ -203,7 +203,10 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
     mbrojtur 3+ herë, retest i cekët i mbajtur, kompresim, failed auction — dhe kundër: distribution, displacement
     kundër). Kur feed-i ka **tick volume** (cTrader e jep gjithmonë), lexon edhe volumin: absorption kërkon bandë me
     volum jo të qetë, displacement mbi 2× volumin mesatar = pjesëmarrje reale, push me 0.7× = pa njeri pas, volum
-    ekstrem + wick kundër = climax i refuzuar. Pa volum në feed e thotë hapur (`volumeAvailable: false`), nuk e shpik.
+    ekstrem + wick kundër = climax i refuzuar. Pa volum në feed e thotë hapur (`volumeAvailable: false`), nuk e shpik).
+    Dhe **Magnets** (harta e magneteve: FVG-të e pambyllura M1 / M5 / H1, blloqet e pambyllura, swing-et M1 / M5, skajet
+    e zonës — ndarë në *përpara* drejt targetit, ku ngec lëvizja, dhe *pas* çmimit, ku kthehet rikthimi normal; plus
+    matja e push-it të fundit: sa përqind të tij u kthye, a mbajti, a u mbyll këmba e dytë me volum).
   - Agent Quality Controller (mbikëqyrësi) dhe Consensus (pesha: PA 22, Structure 20, Liquidity 20, Momentum 13,
     Risk 15, Session/News/Spread/Feed 5, Zone Touch 5).
   - Final Decision (përgjegjësi i punës, që i bashkon të gjitha) dhe Telegram Reporter.
@@ -284,6 +287,8 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   5. `Mos hyr mbi X` (BUY) / `Mos hyr nën X` (SELL) — kufiri i chase-it 0.25R: po e kaloi, kjo hyrje ka ikur;
   6. `🐋 Shenjat e institucionit` — gjurmët që u gjetën, një për një (absorption, displacement, imbalance, stop run,
      nivel i mbrojtur…), me peshën totale;
+  6b. `🧲` harta e magneteve — magnetet përpara targetit dhe `↩️ Rikthimi normal te` (niveli ku pritet rikthimi, që nuk
+     është dështim), plus `⚡ Hyrje A` / `🔁 Hyrje B` dhe `🎯` targeti i profilit `hybrid`;
   7. `Kontroll para se të hysh` — udhëzimi i MT5, anulimi për spread/lajm, dhe **kur vdes ky konfirmim** (SL, INVALIDATED,
      ose ❌ KONFIRMIMI DOLI I RREMË brenda 30 min);
   8. pastaj setup-i, score-i, `Why confirmed` ✅, agjentët, matjet, rreziqet ⚠️ dhe `Final status: REAL CONFIRMATION —
@@ -292,13 +297,19 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
 - **Pas vendimit agjentët nuk ndalen (mesazhet shqip):**
   - **Pas ENTER NOW** ndjekin trade-in deri në 7 ditë: 📈 gjysma e rrugës drejt TP-së, ✅ TP1 (mbyll 1/2, SL në BE),
     🏆 TP2, 🛑 SL, ⚖️ BE. Trade Health Manager paralajmëron me prova: 🔴 RREZIK (strukturë e thyer, displacement
-    kundër, fitimi po zhduket, M5 brenda / përtej zonës, para TP1) dhe ⚠️ KUJDES, 💚 kur trade-i shërohet. Në 30
-    minutat e para First 30 Min kontrollon nëse konfirmimi ishte i rremë (❌).
+    kundër, fitimi po zhduket, M5 brenda / përtej zonës, para TP1) dhe ⚠️ KUJDES, 💚 kur trade-i shërohet. Kur fitimi
+    arrin magnetin M5 që e ndaloi lëvizjen e shkuar (`AT_MAGNET`), këshilla është të marrësh një pjesë aty dhe SL në BE —
+    pikërisht aty fitimi i vogël humbiste më parë. Në 30 minutat e para First 30 Min kontrollon nëse konfirmimi ishte i
+    rremë (❌).
   - **Pas SL-së ose zonës së thyer** Stop Hunt (`hunter`) ndjek 60 min. Me rikthim të provuar (mbyllje M5 përsëri
     përtej nivelit + 2 prova të tjera) vjen ⚡ STOP HUNT I KAPUR dhe një setup i ri (`-SH`) që agjentët e gjykojnë nga
     zero. Pa prova vjen ⛔ KY SETUP NUK IA VLEN MË TË NDIQET.
   - **Pas MISSED MOVE** zona ndiqet për një rikthim (setup `-RT`).
   - **Pas AVOID / EXPIRED pa hyrje** ndjekin 24 orë dhe të thonë 📊 çfarë erdhi e para, TP1 apo SL.
+  - **Drawdown-i real, me numra (MAE / MFE):** çdo trade i ndjekur ruhet me sa R shkoi kundër hyrjes (MAE) dhe sa R
+    arriti më së miri (MFE); në mbyllje mesazhi shton `📉 Ky trade: MAE … MFE …`, dhe raporti mujor rreshtin
+    `📉 Drawdown pas hyrjes: … mesatarisht (p90 …), MFE …`, të ndarë për **Hyrje A** dhe **Hyrje B**. Kështu pas 20–30
+    rastesh e shih me numra nëse A/B ia vlen.
   - **Rroga e agjentëve dhe llogaritari:** Accountant shënon çdo përgjigje të tregut te llogaria e secilit agjent dhe
     mban librat ditorë e mujorë me orën e Tiranës (`Europe/Tirane`). `get_v6_status` / `get_v13_status` e tregojnë.
   - **Tabela e rezultateve (për testin e një muaji):** `get_v6_status`, `get_v13_status` dhe `/health` tregojnë:
@@ -311,6 +322,21 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   heshtin, sepse HYR TANI me një rregull të vetëm do ta anashkalonte vendimin e agjentëve (setup-et dhe trade-t e V13
   që ekzistonin para se t'i marrë fabrika vazhdojnë të njoftojnë normalisht). Me `simulation`, sistemi analizon njësoj,
   por mesazhet e tij shkojnë vetëm në log dhe v6 / V13 vazhdojnë si më parë.
+
+  **Profili `hybrid` — dy mënyra hyrjeje (opsional, `CONFIRMATION_PROFILE=hybrid`).** Problemi që e lindi: çmimi
+  shkonte pak në favor pas ENTER NOW, kthehej te origjina (swing M1, demand M5, FVG) dhe fitimi ikte; ose çmimi ikte
+  direkt në TP dhe hyrja humbte. Prandaj harta e magneteve e ndan rrugën:
+  - **Hyrje A (rruga e lirë):** asnjë magnet M5+ midis çmimit dhe TP1 → ENTER NOW menjëherë, si më parë. Mesazhi:
+    `🧲 Rruga deri TP1 …: e lirë` + `⚡ Hyrje A`.
+  - **Hyrje B (ka magnete):** boti pret që **rikthimi të konsumohet** (të paktën `CONFIRMATION_MIN_RETEST_PCT` e push-it
+    të fundit — default 60% — dhe të mbajë: asnjë mbyllje M5 përtej zonës, pa low përtej SL-së) dhe pastaj **këmba e
+    dytë** të mbyllë përtej rikthimit me volum ≥ `CONFIRMATION_MIN_RESUMPTION_VOL` (default 1.5× mesatarja M1). Vetëm
+    atëherë ENTER NOW: `🔁 Hyrje B`. Pra drawdown-in e ha boti me durim, jo pozicioni yt.
+  - **Target TP2** në këtë profil (TP1 merret me një pjesë), `CONFIRMATION_MIN_LIVE_RR` default 1.0 dhe
+    `CONFIRMATION_MIN_FOOTPRINTS` default 1 — vetëm brenda `hybrid`; një vlerë e shkruar nga ti gjithmonë fiton.
+  - Profili `zone` (parazgjedhja) **nuk ndryshon asnjë sjellje**: po ato porta, po ai mesazh. Kthimi prapa: variabla.
+  - `CONFIRMATION_PROFILE=hybrid` i konfirmimit nuk lidhet me `hybrid.enabled` të botit të vjetër snajper në
+    `config.yaml`: ky është vetëm emri i profilit të agjentëve.
 
   | Variabla | Parazgjedhja | Kuptimi |
   |---|---|---|
@@ -326,8 +352,11 @@ ose `V13`) dhe, vetëm nëse vendos vetë, hyn manualisht në MT5 Mobile.
   | `CONFIRMATION_MIN_OBSTACLE_R` | `0.6` | obstakulli më i afërt HTF para TP1 duhet të jetë të paktën kaq larg (0 = fikur) |
   | `CONFIRMATION_MIN_HIST_EDGE` | `0.05` | avantazhi minimal i Historianit mbi random walk (0 = fikur) |
   | `CONFIRMATION_MIN_ANALOGS` | `30` | kthesa të vendosura që duhen që Historiani të mund të vërë veto (8–1000) |
-  | `CONFIRMATION_MIN_LIVE_RR` | `1.5` | RR i mbetur nga çmimi i tanishëm deri te TP-ja e fundit (0 = fikur) |
-  | `CONFIRMATION_MIN_FOOTPRINTS` | `2` | pesha minimale e gjurmëve të institucionit (major 2, minor 1, kundër −2; 0 = fikur) |
+  | `CONFIRMATION_MIN_LIVE_RR` | `1.5` (`1.0` në `hybrid`) | RR i mbetur nga çmimi i tanishëm deri te TP-ja e fundit (0 = fikur) |
+  | `CONFIRMATION_MIN_FOOTPRINTS` | `2` (`1` në `hybrid`) | pesha minimale e gjurmëve të institucionit (major 2, minor 1, kundër −2; 0 = fikur) |
+  | `CONFIRMATION_PROFILE` | `zone` | `zone` = boti si është · `hybrid` = harta e magneteve, hyrje A / B, target TP2 |
+  | `CONFIRMATION_MIN_RETEST_PCT` | `0.6` | sa e push-it të fundit duhet të kthehet që rikthimi të quhet i konsumuar (0–1) |
+  | `CONFIRMATION_MIN_RESUMPTION_VOL` | `1.5` | volumi i këmbës së dytë kundrejt mesatares M1 (vetëm `hybrid`) |
   | `CONFIRMATION_COOL_DOWN_AFTER` | `2` | pas kaq ENTER NOW të humbur sot kërkohet score +10 dhe konflikt LOW (0 = fikur) |
   | `CONFIRMATION_COOL_DOWN_SCORE` | `10` | pikët shtesë që kërkon roja ditore (0–30) |
   | `CONFIRMATION_LIVE_ACCEPTANCE` | `true` | `false` çaktivizon vetëm portën e pranimit live |

@@ -52,7 +52,12 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "(patterns, HTF, LTF, volatility, manipulation, false confirmation, historian) not against: fewer than 3 "
             "of them opposing with data, or no more opposing than supporting; the gates must hold on 2+ "
             "evaluations, live acceptance and a new closed M1 when enabled, with a configurable hold (default 60 s); "
-            "the Final Inspector approves the product (else WAIT with its defects); once per setup. "
+            "the Final Inspector approves the product (else WAIT with its defects); once per setup. In the hybrid "
+            "profile (CONFIRMATION_PROFILE=hybrid) the magnet map decides the way in: a free way to the target (no M5+ "
+            "level in it) enters at once (entry A); with magnets in the way the pull-back must be consumed (a share of "
+            "the push given back, CONFIRMATION_MIN_RETEST_PCT) and held (no M5 close through the zone), and the second "
+            "leg must close beyond the pull-back on >= CONFIRMATION_MIN_RESUMPTION_VOL of the average M1 volume (entry "
+            "B) - the return to the origin is eaten by the wait, not by the position. "
             "The board's best proofs join the reasons and its warnings the risk notes. Otherwise: a temporary block "
             "(news, "
             "spread, stale data, volatility) or poor data -> WAIT; another block -> AVOID; core agents still "
@@ -64,6 +69,7 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "agentSummary": "{agent: text}", "manualActionText": "str", "telegramPriority": "HIGH | MEDIUM | LOW",
             "shouldNotifyTelegram": "bool (set by the dedup rules)", "gatesPassed": "bool", "failedGates": "[str]",
             "failedKeys": "[str]: the failed gates' keys (GATE_KEYS)",
+            "entryMode": "A (a free way in) | B (the pull-back consumed and resumed) | -",
             "board": "{agent: SUPPORT | AGAINST | NEUTRAL}: every agent's stance, for the ledger"},
     recommendations=("SUPPORT_ENTRY", "WAIT", "AVOID", "INVALIDATE"),
 )
@@ -99,8 +105,8 @@ def confidence(r, qc, cons):
 
 
 GATE_KEYS = ("quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
-             "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "institution", "riskReward",
-             "liveRR",
+             "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "institution", "magnets",
+             "resumption", "riskReward", "liveRR",
              "falseProof", "htfObstacle", "histEdge", "coreSupporters", "conflict", "confidence", "majorRisks",
              "adverseHTF", "h4Trend", "score", "weakEvidence", "board", "coolDown", "alreadySent")
 
@@ -176,6 +182,16 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, 
         reaction_ok = not away or pullback
     inst = r.get("institution") or {}
     inst_w = inst.get("weight") if isinstance(inst.get("weight"), (int, float)) else 0
+    # The magnet map (CONFIRMATION_PROFILE=hybrid): a free way in enters at once; a way with magnets must first eat its
+    # own pull-back - the return to the origin that used to take the profit back after ENTER NOW.
+    hybrid = getattr(cfg, "profile", "zone") == "hybrid"
+    mg = r.get("magnets") or {}
+    mg_f = mg.get("facts") or {}
+    mg_count = int(mg_f.get("forward") or 0)
+    free_way = bool(mg.get("freePath"))
+    way_ok = (not hybrid) or free_way or (bool(mg.get("consumed")) and bool(mg.get("held")))
+    vol_ok = mg.get("resumptionVol") is None or mg.get("resumptionVol") >= cfg.min_resumption_vol
+    resume_ok = (not hybrid) or free_way or (bool(mg.get("resumed")) and vol_ok)
     inst_ok = cfg.min_footprints <= 0 or inst_w >= cfg.min_footprints  # the institution leaves footprints or it is not here
     live_last = (rk.get("rrEstimate") or {}).get("last")
     live_rr = cfg.min_live_rr <= 0 or live_last is None or live_last >= cfg.min_live_rr  # market entry, not the plan
@@ -209,6 +225,11 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, 
                   + "; ".join(inst.get("footprints") or ())
                   + ("" if inst.get("footprints") else "nothing shows the institution is here - this is retail noise, "
                                                        "not a confirmation")),
+        (way_ok, f"{mg_count} magnet(s) stand between this price and the target (nearest "
+                 f"{fmt(mg.get('nearestForwardR'), 2)}R) and the pull-back is not consumed yet: "
+                 + (mg.get("pullback") or "wait for the pull-back to be eaten before the entry")),
+        (resume_ok, "the pull-back is consumed and holds, but the second leg has not closed yet: "
+                    + (mg.get("pullback") or "wait for the M1 close beyond the pull-back on volume")),
         (rk["status"] == "PASS", f"risk/RR not acceptable ({rk['summary']})"),
         (live_rr, f"an entry at this price gives only {fmt((rk.get('rrEstimate') or {}).get('last'), 2)}R to "
                   f"TP{len(st.get('takeProfits') or ())} (need {cfg.min_live_rr:g}R): the move already ran - do not "
@@ -325,6 +346,8 @@ def decide(ctx, decision, score, conf, reasons, passed=False, failed=(), keys=()
     r, st, g, cons = ctx["reports"], ctx["setup"], ctx["geo"], ctx["consensus"]
     d, rk = st["digits"], r["riskReward"]
     status, rec, priority = LOOK[decision]
+    mg = r.get("magnets") or {}
+    mode = "A" if mg.get("freePath") else "B" if mg.get("resumed") else "-"
     notes = []
     if decision == "ENTER NOW":
         word = "Ask" if g.s > 0 else "Bid"
@@ -354,7 +377,8 @@ def decide(ctx, decision, score, conf, reasons, passed=False, failed=(), keys=()
                   else score, finalConfidence=conf, mainReasons=list(reasons), riskNotes=notes,
                   agentSummary={k: f"{x['status']} {x['score']} — {x['summary']}" for k, x in r.items()},
                   manualActionText=action, telegramPriority=priority, shouldNotifyTelegram=False, gatesPassed=passed,
-                  failedGates=list(failed), failedKeys=list(keys), board={k: stance(x) for k, x in r.items()})
+                  failedGates=list(failed), failedKeys=list(keys), board={k: stance(x) for k, x in r.items()},
+                  entryMode=mode if decision == "ENTER NOW" else "-")
 
 
 def cancelled(setup, reason):
@@ -364,4 +388,4 @@ def cancelled(setup, reason):
                   recommendation="AVOID", finalDecision="CANCELLED", finalScore=0, finalConfidence=100,
                   mainReasons=[reason], riskNotes=["Do not enter this setup."], agentSummary={},
                   manualActionText="Do not enter: the setup was cancelled.", telegramPriority="LOW",
-                  shouldNotifyTelegram=False, gatesPassed=False, failedGates=[], failedKeys=[], board={})
+                  shouldNotifyTelegram=False, gatesPassed=False, failedGates=[], failedKeys=[], board={}, entryMode="-")

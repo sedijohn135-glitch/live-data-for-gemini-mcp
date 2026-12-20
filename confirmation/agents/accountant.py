@@ -24,7 +24,8 @@ time (Europe/Tirane). You never judge a setup before the market answers and you 
             "NOW sent. At the Tirana month change the closed month's report goes to the owner once.",
     output={"day": "YYYY-MM-DD (Europe/Tirane)", "month": "YYYY-MM (Europe/Tirane)",
             "today": "{entered, skipped, r, closed}", "thisMonth": "{entered, skipped, r, closed}",
-            "total": "{entered, skipped, r, closed}", "winRatePct": "int or null"},
+            "total": "{entered, skipped, r, closed}", "winRatePct": "int or null",
+            "excursion": "{n, mae, maeP90, mfe} or null"},
     recommendations=("NO_OPINION",),
 )
 
@@ -82,6 +83,50 @@ def daily_guard(box, now):
     return f"\n\n⚠️ ROJA DITORE: sot kanë humbur {lost} ENTER NOW. Kujdes me rrezikun; vendimi është yti."
 
 
+def excursion(box, mae, mfe, mode="-"):
+    """A closed trade's worst excursion against the entry (MAE) and best (MFE) in R, per entry mode (A: the free way,
+    B: the pull-back consumed) and overall. The books that answer the owner's question: how much drawdown an ENTER NOW
+    really took, and how much of it was given back before the target."""
+    store = box.setdefault("mm", {})
+    for k in {mode or "-", "all"}:
+        row = store.setdefault(k, {"n": 0, "mae": [], "mfe": []})
+        row["n"] += 1
+        row["mae"] = (row["mae"] + [round(min(0.0, float(mae)), 2)])[-200:]
+        row["mfe"] = (row["mfe"] + [round(max(0.0, float(mfe)), 2)])[-200:]
+
+
+def _pct(xs, q):
+    """The q-quantile of a small sample (nearest rank), 0.0 when empty."""
+    if not xs:
+        return 0.0
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, max(0, int(round(q * (len(xs) - 1)))))]
+
+
+def excursion_stats(box, key="all"):
+    """(n, mean MAE, p90 MAE, mean MFE) of one book, or None when no trade closed yet."""
+    row = (box.get("mm") or {}).get(key)
+    if not row or not row["n"]:
+        return None
+    mae, mfe = row["mae"], row["mfe"]
+    return row["n"], round(sum(mae) / len(mae), 2), round(_pct(mae, 0.1), 2), round(sum(mfe) / len(mfe), 2)
+
+
+def excursion_line(box):
+    """The owner's line for the monthly report: the drawdown an entry really took, per entry mode."""
+    total = excursion_stats(box)
+    if total is None:
+        return ""
+    n, mae, p90, mfe = total
+    out = f"📉 Drawdown pas hyrjes: {mae:+.2f}R mesatarisht (p90 {p90:+.2f}R), MFE {mfe:+.2f}R — {n} trade të mbyllura."
+    parts = []
+    for mode, name in (("A", "Hyrje A"), ("B", "Hyrje B")):
+        got = excursion_stats(box, mode)
+        if got:
+            parts.append(f"{name}: {got[1]:+.2f}R / {got[3]:+.2f}R ({got[0]})")
+    return out + (" " + " · ".join(parts) + "." if parts else "")
+
+
 def close_trade(box, r_val, now):
     """A followed trade closed: add its realised R to the all-time, daily and monthly books."""
     for sc in _books(box, now):
@@ -111,6 +156,9 @@ def month_report(box, month, money_per_r=0.0, costs=0.0, bench=(), now=None):
              + (f", {round(100 * won / (won + lost))}% fitore." if won + lost else "."),
              f"Pa hyrje: {missed} fitues të humbur, {avoided} humbës të shmangur.",
              f"Tregtime të mbyllura: {sc['closed']}, gjithsej {sc['r']:+.2f}R."]
+    line = excursion_line(box)
+    if line:
+        lines.append(line)
     if money_per_r:
         gross = sc["r"] * money_per_r
         lines.append(f"Paratë: {sc['r']:+.2f}R × {money_per_r:g} = {gross:+.2f}"
@@ -161,5 +209,7 @@ def run(ctx):
     wr = round(100 * won / (won + lost)) if won + lost else None
     summary = (f"{day} ({month} Tiranë): ENTER NOW {won}/{won + lost}"
                + (f" ({wr}%)" if wr is not None else "") + f", {total['r']:+.2f}R")
+    got = excursion_stats(box)
     return report(SPEC, "PASS", 100, 100, evidence_for=[summary], summary=summary, recommendation="NO_OPINION",
-                  day=day, month=month, today=today, thisMonth=this_month, total=total, winRatePct=wr)
+                  day=day, month=month, today=today, thisMonth=this_month, total=total, winRatePct=wr,
+                  excursion=None if got is None else {"n": got[0], "mae": got[1], "maeP90": got[2], "mfe": got[3]})
