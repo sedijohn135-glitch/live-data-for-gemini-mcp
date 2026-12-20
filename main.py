@@ -1387,6 +1387,10 @@ async def _zf_evaluate_symbol(
     ps: PostSignalMonitor = _ZF_RUNTIME["post_signal"]
     lat: LatencyTracker = _ZF_RUNTIME["latency"]
 
+    # PHASE 5D FIX: ALWAYS ingest the incoming tick into `latest_market_state` BEFORE the `active` early-return,
+    # so post-stage ticks (e.g. OUTSIDE right after EXECUTABLE_ALERTED) ALWAYS update dispatch revalidation state!
+    if tick is not None:
+        cache.ingest_tick(tick)
     active = db.list_setups(symbol=symbol, active_only=True)
     if not active:
         return
@@ -1412,8 +1416,8 @@ async def _zf_evaluate_symbol(
             )
         elif bid and ask:
             tick = ZFTick.from_raw(symbol, bid, ask, None, now, 0)
-    if tick is not None:
-        cache.ingest_tick(tick)
+        if tick is not None:
+            cache.ingest_tick(tick)
     if not cache.is_warmed(symbol) and tick is not None:
         await _zf_warm_symbol_cache(symbol, float(tick.bid), now)
 

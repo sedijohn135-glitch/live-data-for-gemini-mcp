@@ -285,7 +285,10 @@ class EventMarketCache:
 
     def ingest_tick(self, tick: Tick) -> None:
         sym = tick.symbol.upper()
-        self._latest_tick[sym] = tick
+        prev = self._latest_tick.get(sym)
+        # Never regress latest_market_state backwards to an older historical replay tick!
+        if prev is None or (tick.received_ms >= prev.received_ms):
+            self._latest_tick[sym] = tick
         if tick.bid > 0 and tick.ask >= tick.bid:
             self._spreads.setdefault(sym, deque(maxlen=self.spread_window)).append(float(tick.spread))
 
