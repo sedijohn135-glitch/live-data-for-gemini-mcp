@@ -60,6 +60,7 @@ def begin(box, rec, ev, snap, now):
                          "noteAt": 0, "flags": [], "warned": False, "legs": [], "fcDone": False,
                          "trade": {"side": st["direction"], "digits": st["digits"], "tps": list(st["takeProfits"]),
                                    "stop": st["stopLoss"], "hit": 0, "status": "open", "at": None, "best": px,
+                                   "mae": 0.0, "mfe": 0.0, "entryMode": ev["final"].get("entryMode") or "-",
                                    "entry": {"px": px, "t": now, "sl": st["stopLoss"]}}}
     elif mode == "hunt":
         rec["follow"] = {"mode": "hunt", "from": rec["touch"]["t"] if touched else st["timestamp"],
@@ -88,6 +89,11 @@ def trade(box, rec, snap, now):
         if b[0] <= tr["entry"]["t"] < b[0] + MIN:  # the entry minute: its best price may have come before the entry
             fb = (fb[0], fb[1], max(fb[4], tr["entry"]["px"] * s), fb[3], fb[4], fb[5])
         tr["best"] = max(tr["best"] * s, fb[2]) * s
+        risk = abs(tr["entry"]["px"] - tr["entry"]["sl"])
+        if risk > 0:  # the excursions in R: how far it went against the entry, and how far with it
+            first = b[0] == tr["entry"]["t"] // MIN * MIN  # the entry minute's low may predate the entry
+            tr["mae"] = min(tr.get("mae", 0.0), 0.0 if first else (fb[3] - tr["entry"]["px"] * s) / risk)
+            tr["mfe"] = max(tr.get("mfe", 0.0), (fb[2] - tr["entry"]["px"] * s) / risk)
         for e in trade_bar(tr, fb, s):
             acts.append(("send", trade_text(tr, e, title, stamp(tr["at"] or now))))
             if e in ("tp1", "sl"):
@@ -96,6 +102,10 @@ def trade(box, rec, snap, now):
             break
     if tr["status"] != "open":  # closed: SL, BE, the rest at TP1 (locked) or every TP (won)
         accountant.close_trade(box, result(tr), tr["at"] or now)
+        accountant.excursion(box, tr.get("mae", 0.0), tr.get("mfe", 0.0), tr.get("entryMode") or "-")
+        if acts:  # the owner's answer: what the entry really took, and what it gave back before the target
+            acts[-1] = ("send", acts[-1][1] + f"\n📉 Ky trade: MAE {tr.get('mae', 0.0):+.2f}R (kundër hyrjes), "
+                                              f"MFE {tr.get('mfe', 0.0):+.2f}R (më së miri).")
     if tr["status"] == "sl" and not st["setupId"].endswith(DERIVED):
         acts[-1] = ("send", acts[-1][1] + "\n👁 Agjentët ndjekin 60 min nëse ishte stop hunt: me prova nga tregu live "
                                           "vjen setup i ri, pa to vjen 'nuk ia vlen më të ndiqet'.")

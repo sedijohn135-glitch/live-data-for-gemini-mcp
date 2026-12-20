@@ -19,6 +19,7 @@ from confirmation.config import Config
 from confirmation.contract import CORE, DERIVED, MIN, NEVER, NY, geo, group, report, validate
 from confirmation.orchestrator import View
 from confirmation.simulate import DEMO, DEMO_CSV, load, replay
+from old import flip
 
 PKG = Path(__file__).parent / "confirmation"
 CFG = Config(enabled=True, mode="simulation", live_acceptance=False, require_new_m1=False, hold_ms=2000)
@@ -90,7 +91,7 @@ def entered(box, timeline):
 
 
 def check_specs():
-    assert len(ALL) == 31 == len(SPECS) == len({m.SPEC.name for m in ALL})
+    assert len(ALL) == 32 == len(SPECS) == len({m.SPEC.name for m in ALL})
     for m in ALL:
         s = m.SPEC
         assert s.name and s.role and len(s.prompt) > 150 and s.inputs and s.scoring and s.output, s.name
@@ -368,6 +369,178 @@ def check_institution():
     section = text.split("🐋 Shenjat e institucionit", 1)[1].split("\n\n", 1)[0]
     assert any(n in section for n in ("ABSORPTION", "DISPLACEMENT", "IMBALANCE", "STOP_RUN_RECLAIM",
                                       "DEFENDED_LEVEL")), section
+
+
+MAGNET_TOUCH = {"touched": True, "touchTime": None, "touchPrice": 2004.0, "visitStart": None, "touchCount": 1,
+                "touchQuality": "CLEAN_TOUCH"}
+
+
+def magnet_day(shallow=True, resume_vol=100.0, broke=False):
+    """Made-up M1 of a BUY whose zone 2000-2004 is touched at 15:00, then a 12-point push (2004 -> 2016), the pull-back
+    and the second leg: the shape the Magnets agent has to read (how deep the pull-back came, whether it held, whether
+    the second leg closed beyond it on volume)."""
+    t = DAY2(15, 0)
+    flat = [(2009.8, 2010.2, 2009.6, 2010.0)] * 40
+    visit = [(2010.0, 2010.2, 2003.4, 2004.0)]
+    push = [(2004 + 2 * i, 2006.2 + 2 * i, 2003.9 + 2 * i, 2006 + 2 * i) for i in range(6)]  # to 2016
+    if shallow:
+        back = [(2016.0, 2016.1, 2014.0, 2014.2), (2014.2, 2014.3, 2014.0, 2014.1)]  # 17% of the push: not consumed
+    elif broke:
+        back = [(2016.0, 2016.1, 2013.5, 2014.0), (2014.0, 2014.2, 2008.0, 1999.4)]  # through the far edge
+    else:
+        back = [(2016.0, 2016.1, 2013.5, 2014.0), (2014.0, 2014.2, 2010.0, 2010.4),
+                (2010.4, 2010.6, 2008.0, 2008.3)]  # 64%: consumed, held
+    last = [(2014.3, 2014.5, 2014.1, 2014.4)] if shallow else \
+        [(2008.3, 2014.7, 2008.1, 2014.5)]  # the second leg closes beyond the pull-back's last two highs
+    m1 = bars(t, flat + visit + push + back + last)
+    m1 = [(*b[:5], resume_vol if b is m1[-1] else 100.0) for b in m1]
+    return m1
+
+
+def magnet_ctx(m1, touched=True):
+    from dataclasses import replace as _replace
+    st = {**RAW, "symbol": "XAUUSD", "zoneLow": 2000, "zoneHigh": 2004, "entry": 2002, "stopLoss": 1992,
+          "invalidation": 1992, "takeProfits": [2025, 2045]}
+    now = m1[-1][0] + MIN
+    touch = dict(MAGNET_TOUCH, visitStart=m1[40][0], touchTime=m1[40][0], touched=touched)
+    ctx = {"setup": st, "geo": geo(st), "touch": touch, "now": now,
+           "m1": [flip(b, 1) for b in m1], "m5": [flip(b, 1) for b in group(m1, 5)],
+           "h1": [flip(b, 1) for b in group(m1, 60)], "cfg": _replace(CFG, profile="hybrid")}
+    return ctx, now
+
+
+def check_magnets():
+    """The magnet map: free way or a pull-back to consume, and the second leg with volume. The return to the origin is
+    read before the entry, not after it."""
+    from confirmation.agents import magnets
+    ctx, _ = magnet_ctx(magnet_day())
+    rep = magnets.run(View({**ctx, "touch": dict(MAGNET_TOUCH, touched=False, visitStart=None)}, magnets.SPEC.inputs))
+    assert rep["status"] == "NOT_APPLICABLE" and rep["freePath"] is False, rep  # before the touch: nothing to map
+
+    rep = magnets.run(View(ctx, magnets.SPEC.inputs))  # a shallow pull-back: not consumed
+    assert not rep["consumed"] and rep["held"] and not rep["resumed"], rep
+    assert "only 17% of the push" in rep["summary"], rep["summary"]
+    assert all(x["side"] == "forward" for x in rep["forward"]), rep["forward"]
+    assert all(x["side"] == "return" for x in rep["returnLevels"]), rep["returnLevels"]
+    assert all(x["r"] > 0 for x in rep["forward"]) and all(x["r"] > 0 for x in rep["returnLevels"]), rep["magnets"]
+
+    # The M5 level that stands in the way (the resistance a move stalls under) and the level a pull-back returns to.
+    m5 = bars(DAY2(14, 0), [(2004, 2006, 2003, 2005)] * 5 + [(2005, 2010, 2004, 2009), (2009, 2016, 2008, 2014),
+                                                            (2014, 2015, 2008, 2009), (2009, 2012, 2006, 2007)], 5 * MIN)
+    assert magnets.ahead(geo({**RAW, "symbol": "XAUUSD"}), m5, 2010.0, 10.0) == (2016, "swing high", 0.6)
+    assert magnets.ahead(geo({**RAW, "symbol": "XAUUSD"}), m5, 2017.0, 10.0) is None  # nothing above the price
+
+    deep = magnets.run(View(magnet_ctx(magnet_day(shallow=False))[0], magnets.SPEC.inputs))
+    assert deep["consumed"] and deep["held"], deep  # 64% given back and held: the pull-back is consumed
+    assert not deep["resumed"] and "second leg" in deep["summary"], deep["summary"]
+    assert deep["retestDepthPct"] >= 60 and deep["pullback"].count("%") == 1, deep
+
+    done = magnets.run(View(magnet_ctx(magnet_day(shallow=False, resume_vol=300.0))[0], magnets.SPEC.inputs))
+    assert done["resumed"] and done["resumptionVol"] >= 1.5 and done["recommendation"] == "SUPPORT_ENTRY", done
+    quiet = magnets.run(View(magnet_ctx(magnet_day(shallow=False, resume_vol=100.0))[0], magnets.SPEC.inputs))
+    assert not quiet["resumed"] and quiet["consumed"], quiet  # the close without volume is no second leg
+
+    bad = magnets.run(View(magnet_ctx(magnet_day(shallow=False, broke=True))[0], magnets.SPEC.inputs))
+    assert not bad["held"] and not bad["resumed"] and "lost the zone" in bad["summary"], bad
+
+    # A price above every M5 resistance has a free way in: entry A and no wait for a pull-back.
+    free = magnet_day(shallow=False, resume_vol=300.0)
+    free[-1] = (free[-1][0], 2016.4, 2018.4, 2016.2, 2018.0, free[-1][5])
+    rep = magnets.run(View(magnet_ctx(free)[0], magnets.SPEC.inputs))
+    assert rep["freePath"] and rep["status"] == "PASS", rep
+    assert "the way to the target is free" in rep["summary"], rep["summary"]
+
+
+def check_hybrid_gates():
+    """CONFIRMATION_PROFILE=hybrid: a free way enters at once (A); with magnets in the way the entry waits for the
+    consumed, held pull-back and the second leg with volume (B). The zone profile is untouched by both gates."""
+    from dataclasses import replace
+    from confirmation.agents import magnets
+
+    def stub(free, consumed, held, resumed, depth=None, vol=None):
+        def make(original, ctx):
+            g, st = ctx["geo"], ctx["setup"]
+            px = st["takeProfits"][0]
+            fwd = [] if free else [{"price": px, "kind": "FVG bearish", "tf": "M5", "strength": 2, "r": 0.8,
+                                    "side": "forward"}]
+            ret = [{"price": st["zoneLow"], "kind": "swing low", "tf": "M1", "strength": 1, "r": 0.3,
+                    "side": "return"}]
+            ok = free or (consumed and held and resumed)
+            return report(magnets.SPEC, "PASS" if ok else "CAUTION", 75 if ok else 55, 70,
+                          evidence_for=["the magnet map"], evidence_against=[],
+                          summary="the way is free" if free else "magnets in the way",
+                          recommendation="SUPPORT_ENTRY" if ok else "WAIT",
+                          magnets=fwd + ret, forward=fwd, returnLevels=ret, freePath=free,
+                          nearestForwardR=None if free else 0.8, targetR=2.3, consumed=consumed, held=held,
+                          resumed=resumed, retestDepthPct=depth, resumptionVol=vol, profile="hybrid",
+                          pullback="the pull-back", facts={"freePath": free, "forward": len(fwd)})
+        return make
+
+    data = textbook()
+    base = dict(enabled=True, mode="simulation", live_acceptance=False, require_new_m1=False, hold_ms=2000,
+                profile="hybrid", min_live_rr=1.0, min_footprints=1)
+    cfg = Config(**base)
+
+    def replay_with(stubber, cfg=cfg):
+        keys = []
+
+        def spy(original, ctx):
+            out = original(ctx)
+            keys.extend(out["failedKeys"])
+            return out
+
+        with patched(magnets, stubber), patched(final, spy):
+            box, timeline, _ = replay(data, [("A", BUY)], DAY2(14, 45), data[-1][0] + MIN, 10, True, 0.25, cfg=cfg)
+        return box, [x[3] for x in timeline], set(keys)
+
+    box, seen, _ = replay_with(stub(True, False, False, False))
+    text = "\n".join(t for _, t in box["outbox"] if t.startswith("🟢"))
+    assert seen.count("ENTER NOW") == 1 and "🧲 Rruga deri TP1" in text and "⚡ Hyrje A" in text, (seen, text)
+    assert "🎯 Profili hybrid: target TP2" in text, text  # the profile's target is named on the ticket
+
+    box, seen, keys = replay_with(stub(False, False, True, False))
+    assert "ENTER NOW" not in seen and "magnets" in keys, (seen, keys)  # in the way and not consumed: no entry
+
+    box, seen, keys = replay_with(stub(False, True, True, False))
+    assert "ENTER NOW" not in seen and "resumption" in keys, (seen, keys)  # consumed and held, no second leg yet
+
+    box, seen, _ = replay_with(stub(False, True, True, True, depth=72, vol=1.9))
+    text = "\n".join(t for _, t in box["outbox"] if t.startswith("🟢"))
+    assert seen.count("ENTER NOW") == 1 and "🔁 Hyrje B" in text and "↩️ Rikthimi normal te" in text, (seen, text)
+
+    # The zone profile never reads the two gates: the same moments pass or fail for the reasons they did before.
+    zone = replay(data, [("A", BUY)], DAY2(14, 45), data[-1][0] + MIN, 10, True, 0.25,
+                  cfg=replace(cfg, profile="zone", min_live_rr=1.5, min_footprints=2))[1]
+    assert [x[3] for x in zone].count("ENTER NOW") == 1, zone
+
+
+def check_excursion():
+    """MAE / MFE: what an entry really took against it and gave back, per entry mode, in the books and on the message."""
+    from confirmation.agents import accountant as acc
+    box = {}
+    for mae, mfe, mode in ((-0.1, 0.8, "A"), (-0.4, 1.2, "B"), (-0.2, 1.0, "B")):
+        acc.excursion(box, mae, mfe, mode)
+    assert acc.excursion_stats(box) == (3, -0.23, -0.4, 1.0), acc.excursion_stats(box)
+    assert acc.excursion_stats(box, "B") == (2, -0.3, -0.4, 1.1)
+    line = acc.excursion_line(box)
+    assert "Drawdown pas hyrjes" in line and "Hyrje A: -0.10R / +0.80R (1)" in line and "Hyrje B:" in line, line
+    assert acc.excursion_line({}) == "" and acc.excursion_stats({}) is None
+    assert "📉 Drawdown pas hyrjes" in acc.month_report(box, "2026-12")  # the owner's monthly line
+
+    # The followed trade records both excursions and prints them when it closes.
+    t = DAY2(15, 0)
+    box2 = {"records": {}, "outbox": [], "ledger": {}}
+    rec, _ = confirmation.register(box2, dict(RAW, setupId="X:E", timestamp=t - 60 * MIN), t - 60 * MIN, CFG)
+    tr = {"side": "BUY", "digits": 2, "tps": [2025, 2045], "stop": 1992, "hit": 0, "status": "open", "at": None,
+          "best": 2002.0, "mae": 0.0, "mfe": 0.0, "entryMode": "B", "entry": {"px": 2002.0, "t": t - MIN, "sl": 1992}}
+    rec["follow"] = {"mode": "trade", "until": t + after.FOLLOW, "seen": t - 2 * MIN, "m5": 0, "notes": 0, "noteAt": 0,
+                     "flags": [], "warned": False, "legs": [], "fcDone": True, "trade": tr}
+    m1 = bars(t, [(2002.0, 2002.4, 2000.4, 2000.6), (2000.6, 2010.0, 2000.5, 2009.5),
+                  (2009.5, 2046.0, 2009.4, 2045.5)])
+    acts = after.advance(box2, rec, {"m1": m1, "m5": [], "bid": 2045.5, "ask": 2045.7}, m1[-1][0] + MIN)
+    assert tr["status"] == "won" and tr["mae"] < 0 and tr["mfe"] > 4, tr
+    assert "📉 Ky trade: MAE" in acts[-1][1], acts[-1][1]
+    assert acc.excursion_stats(box2, "B")[0] == 1, box2.get("mm")
 
 
 def check_quality_rules():
@@ -852,7 +1025,8 @@ def check_config():
     keys = ("CONFIRMATION_SYSTEM_ENABLED", "CONFIRMATION_MODE", "CONFIRMATION_ENTER_SCORE", "CONFIRMATION_WAIT_SCORE",
             "CONFIRMATION_MIN_CONFIDENCE", "CONFIRMATION_MIN_CORE_SUPPORTERS", "CONFIRMATION_MAX_CONFLICT_LEVEL",
             "CONFIRMATION_AGENT_INTERVAL_MS", "CONFIRMATION_NO_CHOP_ENTRY", "CONFIRMATION_MIN_OBSTACLE_R",
-            "CONFIRMATION_MIN_LIVE_RR", "CONFIRMATION_MIN_FOOTPRINTS",
+            "CONFIRMATION_MIN_LIVE_RR", "CONFIRMATION_MIN_FOOTPRINTS", "CONFIRMATION_PROFILE",
+            "CONFIRMATION_MIN_RETEST_PCT", "CONFIRMATION_MIN_RESUMPTION_VOL",
             "CONFIRMATION_MIN_HIST_EDGE", "CONFIRMATION_COOL_DOWN_AFTER",
             "CONFIRMATION_MAX_SETUP_AGE_MINUTES")
     saved = {k: os.environ.pop(k, None) for k in keys}
@@ -880,6 +1054,37 @@ def check_config():
         logging.getLogger("confirmation").setLevel(logging.NOTSET)
 
 
+def check_profile():
+    """CONFIRMATION_PROFILE: zone is the bot as it is; hybrid adds the magnet map and relaxes the live RR and the
+    footprint weight on ITS defaults only - an explicit value always wins, an unknown profile falls back to zone."""
+    logging.getLogger("confirmation").setLevel(logging.ERROR)
+    keys = ("CONFIRMATION_PROFILE", "CONFIRMATION_MIN_LIVE_RR", "CONFIRMATION_MIN_FOOTPRINTS",
+            "CONFIRMATION_MIN_RETEST_PCT", "CONFIRMATION_MIN_RESUMPTION_VOL")
+    saved = {k: os.environ.pop(k, None) for k in keys}
+    try:
+        config.settings.cache_clear()
+        c = config.settings()
+        assert (c.profile, c.min_live_rr, c.min_footprints, c.min_retest_pct, c.min_resumption_vol) == \
+            ("zone", 1.5, 2, 0.6, 1.5), c
+        os.environ["CONFIRMATION_PROFILE"] = "hybrid"
+        config.settings.cache_clear()
+        c = config.settings()
+        assert (c.profile, c.min_live_rr, c.min_footprints) == ("hybrid", 1.0, 1), c  # TP2 with a smaller RR
+        os.environ.update(CONFIRMATION_MIN_LIVE_RR="2.5", CONFIRMATION_MIN_FOOTPRINTS="3",
+                          CONFIRMATION_MIN_RETEST_PCT="0.5", CONFIRMATION_MIN_RESUMPTION_VOL="2.0")
+        config.settings.cache_clear()
+        c = config.settings()
+        assert (c.min_live_rr, c.min_footprints, c.min_retest_pct, c.min_resumption_vol) == (2.5, 3, 0.5, 2.0), c
+        os.environ["CONFIRMATION_PROFILE"] = "lottery"
+        config.settings.cache_clear()
+        assert config.settings().profile == "zone"
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.update({k: v})
+        config.settings.cache_clear()
+        logging.getLogger("confirmation").setLevel(logging.NOTSET)
+
+
 def check_hooks():
     root, now, original, journal = {}, DAY4(15, 11), confirmation.settings, confirmation.JOURNAL
     logged = []
@@ -889,7 +1094,7 @@ def check_hooks():
         confirmation.settings = lambda: Config(enabled=True, mode="live")
         text = confirmation.on_register(root, "XAUUSD", root["v6"]["watches"]["XAUUSD"], now)
         box = root["confirm"]
-        assert "31 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
+        assert "32 agents" in text and "bot places no order" in text and "follow notice is queued" in text, text
         assert [r["state"] for r in box["records"].values()] == ["WAITING_FOR_ZONE_TOUCH"] * 2
         # Telegram hears at once that the agents follow the analysis, with the time it was sent
         assert len(box["outbox"]) == 1, box["outbox"]
@@ -1089,7 +1294,7 @@ def check_supervisor():
     supervisor.gate_costs(box, dict(rec, enterSent=True), True)  # an entry is not held back by a gate
     assert box["gates"] == {"score": [1, 1], "coreSupporters": [1, 1]}, box
     assert "score 1 fitues / 1 humbës" in accountant.month_report(box, "2026-12")
-    assert len(set(final.GATE_KEYS)) == 30
+    assert len(set(final.GATE_KEYS)) == 32
 
 
 def check_facts_and_manipulation():
@@ -1523,6 +1728,7 @@ def main():
     check_dedup()
     check_session()
     check_config()
+    check_profile()
     check_hooks()
     check_no_execution()
     check_real_day()
@@ -1531,6 +1737,9 @@ def main():
     check_real_confirmation()
     check_real_confirmation_vetoes()
     check_institution()
+    check_magnets()
+    check_hybrid_gates()
+    check_excursion()
     check_quality_rules()
     check_adverse_htf_veto()
     check_inspector()

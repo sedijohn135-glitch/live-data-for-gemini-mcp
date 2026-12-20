@@ -42,6 +42,36 @@ FOLLOW = {"trade": "👁 Pas hyrjes agjentët ndjekin trade-in live: TP / SL / B
           "outcome": "📊 Agjentët ndjekin 24 orë çfarë bën çmimi pas këtij vendimi (TP1 apo SL) dhe ta thonë."}
 
 
+def magnets_lines(mg, st, f, mode):
+    """The magnet map on the ticket, in Albanian: what stands in the way to the target, the level a normal pull-back
+    returns to, and which way the entry was taken (A: the free way, B: the pull-back consumed and resumed)."""
+    if not mg or mg.get("status") in (None, "NOT_APPLICABLE") or "forward" not in mg:
+        return []
+    tps = st.get("takeProfits") or []
+    tgt = f"TP1 {f(tps[0])}" if tps else "targetit"
+    lvl = lambda x: f"{f(x['price'])} ({x['kind']} {x['tf']}, {x['r']:.1f}R)"  # noqa: E731
+    if mg.get("freePath"):
+        out = [f"🧲 Rruga deri {tgt}: e lirë — asnjë magnet M5+ në mes"]
+    elif mg.get("forward"):
+        out = [f"🧲 Magnete përpara {tgt}: " + " · ".join(lvl(x) for x in mg["forward"][:3])]
+    else:
+        out = []
+    if mg.get("returnLevels"):
+        out.append("↩️ Rikthimi normal te: " + " · ".join(lvl(x) for x in mg["returnLevels"][:3])
+                   + " — një rikthim deri aty nuk është dështim")
+    if mg.get("profile") == "hybrid":  # the A / B label means something only where the map decides the entry
+        if len(tps) > 1:
+            out.append(f"🎯 Profili hybrid: target TP2 {f(tps[1])} — në TP1 {f(tps[0])} merr një pjesë")
+        if mode == "A":
+            out.append("⚡ Hyrje A: rruga e lirë — në market pa pritur rikthim")
+        elif mode == "B":
+            depth = mg.get("retestDepthPct")
+            vol = mg.get("resumptionVol")
+            out.append(f"🔁 Hyrje B: rikthimi u konsumua ({depth}% e push-it, mbajti) + M1 mbyllje përtej tij"
+                       + (f" me {vol:.1f}x volum" if vol else ""))
+    return [""] + out
+
+
 def run(ctx):
     st, fin, r, mem = ctx["setup"], ctx["final"], ctx["reports"], ctx["memory"]
     d, dec = st["digits"], fin["finalDecision"]
@@ -77,6 +107,7 @@ def run(ctx):
         if chase is not None:
             ticket.append(f"Mos hyr {'mbi' if st['direction'] == 'BUY' else 'nën'} {f(chase)} "
                           "(0.25R larg: kjo hyrje ka ikur)")
+        mag = magnets_lines(r.get("magnets") or {}, st, f, fin.get("entryMode") or "-")
         guards = [f"• MT5 Mobile: New order → {st['direction']} {st['symbol']} → Market Execution; volumin e vendos ti",
                   "• Anulo nëse spread-i është anormal ose ka lajm të fortë (shih Risks)",
                   f"• Ky konfirmim vdes: çmimi prek SL {f(st['stopLoss'])}, vjen INVALIDATED, ose brenda 30 min vjen "
@@ -84,7 +115,7 @@ def run(ctx):
         info = [f"Source: {src}", f"Pair: {st['symbol']}", f"Direction: {st['direction']}",
                 f"Setup ID: {st['setupId']}", *([f"Setup: {st['name']}"] if st.get("name") else []),
                 f"Zone: {f(st['zoneLow'])} – {f(st['zoneHigh'])}"]
-        body = [title, ""] + ticket + [""] + info + [f"Final score: {fin['finalScore']}/100 · "
+        body = [title, ""] + ticket + mag + [""] + info + [f"Final score: {fin['finalScore']}/100 · "
                                                     f"Final confidence: {fin['finalConfidence']}/100", "",
                                      "Why confirmed:"] + [f"✅ {x}" for x in reasons] \
             + ["", "🐋 Shenjat e institucionit (pesha " + f"{(r.get('institution') or {}).get('weight', 0)}):",

@@ -52,7 +52,7 @@ def build_data(rec, snap, cfg, now, staff=None, daily=0):
     st = rec["setup"]
     g = geo(st)
     cut, h1 = st["timestamp"] - CONTEXT, snap.get("h1") or []
-    return {"setup": st, "geo": g, "now": now, "bid": snap["bid"], "ask": snap["ask"], "spread": snap["spread"],
+    return {"setup": st, "geo": g, "now": now, "cfg": cfg, "bid": snap["bid"], "ask": snap["ask"], "spread": snap["spread"],
             "m1": [flip(b, g.s) for b in snap["m1"] if b[0] >= cut],
             "m5": [flip(b, g.s) for b in snap["m5"] if b[0] >= cut],
             "h1": [flip(b, g.s) for b in h1],  # HTF context: the whole H1 history, H4 / D1 closed candles from it
@@ -112,7 +112,6 @@ def evaluate(rec, snap, cfg, now, staff=None, daily=0):
     hold_reset = rec.get("gateSince") is not None and (last is None or now < last or now - last > max(15_000, 3 * cfg.interval_ms))
     data["memory"] = {"state": rec["state"], "gateSince": None if hold_reset else rec.get("gateSince"),
                       "gateBar": None if hold_reset else rec.get("gateBar"), "enterSent": rec.get("enterSent", False), "touchedBefore": rec.get("touch") is not None}
-    data["cfg"] = cfg
     data["final"] = call(final, data)
     data["message"] = msg = call(reporter, data)["text"]
     insp = data["inspection"] = call(inspector, data)  # the controller checks the finished product

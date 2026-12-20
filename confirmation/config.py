@@ -26,6 +26,9 @@ class Config:
     min_analogs: int = 30         # decided turns the Historian needs before its base rate can veto
     min_live_rr: float = 1.5      # an entry AT THIS PRICE still needs this RR to the last TP (0: off)
     min_footprints: int = 2       # the institutional weight the candles must show (a major counts 2, a minor 1; 0: off)
+    profile: str = "zone"         # CONFIRMATION_PROFILE: zone (the bot as it is) | hybrid (the magnet map, entry A / B)
+    min_retest_pct: float = 0.6   # CONFIRMATION_MIN_RETEST_PCT: share of the last push a pull-back must give back (0: off)
+    min_resumption_vol: float = 1.5  # CONFIRMATION_MIN_RESUMPTION_VOL: the second leg's volume vs the M1 average
     cool_down_after: int = 2      # after this many lost ENTER NOWs today the next one needs a much stronger score (0: off)
     cool_down_score: int = 10     # the extra score the cool-down demands
     hold_ms: int = 60_000
@@ -99,6 +102,11 @@ def settings():
     if wait >= enter:
         log.warning("CONFIRMATION_WAIT_SCORE %s >= ENTER %s: using %s", wait, enter, enter - 10)
         wait = enter - 10
+    profile = _get("CONFIRMATION_PROFILE").lower() or "zone"
+    if profile not in ("zone", "hybrid"):
+        log.warning("CONFIRMATION_PROFILE=%r unknown: using zone (the bot as it is)", profile)
+        profile = "zone"
+    hybrid = profile == "hybrid"  # the magnet map: entry A on a free way, entry B after the pull-back is consumed
     conflict = _get("CONFIRMATION_MAX_CONFLICT_LEVEL").upper() or "MEDIUM"
     if conflict not in ("LOW", "MEDIUM"):
         log.warning("CONFIRMATION_MAX_CONFLICT_LEVEL=%r: HIGH conflict never allows ENTER NOW, using MEDIUM", conflict)
@@ -113,8 +121,11 @@ def settings():
                   min_obstacle_r=min(_float("CONFIRMATION_MIN_OBSTACLE_R", 0.6), 5.0),
                   min_hist_edge=min(_float("CONFIRMATION_MIN_HIST_EDGE", 0.05), 0.5),
                   min_analogs=_int("CONFIRMATION_MIN_ANALOGS", 30, 8, 1000),
-                  min_live_rr=min(_float("CONFIRMATION_MIN_LIVE_RR", 1.5), 10.0),
-                  min_footprints=_int("CONFIRMATION_MIN_FOOTPRINTS", 2, 0, 10),
+                  min_live_rr=min(_float("CONFIRMATION_MIN_LIVE_RR", 1.0 if hybrid else 1.5), 10.0),
+                  min_footprints=_int("CONFIRMATION_MIN_FOOTPRINTS", 1 if hybrid else 2, 0, 10),
+                  profile=profile,
+                  min_retest_pct=min(_float("CONFIRMATION_MIN_RETEST_PCT", 0.6), 1.0),
+                  min_resumption_vol=min(_float("CONFIRMATION_MIN_RESUMPTION_VOL", 1.5), 10.0),
                   cool_down_after=_int("CONFIRMATION_COOL_DOWN_AFTER", 2, 0, 10),
                   cool_down_score=_int("CONFIRMATION_COOL_DOWN_SCORE", 10, 0, 30),
                   hold_ms=_int("CONFIRMATION_HOLD_MS", 60_000, 2_000, 600_000),
