@@ -667,6 +667,12 @@ class ZeroFloatEngine:
         )
         confirmation_complete = setup_valid and pre_confirm_ok and (conf_ts_ms is not None)
 
+        # Record the technical confirmation strictly when it first completes (mirrors the unified
+        # state machine's technical_confirmation_ts_ms): the intended evidence that this setup was
+        # ever CONFIRMED and may later become a genuine MISSED_ENTRY.
+        if confirmation_complete and state.get("technical_confirmation_ts_ms") is None:
+            state["technical_confirmation_ts_ms"] = conf_ts_ms
+
         live_conviction = _compute_live_conviction(
             ident["original_conviction"],
             col_res["grade"],
@@ -711,7 +717,13 @@ class ZeroFloatEngine:
             engine_status = "NEEDS_REANALYSIS"
             zf_status = "DENIED"
             row["needs_reanalysis_reason"] = ilos_res["reason"] if ilos_res["needs_reanalysis"] else pda_res["reason"]
-        elif model_res.get("missed_entry"):
+        elif model_res.get("missed_entry") and (
+                state.get("technical_confirmation_ts_ms") or state.get("confirmed_at_ms")
+                or state.get("alerted_dedup_key")):
+            # Same evidence contract as the unified ladder: only a genuinely CONFIRMED
+            # (technical_confirmation_ts_ms) or ELIGIBLE (confirmed_at_ms / alerted_dedup_key)
+            # opportunity can become MISSED_ENTRY. A fresh unconfirmed setup whose price merely
+            # sits beyond a future entry, chase limit or TP1 stays WATCHING for later evaluations.
             engine_status = "MISSED_ENTRY"
             zf_status = "DENIED"
         elif any(g["status"] == CONFLICT_UNRESOLVED for g in gates.values() if g["hard"]):

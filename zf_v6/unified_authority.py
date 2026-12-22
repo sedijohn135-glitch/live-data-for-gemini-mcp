@@ -630,7 +630,14 @@ class UnifiedV6Pipeline:
         elif ilos_res["needs_reanalysis"] or pda_res["needs_reanalysis"]:
             decision, eng_status, zf_st = "NEEDS_NEW_ANALYSIS", "NEEDS_REANALYSIS", "DENIED"
             row["needs_reanalysis_reason"] = ilos_res["reason"] if ilos_res["needs_reanalysis"] else pda_res["reason"]
-        elif model_res.get("missed_entry"):
+        elif (model_res.get("missed_entry")
+              and (state.get("technical_confirmation_ts_ms") or state.get("first_eligible_event_ts_ms"))):
+            # MISSED_ENTRY requires genuine state-machine evidence that the opportunity was once
+            # CONFIRMED (technical_confirmation_ts_ms) or ELIGIBLE (first_eligible_event_ts_ms).
+            # Price merely sitting beyond a future LONG/SHORT entry, the chase limit or TP1 while
+            # collection/ILOS/trap are pending or feed/news/session block execution is the normal
+            # pre-entry state: the setup must stay WATCHING for subsequent evaluations (every gate
+            # stays fail-closed and no ENTER NOW is fabricated).
             decision, eng_status, zf_st = "MISSED_ENTRY", "MISSED_ENTRY", "DENIED"
         elif any(g["status"] == CONFLICT_UNRESOLVED for g in gates.values() if g["hard"]):
             decision, eng_status, zf_st = "WAIT", "WATCHING", CONFLICT_UNRESOLVED
