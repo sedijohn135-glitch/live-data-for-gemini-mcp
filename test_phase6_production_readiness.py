@@ -347,10 +347,18 @@ async def test_3_entry_precision_batch_leakage_and_10500_ticks():
 
             seen_bars_at_eval = []
             orig_eval = main._zf_evaluate_symbol
-            async def _spy_eval(sym, now_ts, tick=None, allow_dispatch=True, partner_bars=None):
+            async def _spy_eval(
+                sym, now_ts, tick=None, allow_dispatch=True,
+                partner_bars=None, ingest_tick=True,
+            ):
                 cur_m1 = cache.bars_by_tf(sym, now_ts).get("M1") or []
                 seen_bars_at_eval.append((tick.event_id if tick else "BAR", cur_m1[-1].open_ms if cur_m1 else None))
-                return await orig_eval(sym, now_ts, tick=tick, allow_dispatch=allow_dispatch, partner_bars=partner_bars)
+                return await orig_eval(
+                    sym, now_ts, tick=tick,
+                    allow_dispatch=allow_dispatch,
+                    partner_bars=partner_bars,
+                    ingest_tick=ingest_tick,
+                )
             main._zf_evaluate_symbol = _spy_eval
             try:
                 await main._zf_process_event_batch(batch, T_ACTIVE + 2000)

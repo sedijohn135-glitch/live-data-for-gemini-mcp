@@ -1251,6 +1251,7 @@ _ZF_RUNTIME = {
     "post_signal": None,
     "latency": None,
     "wakeup": None,
+    "dispatch_wakeup": None,
     "last_cache_sync_ms": {},
     "init_error": None,
     "config": None,
@@ -1436,6 +1437,7 @@ async def _zf_evaluate_symbol(
     tick: ZFTick | None = None,
     *,
     allow_dispatch: bool = True,
+    ingest_tick: bool = True,
     partner_bars: dict[str, list[ZFBar]] | None = None,
 ) -> None:
     """Hot-path evaluation using strictly the warmed EventMarketCache (ZERO history() calls inside tick path!).
@@ -1453,13 +1455,12 @@ async def _zf_evaluate_symbol(
 
     # PHASE 5D FIX: ALWAYS ingest the incoming tick into `latest_market_state` BEFORE the `active` early-return,
     # so post-stage ticks (e.g. OUTSIDE right after EXECUTABLE_ALERTED) ALWAYS update dispatch revalidation state!
-    if tick is not None:
+    if tick is not None and ingest_tick:
         cache.ingest_tick(tick)
     active = db.list_setups(symbol=symbol, active_only=True)
     if not active:
         return
     if tick is None:
-        digits, bid, ask = await quote(symbol)
         meta = ct.latest_tick_meta(symbol)
         if meta and meta.get("bid") and meta.get("ask"):
             tick = ZFTick.from_raw(
@@ -1478,10 +1479,8 @@ async def _zf_evaluate_symbol(
                 local_ingress_sequence=int(meta.get("local_ingress_sequence") or meta.get("sequence") or 0),
                 broker_sequence=meta.get("broker_sequence"),
             )
-        elif bid and ask:
-            tick = ZFTick.from_raw(symbol, bid, ask, None, now, 0)
-        if tick is not None:
-            cache.ingest_tick(tick)
+            if ingest_tick:
+                cache.ingest_tick(tick)
     if not cache.is_warmed(symbol) and tick is not None:
         await _zf_warm_symbol_cache(symbol, float(tick.bid), now)
 
@@ -1536,7 +1535,7 @@ async def _zf_evaluate_symbol(
             )
 
     if allow_dispatch:
-        await _zf_dispatch_outbox(now)
+        _zf_notify_dispatch()
     t1 = _time.perf_counter() * 1000.0
     lat.record(
         broker_ts_ms=tick.timestamp_ms if tick else None,
@@ -1544,6 +1543,12 @@ async def _zf_evaluate_symbol(
         process_start_ms=t0,
         process_done_ms=t1,
     )
+
+
+def _zf_notify_dispatch() -> None:
+    wakeup = _ZF_RUNTIME.get("dispatch_wakeup")
+    if wakeup is not None:
+        wakeup.set()
 
 
 async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
@@ -1632,25 +1637,56 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
 
 
 async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
-    """Chronological batch replay with ZERO future-data leakage (Phase 6A fix!).
+    """Apply each event once in chronological order, then notify dispatch.
 
-    Each event updates `EventMarketCache` ONLY at its own chronological step in the replay loop:
-    - Earlier ticks inside a multi-event batch NEVER observe later bars or ticks from the same batch.
-    - `allow_dispatch=False` holds all candidate outbox rows until the entire batch has finished
-      replaying, so `_zf_dispatch_outbox()` still runs ONCE against the true latest post-batch state!
+    Transport/dispatch must never block the ordered market queue.
     """
     cache: EventMarketCache = _ZF_RUNTIME["cache"]
     for item in events:
         try:
             if item.kind == "TICK" and item.tick is not None:
                 cache.ingest_tick(item.tick)
-                await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, tick=item.tick, allow_dispatch=False)
+                await _zf_evaluate_symbol(
+                    item.symbol,
+                    item.receive_ts_ms,
+                    tick=item.tick,
+                    allow_dispatch=False,
+                    ingest_tick=False,
+                )
             elif item.kind == "BAR_CLOSE" and item.bar is not None:
                 cache.ingest_closed_bar(item.symbol, item.bar)
-                await _zf_evaluate_symbol(item.symbol, item.receive_ts_ms, allow_dispatch=False)
+                # Evaluate with the latest tick available at this replay step.
+                # Never fetch a newer external quote for a historical bar event.
+                await _zf_evaluate_symbol(
+                    item.symbol,
+                    item.receive_ts_ms,
+                    tick=cache.latest_tick(item.symbol),
+                    allow_dispatch=False,
+                    ingest_tick=False,
+                )
         except Exception as e:
             log.warning("zf_v6 event error %s: %s", item.symbol, e)
-    return await _zf_dispatch_outbox(now)
+    _zf_notify_dispatch()
+    return []
+
+
+async def zf_v6_dispatch_worker():
+    wakeup = asyncio.Event()
+    _ZF_RUNTIME["dispatch_wakeup"] = wakeup
+    try:
+        while True:
+            await wakeup.wait()
+            wakeup.clear()
+            if not ct.ready.is_set():
+                continue
+            try:
+                await _zf_dispatch_outbox(now_ms())
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("zf_v6 dispatch worker error")
+    finally:
+        _ZF_RUNTIME["dispatch_wakeup"] = None
 
 
 async def zf_v6_event_loop():
@@ -1668,6 +1704,7 @@ async def zf_v6_event_loop():
     ev = asyncio.Event()
     _ZF_RUNTIME["wakeup"] = ev
     q.bind_loop_event(ev)
+    _zf_notify_dispatch()
     ct.add_spot_listener(_on_spot_event)
     ct.add_bar_close_listener(_on_bar_close_event)
     was_connected = ct.ready.is_set()
@@ -2410,7 +2447,7 @@ async def main():
     # access_log off: every request line would print the secret URL into the logs
     port = int(env("PORT") or env("SERVER_PORT") or "8080")   # SERVER_PORT: the port a panel such as Wispbyte assigns
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, access_log=False))
-    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), zf_v6_event_loop(), telegram_check(), live.run(HYBRID),
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), zf_v6_event_loop(), zf_v6_dispatch_worker(), telegram_check(), live.run(HYBRID),
                                               confirmation.run(CONFIRM), tunnel(port),
                                               telegram_commands.poll(state, lambda: env("TELEGRAM_BOT_TOKEN"),
                                                                      lambda: env("TELEGRAM_CHAT_ID"), save,
