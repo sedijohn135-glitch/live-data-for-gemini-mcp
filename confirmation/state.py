@@ -175,10 +175,19 @@ def apply(box, rec, ev, now, cfg):
         rec["board"] = fin["board"]  # the stances the agents are paid on once the market answers
         rec["why"] = supervisor.snapshot(ev, rec)  # the Përgjegjësi's notes, for a post-mortem
     fin["shouldNotifyTelegram"] = notify(rec, fin, to, first_touch, now, cfg)
+    # Single authority (UNIFIED_PAPER/UNIFIED_LIVE): a correlated legacy record tracks a Unified
+    # contract — the Unified outbox is the sole ENTER NOW sender for it, so the legacy pipeline must
+    # send ZERO ENTER NOW messages (no second independent live signal). The agents' decision and the
+    # state machine run unchanged; only the notification + dispatched-alert bookkeeping are suppressed.
+    sole_unified = (to == "CONFIRMED_ENTRY" and getattr(cfg, "unified_single_authority", False)
+                    and (rec.get("shadowCorrelationId") or rec["setup"].get("shadowCorrelationId")))
+    if sole_unified:
+        fin["shouldNotifyTelegram"] = False
     if to == "CONFIRMED_ENTRY":
-        rec["enterSent"] = True
-        made(box, "enter", now)
-        ev["message"] += daily_guard(box, now)  # a risk note, never a block
+        if not sole_unified:
+            rec["enterSent"] = True
+            made(box, "enter", now)
+            ev["message"] += daily_guard(box, now)  # a risk note, never a block
     elif to in TERMINAL and to != "CANCELLED":
         made(box, "other", now)
     if fin["shouldNotifyTelegram"]:

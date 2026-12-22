@@ -204,6 +204,30 @@ async def telegram_reply(text):
     return await _telegram_send(text, archive=False)
 
 
+async def telegram_once(text):
+    """One delivery attempt for the Unified outbox (send_fn=telegram_once).
+
+    The OutboxDispatcher contract marks an ambiguous transport failure
+    AMBIGUOUS_MANUAL_CHECK and NEVER blind-retries, because a resend could
+    duplicate a delivered ENTER NOW. Transport errors therefore propagate to
+    the dispatcher instead of being retried or swallowed here.
+    """
+    token, chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
+    if not (token and chat):
+        log.warning("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing")
+        return False
+    body = json.dumps({"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True}).encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", body,
+                                 {"Content-Type": "application/json"})
+    await asyncio.to_thread(lambda: urllib.request.urlopen(req, timeout=20).close())
+    try:
+        if telegram_commands.archive_sent(state, text[:4000], now_ms()):
+            save()
+    except Exception:
+        log.exception("Could not archive delivered Telegram message")
+    return True
+
+
 def telegram_note():
     """The last line of a watch tool's answer when the server cannot send Telegram messages."""
     return "" if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") else \
@@ -1682,7 +1706,7 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
         )
 
     return await outbox.dispatch_pending(
-        send_fn=telegram,
+        send_fn=telegram_once,
         latest_tick_fn=cache.latest_tick,
         safety_ok_fn=_safety_ok,
         now_ms_fn=now_ms,

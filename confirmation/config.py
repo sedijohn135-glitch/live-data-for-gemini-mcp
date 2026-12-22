@@ -32,6 +32,7 @@ class Config:
     cool_down_after: int = 2      # after this many lost ENTER NOWs today the next one needs a much stronger score (0: off)
     cool_down_score: int = 10     # the extra score the cool-down demands
     allow_legacy_v6: bool = True  # True in LEGACY_COMPATIBILITY/UNIFIED_SHADOW to preserve PR #35 alerts; forced False in UNIFIED_PAPER/UNIFIED_LIVE
+    unified_single_authority: bool = False  # True in UNIFIED_PAPER/UNIFIED_LIVE: correlated legacy records send zero ENTER NOW (the Unified outbox is the sole sender)
     hold_ms: int = 60_000
     interval_ms: int = 1000
     max_age_min: int = 240
@@ -153,6 +154,7 @@ def settings():
                   cool_down_after=_int("CONFIRMATION_COOL_DOWN_AFTER", 2, 0, 10),
                   cool_down_score=_int("CONFIRMATION_COOL_DOWN_SCORE", 10, 0, 30),
                   allow_legacy_v6=allow_legacy_v6,
+                  unified_single_authority=op_mode in ("UNIFIED_PAPER", "UNIFIED_LIVE"),
                   hold_ms=_int("CONFIRMATION_HOLD_MS", 60_000, 2_000, 600_000),
                   max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
                   max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),

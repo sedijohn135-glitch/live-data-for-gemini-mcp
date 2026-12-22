@@ -52,6 +52,7 @@ jobs:
             test_main.py \
             test_zf_v6.py \
             test_unified_v6.py \
+            test_single_authority.py \
             test_phase5b.py \
             test_phase5c.py \
             test_phase5d_stress.py \
