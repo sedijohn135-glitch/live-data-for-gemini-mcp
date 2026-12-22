@@ -1690,7 +1690,8 @@ async def zf_v6_event_loop():
             # Refresh closed-bar cache off the hot path when >= 60s stale (fallback only; trendbar closes arrive immediately!)
             for sym in active_syms:
                 last_sync = _ZF_RUNTIME["last_cache_sync_ms"].get(sym, 0)
-                if now - last_sync >= 60_000:
+                needs_resync = q.resync_required(sym)
+                if needs_resync or now - last_sync >= 60_000:
                     try:
                         _, bid, _ = await quote(sym)
                         if bid:
@@ -2245,19 +2246,34 @@ def _build_v6_telegram_diagnostics() -> dict:
         q: OrderedEventQueue = _ZF_RUNTIME["queue"]
         lines = [
             "FEED DIAGNOSTICS (real cTrader runtime state):",
-            f"Connected: {ct.ready.is_set()} | epoch={ct.connection_epoch} | connected_at_ms={ct.connected_at_ms} | last_event_ms={ct.last_event_ms}",
+            f"Connected: {ct.ready.is_set()} | epoch={ct.connection_epoch} | "
+            f"connected_at_ms={ct.connected_at_ms} | last_event_ms={ct.last_event_ms}",
             f"Queue: {json.dumps(q.metrics(), ensure_ascii=False)}",
         ]
         for sym in SYMBOLS:
             meta = ct.latest_tick_meta(sym)
-            spec = ct.symbol_spec(sym)
+            spec = ct.symbol_spec(sym) or {}
+            verified = spec.get("tick_size_verified", False)
+            verification = (
+                f"tick_size_verified={verified} "
+                f"status={spec.get('tick_size_verification_status', 'UNKNOWN')} "
+                f"reason={spec.get('tick_size_verification_reason', 'NOT_AVAILABLE')} "
+                f"raw_tick_size={spec.get('raw_tick_size')} "
+                f"digits={spec.get('digits')} "
+                f"pip_position={spec.get('pip_position')} "
+                f"pip_from_broker={spec.get('pip_position_from_broker')} "
+                f"samples={spec.get('tick_size_quote_samples', 0)} "
+                f"observed_gcd={spec.get('tick_size_observed_gcd')}"
+            )
             if not meta:
-                lines.append(f"• {sym}: no tick received yet | tick_size_verified={(spec or {}).get('tick_size_verified', False)}")
+                lines.append(f"• {sym}: no tick received yet | {verification}")
             else:
                 lines.append(
-                    f"• {sym}: bid={meta.get('bid')} ask={meta.get('ask')} validity={meta.get('quote_validity')} "
-                    f"skew_ms={meta.get('quote_pair_skew_ms')} broker_seq={meta.get('broker_sequence')} "
-                    f"local_seq={meta.get('local_ingress_sequence')} tick_size_verified={(spec or {}).get('tick_size_verified', False)}"
+                    f"• {sym}: bid={meta.get('bid')} ask={meta.get('ask')} "
+                    f"validity={meta.get('quote_validity')} "
+                    f"skew_ms={meta.get('quote_pair_skew_ms')} "
+                    f"broker_seq={meta.get('broker_sequence')} "
+                    f"local_seq={meta.get('local_ingress_sequence')} | {verification}"
                 )
         return "\n".join(lines)
 
