@@ -121,9 +121,13 @@ def compute_live_htf_context(bars_by_tf: dict[str, list[Bar]], setup_side: str, 
     # HTF availability: missing H4 AND missing D1 is explicitly UNAVAILABLE (never ALIGNED!)
     htf_available = d1["available"] or h4["available"]
     opposing_bias = "BEARISH" if want_bias == "BULLISH" else "BULLISH"
-    d1_aligned = d1["available"] and d1["bias"] == want_bias
-    h4_aligned = h4["available"] and h4["bias"] == want_bias
-    h1_aligned = h1["available"] and h1["bias"] == want_bias
+    # Tri-state HTF alignment facts: True = available & aligned, False = available &
+    # affirmatively opposed, None = HTF data unavailable. Missing data is NOT evidence of
+    # misalignment: it must evaluate as UNKNOWN, never as a False that could satisfy a
+    # thesis_invalidation_conditions check via equals:false.
+    d1_aligned = (d1["bias"] == want_bias) if d1["available"] else None
+    h4_aligned = (h4["bias"] == want_bias) if h4["available"] else None
+    h1_aligned = (h1["bias"] == want_bias) if h1["available"] else None
     h4_opposes = h4["available"] and h4["bias"] == opposing_bias
 
     if not htf_available:
@@ -288,16 +292,17 @@ def evaluate_ilos_v2(
     orig_obj_hit_ts = _check_level_swept(orig_obj)
     req_col_hit_ts = _check_level_swept(obj_col_req) if obj_col_req else None
 
-    # Use LIVE broker HTF bias when available; fall back to UNAVAILABLE (never fake alignment!)
+    # Use LIVE broker HTF bias when available. Per-timeframe alignment is tri-state
+    # (True = available & aligned, False = available & opposed, None = unavailable): pass the
+    # producer's values through unchanged. An unavailable timeframe is UNKNOWN — it must never
+    # be forced to False, or missing data would satisfy equals:false thesis-invalidation
+    # conditions as if it were genuine opposing evidence.
+    d1_ok = live_htf.get("d1_aligned")
+    h4_ok = live_htf.get("h4_aligned")
+    h1_ok = live_htf.get("h1_aligned")
     if live_htf["htf_available"]:
-        d1_ok = live_htf["d1_aligned"]
-        h4_ok = live_htf["h4_aligned"]
-        h1_ok = live_htf["h1_aligned"]
         htf_aligned = live_htf["live_htf_aligned"]
     else:
-        d1_ok = False
-        h4_ok = False
-        h1_ok = False
         htf_aligned = False
 
     opposite_thesis = ilos["thesis_direction"] != side

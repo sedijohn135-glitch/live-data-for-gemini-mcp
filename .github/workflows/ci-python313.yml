@@ -54,6 +54,7 @@ jobs:
             test_unified_v6.py \
             test_single_authority.py \
             test_missed_entry_guard.py \
+            test_htf_fact_tristate.py \
             test_phase5b.py \
             test_phase5c.py \
             test_phase5d_stress.py \
