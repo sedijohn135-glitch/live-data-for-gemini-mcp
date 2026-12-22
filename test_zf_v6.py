@@ -842,6 +842,87 @@ def test_regression_E_ilos_objective_hit_and_flip_semantics_unchanged():
     assert out3.engine_status == "NEEDS_REANALYSIS"
 
 
+def _unknown_fact_contract(setup_id: str) -> dict:
+    """Card whose relevant_htf_conditions references a fact no evaluator produces
+    ('d1_bias' instead of 'd1_aligned') -> ILOS status UNKNOWN (missing fact): the
+    transient case seen in production after PR #43, which was being escalated."""
+    c = base_short_contract(setup_id=setup_id)
+    c["ilos_context"]["relevant_htf_conditions"] = {
+        "op": "ALL_OF",
+        "conditions": [
+            {"op": "FACT", "key": "d1_bias"},
+            {"op": "FACT", "key": "thesis_matches_side"},
+        ],
+    }
+    return c
+
+
+def test_regression_F1_ilos_unknown_missing_fact_stays_watching_and_active():
+    out, engine, db = run_eval(_unknown_fact_contract("XAU-UNKNOWN-F1"), make_clean_short_bars())
+    assert out.evidence["ilos"]["status"] == UNKNOWN
+    assert out.evidence["ilos"]["needs_reanalysis"] is False
+    assert "missing fact 'd1_bias'" in out.evidence["ilos"]["reason"]
+    assert out.evidence["pda"]["status"] == PENDING
+    assert out.evidence["pda"]["needs_reanalysis"] is False
+    assert "PDA misaligned with locked ILOS DOL objective" not in json.dumps(out.evidence)
+    assert out.engine_status == "WATCHING"
+    assert out.setup_valid is False
+    row = db.get_setup("XAU-UNKNOWN-F1", 1)
+    assert row["engine_status"] == "WATCHING"
+    assert not row["needs_reanalysis_reason"]
+    assert [r["setup_id"] for r in db.list_setups("XAUUSD", active_only=True)] == ["XAU-UNKNOWN-F1"]
+
+
+def test_regression_F2_ilos_unknown_setup_stays_reevaluable():
+    bars = make_clean_short_bars()
+    out1, engine, db = run_eval(_unknown_fact_contract("XAU-UNKNOWN-F2"), bars)
+    assert out1.engine_status == "WATCHING" and not out1.setup_valid
+    assert out1.blocking_reasons  # first evaluation is a NO TRADE
+    # Second evaluation on the same engine/db must still process the SAME setup.
+    tick = Tick.from_raw("XAUUSD", "1999.45", "1999.65", T0 + 16 * MIN_MS, T0 + 16 * MIN_MS, 2)
+    out2 = engine.evaluate_setup("XAU-UNKNOWN-F2", 1, tick=tick, raw_bars_by_tf=bars,
+                                 connected=True, now_ms=T0 + 16 * MIN_MS)
+    assert out2.evidence["snapshot_ts_ms"] == T0 + 16 * MIN_MS  # genuinely re-evaluated
+    assert out2.engine_status == "WATCHING"
+    assert "XAU-UNKNOWN-F2" in [r["setup_id"] for r in db.list_setups("XAUUSD", active_only=True)]
+
+
+def test_regression_F3_ilos_unknown_is_not_pass_and_no_enter_now():
+    # Even with live_enter_now armed, UNKNOWN must never count as PASS/alignment or emit.
+    out, engine, db = run_eval(_unknown_fact_contract("XAU-UNKNOWN-F3"), make_clean_short_bars(),
+                              live_mode=True, live_flag=True)
+    assert out.evidence["ilos"]["status"] == UNKNOWN
+    assert out.evidence["pda"]["status"] == PENDING  # NOT PASS / NOT confirmed alignment
+    assert out.setup_valid is False
+    assert out.confirmation_complete is False
+    assert out.execution_valid is False
+    assert out.should_emit_signal is False
+    assert out.telegram_text is None
+
+
+def test_regression_F4_genuine_ilos_fail_still_parks_with_original_reason():
+    # Case-B shape: explicit False fact in relevant_htf_conditions -> genuine ILOS FAIL.
+    c = base_short_contract(setup_id="XAU-FAIL-F4")
+    c["ilos_context"]["relevant_htf_conditions"] = {
+        "op": "ALL_OF",
+        "conditions": [
+            {"op": "FACT", "key": "sweep_confirmed", "equals": True},
+            {"op": "FACT", "key": "thesis_matches_side"},
+        ],
+    }
+    out, engine, db = run_eval(c, make_clean_short_bars(),
+                              external_facts={"sweep_confirmed": {"value": False}})
+    assert out.evidence["ilos"]["status"] == FAIL
+    assert out.evidence["ilos"]["needs_reanalysis"] is True
+    assert "ALL_OF failed: sweep_confirmed=False != True" in out.evidence["ilos"]["reason"]
+    assert out.engine_status == "NEEDS_REANALYSIS"
+    row = db.get_setup("XAU-FAIL-F4", 1)
+    assert row["engine_status"] == "NEEDS_REANALYSIS"
+    assert "ILOS relevant HTF condition FAIL" in row["needs_reanalysis_reason"]  # original ILOS reason
+    assert "PDA misaligned" not in row["needs_reanalysis_reason"]
+    assert db.list_setups("XAUUSD", active_only=True) == []  # still excluded
+
+
 if __name__ == "__main__":
     test_no_execution_code_in_zf_v6()
     test_contract_validation_and_schema()
@@ -855,4 +936,8 @@ if __name__ == "__main__":
     test_regression_C_ilos_pending_is_not_pass_and_creates_no_enter_now()
     test_regression_D_genuine_ilos_fail_keeps_reanalysis_with_original_reason()
     test_regression_E_ilos_objective_hit_and_flip_semantics_unchanged()
+    test_regression_F1_ilos_unknown_missing_fact_stays_watching_and_active()
+    test_regression_F2_ilos_unknown_setup_stays_reevaluable()
+    test_regression_F3_ilos_unknown_is_not_pass_and_no_enter_now()
+    test_regression_F4_genuine_ilos_fail_still_parks_with_original_reason()
     print("ALL ZF_V6 TESTS PASSED!")
