@@ -10,6 +10,8 @@ import time
 
 import websockets
 
+from broker_precision import TickSizeVerifier
+
 log = logging.getLogger("ctrader")
 
 HOSTS = {True: "live.ctraderapi.com", False: "demo.ctraderapi.com"}
@@ -60,6 +62,7 @@ class CTrader:
         self.symbols = {}                 # NAME -> symbolId
         self.digits = {}                  # symbolId -> price digits
         self.symbol_specs = {}            # symbolId -> {digits, pip_position, tick_size, min_volume, step_volume}
+        self._precision_verifiers = {}    # symbolId -> TickSizeVerifier
         self.prices = {}                  # symbolId -> {"bid": float, "ask": float} (legacy-clean!)
         self._quote_sides = {}            # symbolId -> independent per-side BID/ASK timestamps & event IDs
         self.tick_meta = {}               # symbolId -> full independent per-side metadata dict
@@ -201,6 +204,9 @@ class CTrader:
             "bid_updated": bid_updated,
             "ask_updated": ask_updated,
         }
+        verifier = self._precision_verifiers.get(sid)
+        if verifier is not None:
+            verifier.observe(side_state.get("bid_str"), side_state.get("ask_str"))
         self.tick_meta[sid] = meta
         for listener in list(self._spot_listeners):
             try:
@@ -351,31 +357,60 @@ class CTrader:
         return await self._call(kind, {"ctidTraderAccountId": self.account_id, **payload}, timeout)
 
     async def symbol(self, name):
-        """-> (symbolId, digits). Also subscribes to live bid/ask for that symbol."""
+        """Resolve/subscribe a symbol and verify broker precision fail-closed."""
         await self.wait_ready()
-        sid = self.symbols.get(name.strip().upper().replace("/", ""))
+        canonical = name.strip().upper().replace("/", "")
+        sid = self.symbols.get(canonical)
         if sid is None:
-            raise CTraderError("SYMBOL_NOT_FOUND", f"{name} is not a symbol on this cTrader account")
+            raise CTraderError(
+                "SYMBOL_NOT_FOUND",
+                f"{name} is not a symbol on this cTrader account",
+            )
         if sid not in self.digits:
             res = await self.request(SYMBOL_BY_ID, {"symbolId": [sid]})
             sym_info = res["symbol"][0]
             digits = int(sym_info["digits"])
             self.digits[sid] = digits
             pip_pos = sym_info.get("pipPosition")
-            tick_size = sym_info.get("tickSize")
+            raw_tick_size = sym_info.get("tickSize")
             min_vol = sym_info.get("minVolume")
             step_vol = sym_info.get("stepVolume")
-            self.symbol_specs[sid] = {
-                "symbol": name.strip().upper().replace("/", ""),
+            pip_from_broker = pip_pos is not None
+            pip_position = (
+                int(pip_pos)
+                if pip_from_broker
+                else max(0, digits - 1 if digits >= 3 else digits)
+            )
+            spec = {
+                "symbol": canonical,
                 "digits": digits,
-                "pip_position": int(pip_pos) if pip_pos is not None else max(0, digits - 1 if digits >= 3 else digits),
-                "pip_position_from_broker": pip_pos is not None,
-                "tick_size": str(tick_size) if tick_size is not None else f"{10 ** -digits:.{digits}f}",
-                "raw_tick_size": str(tick_size) if tick_size is not None else None,
-                "tick_size_verified": False,  # Live IC Markets SYMBOL_BY_ID unit check required before live cutover
+                "pip_position": pip_position,
+                "pip_position_from_broker": pip_from_broker,
+                "tick_size": (
+                    str(raw_tick_size)
+                    if raw_tick_size is not None
+                    else f"{10 ** -digits:.{digits}f}"
+                ),
+                "raw_tick_size": (
+                    str(raw_tick_size) if raw_tick_size is not None else None
+                ),
+                "tick_size_verified": False,
                 "min_volume": str(int(min_vol) / 100) if min_vol is not None else "0.01",
                 "step_volume": str(int(step_vol) / 100) if step_vol is not None else "0.01",
             }
+            self.symbol_specs[sid] = spec
+            verifier = TickSizeVerifier(
+                spec,
+                digits=digits,
+                raw_tick_size=raw_tick_size,
+                pip_position=pip_position,
+                pip_position_from_broker=pip_from_broker,
+            )
+            self._precision_verifiers[sid] = verifier
+            existing = self.tick_meta.get(sid)
+            if existing:
+                verifier.observe(existing.get("bid"), existing.get("ask"))
+
         if sid not in self.subscribed:
             self.subscribed.add(sid)
             try:

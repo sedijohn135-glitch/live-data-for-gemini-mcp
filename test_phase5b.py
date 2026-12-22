@@ -9,6 +9,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from decimal import Decimal
+from unittest import mock
 
 import ctrader
 import test_unified_v6 as u6
@@ -326,12 +327,22 @@ def test_5b9_original_no_trade_e2e_replay():
 
 
 def test_5b10_unified_registry_and_decoupled_c10():
-    assert APPROVED_LIVE_POLICIES == {}
+    assert len(APPROVED_LIVE_POLICIES) == 14
     canon = canonical_paper_resolutions()
     assert set(canon.keys()) == set(STRATEGY_CONFLICTS.keys())
     for cid, pol in canon.items():
         assert pol in STRATEGY_CONFLICTS[cid].allowed_resolutions, f"drift on {cid}: {pol}"
-        assert is_approved_for_live(cid, pol) is False
+        # Paper profile choices do not grant LIVE approval by themselves.
+        # They may equal an independently operator-approved value.
+        assert is_approved_for_live(cid, pol) is (
+            pol in APPROVED_LIVE_POLICIES.get(cid, ())
+        )
+
+    # The paper profile is not a LIVE authority.
+    # Verify explicitly that removing one operator approval fails closed.
+    with mock.patch.dict(APPROVED_LIVE_POLICIES, {}, clear=True):
+        for cid, pol in canon.items():
+            assert is_approved_for_live(cid, pol) is False
     assert set(PAPER_ONLY_DEV_PROFILE.keys()).issubset(set(STRATEGY_CONFLICTS.keys()))
     from zf_v6.contract import parse_and_validate_contract
     c = parse_and_validate_contract(exact_scenario_a(T_ACTIVE), BTC_SPEC)

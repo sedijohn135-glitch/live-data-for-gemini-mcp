@@ -146,10 +146,12 @@ def test_1_operating_modes_and_backward_compat():
             confirmation.config.settings.cache_clear()
             lcfg = load_config()
             assert lcfg.operating_mode == "UNIFIED_LIVE"
-            assert lcfg.live_enter_now_enabled is False, "Missing C01-C14 approvals MUST fail closed!"
+            assert lcfg.mode == "live"
+            assert lcfg.live_enter_now_enabled is True
             assert confirmation.settings().allow_legacy_v6 is False
             chk = check_unified_live_readiness(lcfg, {"XAUUSD": {"tick_size_verified": False}, "BTCUSD": {"tick_size_verified": False}})
-            assert chk["ready"] is False and len(chk["blockers"]) >= 3
+            assert chk["ready"] is False
+            assert any("tick_size_verified=False" in blocker for blocker in chk["blockers"])
 
             # 1f. ZF_V6_DB_PATH override & state.json non-interference
             custom_db = Path(tmp) / "custom" / "override.db"

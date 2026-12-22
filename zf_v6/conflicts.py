@@ -243,7 +243,26 @@ PAPER_ONLY_DEV_PROFILE: dict[str, dict] = {
 
 # Server-controlled approved LIVE production resolutions.
 # EMPTY until explicitly signed off by the operator — Gemini contracts CANNOT approve themselves!
-APPROVED_LIVE_POLICIES: dict[str, tuple[str, ...]] = {}
+# Operator-approved Unified LIVE resolutions. Contract parameters are still
+# validated independently; these values never waive missing evidence.
+APPROVED_LIVE_POLICIES: dict[str, tuple[str, ...]] = {
+    "C01_MIN_RR": ("DUAL_TP1_2_DOL_3",),
+    "C02_SINGLE_VS_MULTI_MODEL": ("STRICT_SINGLE_PRIMARY_MODEL",),
+    "C03_MSS_TIMEFRAME_OP": ("M1_OR_M5",),
+    "C04_INVALIDATION_TIMEFRAME_OP": ("ANY_OF_LISTED_TFS",),
+    "C05_DISPLACEMENT_DEFINITION": ("CONTRACT_EXPLICIT_PARAMS",),
+    "C06_MSS_SWING_DEFINITION": ("CONTRACT_EXPLICIT_SWING_RULE",),
+    "C07_FVG_BOUNDARY_BODY_VS_WICK": ("BODY_BOUNDARY", "WICK_BOUNDARY"),
+    "C08_SHADOW_DELTA_TIMEFRAME": ("CONTRACT_EXPLICIT_SHADOW_DELTA",),
+    "C09_CONVICTION_B_HTF_ALIGNMENT": ("REQUIRE_HTF_ALIGNMENT_FOR_B",),
+    "C10_TRAP_SCORE_FORMULA": ("DEACTIVATE_NUMERIC_TRAP_SCORE_GATE",),
+    "C11_SL_BEYOND_PDA_VS_SWEEP": ("BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD",),
+    "C12_KILL_ZONE_WINDOWS": ("EXPLICIT_CONTRACT_ALLOWED_KILL_ZONES",),
+    "C13_XAUUSD_PIP_SIZE": ("BROKER_PIP_POSITION",),
+    "C14_MODULE_03_VS_05_ORDER": (
+        "NON_CIRCULAR_SHIFT_COMPLETES_COLLECTION_THEN_VALIDATES_DELIVERY",
+    ),
+}
 
 # Fail-fast import-time verification: zero enum drift allowed between registry and PAPER profile!
 for _cid, _entry in PAPER_ONLY_DEV_PROFILE.items():
