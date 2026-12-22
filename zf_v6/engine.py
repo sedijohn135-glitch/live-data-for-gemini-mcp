@@ -149,11 +149,14 @@ def _evaluate_ilos(contract: dict, bars_by_tf: dict[str, list[Bar]], extra_facts
             obj_hit_ts = b.close_ms
             break
 
-    # HTF directional alignment (does NOT authorize trade alone — only a context input!)
+    # HTF directional alignment (does NOT authorize trade alone — only a context input!).
+    # Tri-state like the live shared-facts producer: a contract-declared "UNKNOWN" bias is
+    # unavailable data -> None (UNKNOWN), never an affirmative False that could satisfy
+    # equals:false in thesis_invalidation_conditions. Declared NEUTRAL/UNCLEAR/opposite stay False.
     want_bias = "BULLISH" if side == "LONG" else "BEARISH"
-    d1_ok = ilos["d1_bias"] == want_bias
-    h4_ok = ilos["h4_bias"] == want_bias
-    h1_ok = ilos["h1_bias"] == want_bias
+    d1_ok = None if ilos["d1_bias"] == "UNKNOWN" else ilos["d1_bias"] == want_bias
+    h4_ok = None if ilos["h4_bias"] == "UNKNOWN" else ilos["h4_bias"] == want_bias
+    h1_ok = None if ilos["h1_bias"] == "UNKNOWN" else ilos["h1_bias"] == want_bias
     htf_aligned = (d1_ok or h4_ok) and (ilos["thesis_direction"] == side) and (ilos["h4_bias"] != ("BEARISH" if side == "LONG" else "BULLISH"))
 
     # Note: strictly reject H4-only logic — D1/thesis direction/HTF conditions must also hold

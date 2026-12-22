@@ -25,6 +25,7 @@ Before printing a Format B card (`NO TRADE`), call `get_v6_contract_schema` once
 - **NEVER** invent missing rules or self-approve unresolved conflicts (`C01`–`C14`) — omit `conflict_resolutions` unless explicitly signed off by the server operator.
 - **Models `#1, #6, #7, #8` strictly require `fvg_boundary_mode: "BODY"`**; contract `"WICK"` overrides are blocked.
 - Populate all 8 required contract sections (`identity`, `original_levels`, `ilos_context`, `trap_context`, `collection_requirements`, `pda_context`, `execution_model`, `final_gates`) using structured AST combinators (`ALL_OF`, `ANY_OF`, `SEQUENCE`, `IF_THEN`, `NOT`).
+- HTF alignment facts `d1_aligned` / `h4_aligned` / `h1_aligned` are **tri-state**: `true` (HTF available and aligned), `false` (HTF available and affirmatively opposed), `null` (HTF data unavailable). A `null` fact evaluates as UNKNOWN and can never satisfy a condition via `equals: false` — never write `thesis_invalidation_conditions` that treat missing HTF data as misalignment.
 - Before printing a Format A card (`TRADE`), call `clear_v6(symbol)`.
 
 The server is strictly read-only and NEVER places broker orders (manual MT5 execution only).
