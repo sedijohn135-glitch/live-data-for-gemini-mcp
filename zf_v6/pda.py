@@ -8,12 +8,12 @@ Validates strictly ONE real institutional zone per scenario:
 - Delivery path & contract `pda_validity_conditions` AST
 Requests NEEDS_REANALYSIS if the PDA becomes invalid/consumed before trigger.
 """
-from .conditions import FAIL, PASS, evaluate_condition
+from .conditions import FAIL, PASS, PENDING, evaluate_condition
 from .decimal_utils import to_decimal
 from .market_feed import Bar
 
 
-def evaluate_pda(contract: dict, bars_by_tf: dict[str, list[Bar]], *, ilos_aligned: bool,
+def evaluate_pda(contract: dict, bars_by_tf: dict[str, list[Bar]], *, ilos_status: str,
                  opposing_fvg_status: str, extra_facts: dict | None = None) -> dict:
     """Validate the single primary PDA zone strictly against contract & observable bars."""
     pda = contract["pda_context"]
@@ -53,7 +53,7 @@ def evaluate_pda(contract: dict, bars_by_tf: dict[str, list[Bar]], *, ilos_align
             breaker_detail = "breaker precedence status unknown (fail-closed)"
 
     facts = {
-        "pda_dol_aligned": {"value": ilos_aligned, "timestamp_ms": last_touch_ms},
+        "pda_dol_aligned": {"value": ilos_status == PASS, "timestamp_ms": last_touch_ms},
         "pda_touched": {"value": touches > 0, "timestamp_ms": first_touch_ms},
         "pda_untouched_prior": {"value": touches <= 1, "timestamp_ms": first_touch_ms},
         "pda_not_consumed": {"value": not zone_consumed, "timestamp_ms": last_touch_ms},
@@ -74,7 +74,13 @@ def evaluate_pda(contract: dict, bars_by_tf: dict[str, list[Bar]], *, ilos_align
         status = FAIL
         needs_reanalysis = True
         reason = breaker_detail
-    elif not ilos_aligned:
+    elif ilos_status == PENDING:
+        # Transient ILOS state (awaiting objective collection / HTF facts): stay pending.
+        # Never escalate to NEEDS_REANALYSIS and never count as confirmed DOL alignment.
+        status = PENDING
+        needs_reanalysis = False
+        reason = "PDA/DOL alignment awaiting ILOS objective resolution"
+    elif ilos_status != PASS:
         status = FAIL
         needs_reanalysis = True
         reason = "PDA misaligned with locked ILOS DOL objective"

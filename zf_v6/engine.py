@@ -565,7 +565,7 @@ class ZeroFloatEngine:
         # 9. Single Real Institutional Zone (PDA) (Phase 10)
         pda_res = evaluate_pda(
             contract, bars_by_tf,
-            ilos_aligned=not ilos_res["needs_reanalysis"] and ilos_res["status"] == PASS,
+            ilos_status=ilos_res["status"],
             opposing_fvg_status=ifvg_res["status"],
             extra_facts=external_facts,
         )

@@ -623,7 +623,7 @@ def build_shared_facts(
     # PDA check
     pda_res = evaluate_pda(
         eff_contract, bars_by_tf,
-        ilos_aligned=not ilos_res["needs_reanalysis"] and ilos_res["status"] == PASS,
+        ilos_status=ilos_res["status"],
         opposing_fvg_status=ifvg_res["status"],
         extra_facts=external_facts,
     )
