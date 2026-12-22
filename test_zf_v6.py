@@ -718,6 +718,130 @@ def test_confirmation_sell_side_flip_bug_fixes():
     print("OK: SELL-side flip bugs in confirmation/agents/liquidity.py & price_action.py verified fixed")
 
 
+PENDING_COLLECTION_FACTS = {"pending_obj_collection": {"status": PENDING, "detail": "awaiting objective collection"}}
+
+
+def _transient_pending_contract(setup_id: str) -> dict:
+    """Engine-transient card: relevant HTF conditions include a still-pending fact ->
+    _evaluate_ilos returns PENDING with needs_reanalysis=False (the transient-ILOS state
+    that was being escalated to NEEDS_REANALYSIS and permanently parked)."""
+    c = base_short_contract(setup_id=setup_id)
+    c["ilos_context"]["relevant_htf_conditions"] = {
+        "op": "ALL_OF",
+        "conditions": [
+            {"op": "FACT", "key": "thesis_matches_side"},
+            {"op": "FACT", "key": "pending_obj_collection"},
+        ],
+    }
+    return c
+
+
+def _awaiting_collection_contract(setup_id: str) -> dict:
+    """Shared-facts transient: opposite thesis awaiting required objective collection ->
+    evaluate_ilos_v2 PENDING / LOCKED_AWAITING_COLLECTION (confirmed production vocabulary)."""
+    c = base_short_contract(setup_id=setup_id)
+    c["ilos_context"]["thesis_direction"] = "LONG"  # opposite to card side SHORT
+    c["ilos_context"]["objective_transition_conditions"] = {"op": "FACT", "key": "objective_locked"}
+    c["ilos_context"]["objective_collection_required"] = {"level": "1975.00", "side": "SSL"}  # never swept
+    return c
+
+
+def test_regression_A_transient_ilos_pending_stays_watching_and_active():
+    out, engine, db = run_eval(_transient_pending_contract("XAU-PENDING-A"), make_clean_short_bars(),
+                              external_facts=PENDING_COLLECTION_FACTS)
+    assert out.evidence["ilos"]["status"] == PENDING
+    assert out.evidence["ilos"]["needs_reanalysis"] is False
+    assert out.evidence["pda"]["status"] == PENDING
+    assert out.evidence["pda"]["needs_reanalysis"] is False
+    assert "PDA misaligned with locked ILOS DOL objective" not in json.dumps(out.evidence)
+    assert out.engine_status == "WATCHING"
+    assert out.setup_valid is False
+    row = db.get_setup("XAU-PENDING-A", 1)
+    assert row["engine_status"] == "WATCHING"
+    assert not row["needs_reanalysis_reason"]
+    assert [r["setup_id"] for r in db.list_setups("XAUUSD", active_only=True)] == ["XAU-PENDING-A"]
+    # The confirmed shared-facts transient (LOCKED_AWAITING_COLLECTION) must also stay pending.
+    from zf_v6.shared_facts import evaluate_ilos_v2
+    r = evaluate_ilos_v2(parse_and_validate_contract(_awaiting_collection_contract("XAU-PENDING-A2"), XAU_SPEC),
+                         make_clean_short_bars(),
+                         {"htf_available": False, "d1_aligned": False, "h4_aligned": False,
+                          "h1_aligned": False, "live_htf_aligned": False})
+    assert r["objective_status"] == "LOCKED_AWAITING_COLLECTION"
+    assert r["status"] == PENDING and r["needs_reanalysis"] is False
+
+
+def test_regression_B_transient_setup_stays_reevaluable_after_first_no_trade():
+    bars = make_clean_short_bars()
+    out1, engine, db = run_eval(_transient_pending_contract("XAU-PENDING-B"), bars,
+                                external_facts=PENDING_COLLECTION_FACTS)
+    assert out1.engine_status == "WATCHING" and not out1.setup_valid
+    assert out1.blocking_reasons  # first evaluation is a NO TRADE
+    # A second evaluation on the same engine/db must process the SAME setup again —
+    # it must not have been permanently parked by the first transient NO TRADE.
+    tick = Tick.from_raw("XAUUSD", "1999.45", "1999.65", T0 + 16 * MIN_MS, T0 + 16 * MIN_MS, 2)
+    out2 = engine.evaluate_setup("XAU-PENDING-B", 1, tick=tick, raw_bars_by_tf=bars,
+                                 connected=True, now_ms=T0 + 16 * MIN_MS,
+                                 external_facts=PENDING_COLLECTION_FACTS)
+    assert out2.evidence["snapshot_ts_ms"] == T0 + 16 * MIN_MS  # genuinely re-evaluated
+    assert out2.engine_status == "WATCHING"
+    assert out2.evidence["ilos"]["status"] == PENDING
+    assert "XAU-PENDING-B" in [r["setup_id"] for r in db.list_setups("XAUUSD", active_only=True)]
+
+
+def test_regression_C_ilos_pending_is_not_pass_and_creates_no_enter_now():
+    # Even with live_enter_now armed, PENDING must not become PASS/alignment or emit.
+    out, engine, db = run_eval(_transient_pending_contract("XAU-PENDING-C"), make_clean_short_bars(),
+                              live_mode=True, live_flag=True, external_facts=PENDING_COLLECTION_FACTS)
+    assert out.evidence["ilos"]["status"] == PENDING
+    assert out.evidence["pda"]["status"] == PENDING  # NOT PASS / NOT confirmed alignment
+    assert out.setup_valid is False
+    assert out.confirmation_complete is False
+    assert out.execution_valid is False
+    assert out.should_emit_signal is False
+    assert out.telegram_text is None
+    assert out.zero_float_status == PENDING
+
+
+def test_regression_D_genuine_ilos_fail_keeps_reanalysis_with_original_reason():
+    c = base_short_contract(setup_id="XAU-ILOS-FAIL")
+    bars = make_clean_short_bars()
+    # New closed M5 candle sweeps the locked primary objective (SSL @ 1980.00) -> genuine ILOS FAIL
+    bars["M5"].append(mk_bar("M5", 20, "1981.50", "1981.90", "1978.90", "1979.20"))
+    out, engine, db = run_eval(c, bars, now_offset_min=26)
+    assert out.evidence["ilos"]["objective_status"] == "HIT_NEEDS_REANALYSIS"
+    assert out.evidence["ilos"]["needs_reanalysis"] is True
+    assert out.engine_status == "NEEDS_REANALYSIS"
+    row = db.get_setup("XAU-ILOS-FAIL", 1)
+    assert row["engine_status"] == "NEEDS_REANALYSIS"
+    assert "already hit" in row["needs_reanalysis_reason"] and "NEEDS_REANALYSIS" in row["needs_reanalysis_reason"]
+    assert "PDA misaligned" not in row["needs_reanalysis_reason"]  # original ILOS reason preserved
+    assert db.list_setups("XAUUSD", active_only=True) == []        # still excluded
+
+
+def test_regression_E_ilos_objective_hit_and_flip_semantics_unchanged():
+    from zf_v6.shared_facts import evaluate_ilos_v2
+    live_htf = {"htf_available": False, "d1_aligned": False, "h4_aligned": False,
+                "h1_aligned": False, "live_htf_aligned": False}
+    # objective already hit -> HIT_NEEDS_NEW_ANALYSIS (shared-facts path, unchanged)
+    bars = make_clean_short_bars()
+    bars["M1"].append(mk_bar("M1", 20, "1986.00", "1986.50", "1983.90", "1984.20"))
+    r_hit = evaluate_ilos_v2(parse_and_validate_contract(base_short_contract(setup_id="XAU-E1"), XAU_SPEC), bars, live_htf)
+    assert r_hit["objective_status"] == "HIT_NEEDS_NEW_ANALYSIS" and r_hit["needs_reanalysis"] is True
+    assert "already hit" in r_hit["reason"]
+    # unauthorized objective flip (opposite thesis, no transition AST) -> unchanged
+    c_flip = base_short_contract(setup_id="XAU-E2")
+    c_flip["ilos_context"]["thesis_direction"] = "LONG"
+    r_flip = evaluate_ilos_v2(parse_and_validate_contract(c_flip, XAU_SPEC), make_clean_short_bars(), live_htf)
+    assert r_flip["objective_status"] == "NEEDS_NEW_ANALYSIS" and r_flip["needs_reanalysis"] is True
+    assert "cannot silently flip objective" in r_flip["reason"]
+    # engine-side thesis flip/conflict stays fail-closed with its own reason (unchanged)
+    c_conf = base_short_contract(setup_id="XAU-E3")
+    c_conf["ilos_context"]["thesis_direction"] = "LONG"
+    out3, _, _ = run_eval(c_conf, make_clean_short_bars())
+    assert out3.evidence["ilos"]["objective_status"] == "THESIS_CONFLICT"
+    assert out3.engine_status == "NEEDS_REANALYSIS"
+
+
 if __name__ == "__main__":
     test_no_execution_code_in_zf_v6()
     test_contract_validation_and_schema()
@@ -726,4 +850,9 @@ if __name__ == "__main__":
     test_collection_conflicts_and_ordering()
     test_btcusd_dynamic_sl_and_legacy_blocking()
     test_confirmation_sell_side_flip_bug_fixes()
+    test_regression_A_transient_ilos_pending_stays_watching_and_active()
+    test_regression_B_transient_setup_stays_reevaluable_after_first_no_trade()
+    test_regression_C_ilos_pending_is_not_pass_and_creates_no_enter_now()
+    test_regression_D_genuine_ilos_fail_keeps_reanalysis_with_original_reason()
+    test_regression_E_ilos_objective_hit_and_flip_semantics_unchanged()
     print("ALL ZF_V6 TESTS PASSED!")
