@@ -8,7 +8,7 @@ Validates strictly ONE real institutional zone per scenario:
 - Delivery path & contract `pda_validity_conditions` AST
 Requests NEEDS_REANALYSIS if the PDA becomes invalid/consumed before trigger.
 """
-from .conditions import FAIL, PASS, PENDING, evaluate_condition
+from .conditions import FAIL, PASS, PENDING, UNKNOWN, evaluate_condition
 from .decimal_utils import to_decimal
 from .market_feed import Bar
 
@@ -74,9 +74,10 @@ def evaluate_pda(contract: dict, bars_by_tf: dict[str, list[Bar]], *, ilos_statu
         status = FAIL
         needs_reanalysis = True
         reason = breaker_detail
-    elif ilos_status == PENDING:
-        # Transient ILOS state (awaiting objective collection / HTF facts): stay pending.
-        # Never escalate to NEEDS_REANALYSIS and never count as confirmed DOL alignment.
+    elif ilos_status in (PENDING, UNKNOWN):
+        # Transient ILOS state (awaiting objective collection / HTF facts, or facts still
+        # missing/unresolved): stay pending. Never escalate to NEEDS_REANALYSIS and never
+        # count as confirmed DOL alignment.
         status = PENDING
         needs_reanalysis = False
         reason = "PDA/DOL alignment awaiting ILOS objective resolution"
