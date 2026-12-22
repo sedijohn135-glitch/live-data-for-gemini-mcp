@@ -1311,7 +1311,9 @@ async def _zf_sync_symbol_cache(
             now + _CACHE_SYNC_BACKOFF_MS
         )
         raise
-    _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {}).pop(sym, None)
+    cache_obj = _ZF_RUNTIME.get("cache")
+    if cache_obj is None or cache_obj.is_warmed(sym):
+        _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {}).pop(sym, None)
     return True
 
 
@@ -1484,6 +1486,12 @@ async def _zf_warm_symbol_cache(symbol: str, bid: float, now: int) -> None:
         "D1": [ZFBar.from_tuple("D1", b, now) for b in d1_raw],
     }
     cache.warm_from_bars(symbol, bars_by_tf, now)
+    if not cache.is_warmed(symbol.upper()):
+        # Empty/partial history is not ready: bound retries with the existing sync backoff so
+        # the tick hot path never hammers history() while no closed candles exist yet.
+        _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {})[symbol.upper()] = (
+            now + _CACHE_SYNC_BACKOFF_MS
+        )
     _ZF_RUNTIME["last_cache_sync_ms"][symbol.upper()] = now
     # Twin-symbol SMT partner bars (off hot path)
     twin_map = {"EURUSD": ("GBPUSD",), "GBPUSD": ("EURUSD",), "XAUUSD": ("XAGUSD",), "XAGUSD": ("XAUUSD",)}

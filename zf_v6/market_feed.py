@@ -338,6 +338,7 @@ def check_data_health(
 ) -> DataHealthReport:
     """Verify broker feed reliability. Any issue sets reliable=False (entry blocked)."""
     issues: list[str] = []
+    metadata_notes: list[str] = []
     if not connected:
         issues.append("FEED_DISCONNECTED")
     tick_age = None
@@ -351,8 +352,12 @@ def check_data_health(
             issues.append("CROSSED_QUOTE")
         spread = tick.spread
         if tick.timestamp_ms is None:
-            issues.append("MISSING_TICK_TIMESTAMP")
+            # Unavailable broker-timestamp METADATA is not stale data: never invent a broker
+            # timestamp and never relabel receive time as broker time. Freshness is judged on
+            # the local receive time (truthful arrival evidence) below; genuine staleness still
+            # fails closed via STALE_TICK. The metadata absence is recorded as a non-blocking note.
             tick_age = now_ms - tick.received_ms
+            metadata_notes.append("MISSING_TICK_TIMESTAMP(metadata only; freshness judged on receive time)")
         else:
             tick_age = now_ms - tick.timestamp_ms
             if tick_age < -max_clock_skew_ms:
@@ -407,5 +412,6 @@ def check_data_health(
         tick_age_ms=tick_age,
         last_closed_m1_lag_ms=m1_lag,
         spread=spread,
-        details={"spread": fmt_price(spread, spec.digits) if (spread is not None and spec) else None},
+        details={"spread": fmt_price(spread, spec.digits) if (spread is not None and spec) else None,
+                 "metadata_notes": metadata_notes},
     )

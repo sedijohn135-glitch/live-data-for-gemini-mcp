@@ -268,9 +268,11 @@ class EventMarketCache:
         sym = symbol.upper()
         slot = self._closed.setdefault(sym, {})
         form_slot = self._forming.setdefault(sym, {})
+        requested: set[str] = set()
         for tf, bars in bars_by_tf.items():
             if tf not in TF_MS:
                 continue
+            requested.add(tf)
             tf_map = slot.setdefault(tf, {})
             for b in bars:
                 if b.closed and b.close_ms <= now_ms:
@@ -281,7 +283,13 @@ class EventMarketCache:
             if len(tf_map) > self.max_bars:
                 for old_k in sorted(tf_map.keys())[:-self.max_bars]:
                     del tf_map[old_k]
-        self._warmed_symbols.add(sym)
+        # Partial/empty history is NOT ready: only mark warmed when every requested timeframe
+        # actually holds closed bars (fail-closed readiness bookkeeping — an unwarmed symbol
+        # triggers on-demand re-sync instead of silently evaluating on empty history).
+        if requested and all(slot.get(tf) for tf in requested):
+            self._warmed_symbols.add(sym)
+        else:
+            self._warmed_symbols.discard(sym)
 
     def ingest_closed_bar(self, symbol: str, bar: Bar) -> None:
         if not bar.closed:
