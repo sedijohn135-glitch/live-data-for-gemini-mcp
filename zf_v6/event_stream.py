@@ -50,6 +50,7 @@ class OrderedEventQueue:
         self.duplicate_count: int = 0
         self.out_of_order_symbols: set[str] = set()
         self.reconnect_uncertain_symbols: set[str] = set()
+        self.overflow_symbols: set[str] = set()
         self._wakeup: asyncio.Event | None = None
 
     def bind_loop_event(self, ev: asyncio.Event) -> None:
@@ -91,6 +92,7 @@ class OrderedEventQueue:
 
         if len(self._buf) >= self.maxsize:
             self.overflow_fault = True
+            self.overflow_symbols.add(sym)
             self.overflow_count += 1
             return False, "QUEUE_OVERFLOW"
 
@@ -181,11 +183,16 @@ class OrderedEventQueue:
         self._notify()
 
     def mark_resynced(self, symbol: str) -> None:
-        """Clear overflow/out-of-order/reconnect uncertainty ONLY after verified cache resync."""
+        """Clear only evidence covered by a successful authoritative resync."""
         sym = symbol.upper()
         self.reconnect_uncertain_symbols.discard(sym)
         self.out_of_order_symbols.discard(sym)
-        if not self.reconnect_uncertain_symbols and not self.out_of_order_symbols:
+        self.overflow_symbols.discard(sym)
+        if not (
+            self.overflow_symbols
+            or self.reconnect_uncertain_symbols
+            or self.out_of_order_symbols
+        ):
             self.overflow_fault = False
 
     def clear_overflow_after_resync(self) -> None:
@@ -203,11 +210,21 @@ class OrderedEventQueue:
 
     def fault_for(self, symbol: str) -> str | None:
         sym = symbol.upper()
-        if self.overflow_fault:
+        if self.overflow_fault and (
+            sym in self.overflow_symbols or not self.overflow_symbols
+        ):
             return "QUEUE_OVERFLOW"
         if sym in self.out_of_order_symbols:
             return "CHRONOLOGY_UNCERTAIN"
         return None
+
+    def resync_required(self, symbol: str) -> bool:
+        sym = symbol.upper()
+        return (
+            sym in self.overflow_symbols
+            or sym in self.out_of_order_symbols
+            or sym in self.reconnect_uncertain_symbols
+        )
 
     def is_reconnect_uncertain(self, symbol: str) -> bool:
         return symbol.upper() in self.reconnect_uncertain_symbols
@@ -221,6 +238,7 @@ class OrderedEventQueue:
             "maxsize": self.maxsize,
             "overflow_fault": self.overflow_fault,
             "overflow_count": self.overflow_count,
+            "overflow_symbols": sorted(self.overflow_symbols),
             "duplicate_count": self.duplicate_count,
             "out_of_order_symbols": sorted(self.out_of_order_symbols),
             "reconnect_uncertain_symbols": sorted(self.reconnect_uncertain_symbols),

@@ -110,3 +110,131 @@ def test_missing_policy_still_downgrades_live_configuration():
             cfg = load_config()
             assert cfg.mode == "paper"
             assert cfg.live_enter_now_enabled is False
+
+
+def test_overflow_requires_successful_symbol_resync():
+    from zf_v6.event_stream import OrderedEventQueue
+
+    queue = OrderedEventQueue(maxsize=1)
+    queue.push_tick(
+        "BTCUSD", "47000.00", "47001.00", None, 1, 1,
+        event_id="first",
+    )
+    accepted, reason = queue.push_tick(
+        "BTCUSD", "47002.00", "47003.00", None, 2, 2,
+        event_id="second",
+    )
+    assert not accepted and reason == "QUEUE_OVERFLOW"
+    assert queue.fault_for("BTCUSD") == "QUEUE_OVERFLOW"
+    assert queue.resync_required("BTCUSD") is True
+
+    # Draining does not erase evidence of a lost market event.
+    queue.drain_all()
+    assert queue.fault_for("BTCUSD") == "QUEUE_OVERFLOW"
+
+    queue.mark_resynced("BTCUSD")
+    assert queue.fault_for("BTCUSD") is None
+    assert queue.resync_required("BTCUSD") is False
+    assert queue.metrics()["overflow_count"] == 1
+
+
+def test_overflow_resync_is_scoped_to_affected_symbol():
+    from zf_v6.event_stream import OrderedEventQueue
+
+    queue = OrderedEventQueue(maxsize=1)
+    accepted_btc, _ = queue.push_tick(
+        "BTCUSD", "47000.00", "47001.00", None, 1, 1,
+        event_id="btc-first",
+    )
+    assert accepted_btc
+
+    accepted_xau, reason = queue.push_tick(
+        "XAUUSD", "3600.00", "3600.10", None, 2, 2,
+        event_id="xau-overflow",
+    )
+    assert not accepted_xau and reason == "QUEUE_OVERFLOW"
+
+    assert queue.resync_required("BTCUSD") is False
+    assert queue.resync_required("XAUUSD") is True
+    assert queue.fault_for("XAUUSD") == "QUEUE_OVERFLOW"
+    assert queue.fault_for("BTCUSD") is None
+
+    # Unrelated resync cannot clear XAUUSD's unresolved overflow.
+    queue.mark_resynced("BTCUSD")
+    assert queue.fault_for("XAUUSD") == "QUEUE_OVERFLOW"
+
+    queue.mark_resynced("XAUUSD")
+    assert queue.fault_for("XAUUSD") is None
+    assert queue.overflow_fault is False
+
+
+def test_global_overflow_fault_waits_for_all_affected_symbols():
+    from zf_v6.event_stream import OrderedEventQueue
+
+    queue = OrderedEventQueue(maxsize=1)
+    queue.push_tick(
+        "BTCUSD", "47000.00", "47001.00", None, 1, 1,
+        event_id="accepted",
+    )
+    queue.push_tick(
+        "XAUUSD", "3600.00", "3600.10", None, 2, 2,
+        event_id="overflow-xau",
+    )
+    queue.push_tick(
+        "BTCUSD", "47002.00", "47003.00", None, 3, 3,
+        event_id="overflow-btc",
+    )
+
+    assert queue.overflow_symbols == {"BTCUSD", "XAUUSD"}
+    queue.mark_resynced("XAUUSD")
+    assert queue.overflow_fault is True
+    assert queue.fault_for("BTCUSD") == "QUEUE_OVERFLOW"
+    queue.mark_resynced("BTCUSD")
+    assert queue.overflow_fault is False
+
+
+def test_diag_feed_exposes_precision_failure_reason():
+    import main
+    from types import SimpleNamespace
+
+    class Queue:
+        def metrics(self):
+            return {"depth": 0, "overflow_fault": False}
+
+    spec = {
+        "digits": 2,
+        "pip_position": 1,
+        "pip_position_from_broker": True,
+        "raw_tick_size": "1000",
+        "tick_size_verified": False,
+        "tick_size_verification_status": "QUOTE_EVIDENCE_REJECTED",
+        "tick_size_verification_reason": "QUOTE_NOT_ALIGNED_TO_BROKER_TICK_SIZE",
+        "tick_size_quote_samples": 3,
+        "tick_size_observed_gcd": None,
+    }
+    fake_ct = SimpleNamespace(
+        ready=SimpleNamespace(is_set=lambda: True),
+        connection_epoch=1,
+        connected_at_ms=1,
+        last_event_ms=2,
+        symbols={"XAUUSD": 1, "BTCUSD": 2},
+        latest_tick_meta=lambda _sym: None,
+        symbol_spec=lambda _sym: spec,
+    )
+    old_ct = main.ct
+    old_get_zf = main._get_zf
+    old_runtime = dict(main._ZF_RUNTIME)
+    try:
+        main.ct = fake_ct
+        main._get_zf = lambda: (None, None)
+        main._ZF_RUNTIME["queue"] = Queue()
+        diagnostics = main._build_v6_telegram_diagnostics()
+        text = diagnostics["feed"]()
+        assert "QUOTE_NOT_ALIGNED_TO_BROKER_TICK_SIZE" in text
+        assert "raw_tick_size=1000" in text
+        assert "digits=2" in text
+    finally:
+        main.ct = old_ct
+        main._get_zf = old_get_zf
+        main._ZF_RUNTIME.clear()
+        main._ZF_RUNTIME.update(old_runtime)
