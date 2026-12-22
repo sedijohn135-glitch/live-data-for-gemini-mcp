@@ -2255,9 +2255,10 @@ def _build_v6_telegram_diagnostics() -> dict:
             spec = ct.symbol_spec(sym) or {}
             verified = spec.get("tick_size_verified", False)
             verification = (
-                f"tick_size_verified={verified} "
-                f"status={spec.get('tick_size_verification_status', 'UNKNOWN')} "
-                f"reason={spec.get('tick_size_verification_reason', 'NOT_AVAILABLE')} "
+            f"tick_size_verified={verified} "
+            f"status={spec.get('tick_size_verification_status', 'UNKNOWN')} "
+            f"source={spec.get('tick_size_source', 'UNKNOWN')} "
+            f"reason={spec.get('tick_size_verification_reason', 'NOT_AVAILABLE')} "
                 f"raw_tick_size={spec.get('raw_tick_size')} "
                 f"digits={spec.get('digits')} "
                 f"pip_position={spec.get('pip_position')} "

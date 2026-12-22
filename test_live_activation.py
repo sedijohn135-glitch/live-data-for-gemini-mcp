@@ -50,7 +50,6 @@ def test_decimal_broker_tick_size_payload_is_supported():
 
 def test_missing_or_inconsistent_metadata_never_verifies():
     for kwargs in (
-        {"raw": None},
         {"raw": 1000, "from_broker": False},
         {"raw": 1000, "digits": 3},
         {"raw": 0},
@@ -191,6 +190,32 @@ def test_global_overflow_fault_waits_for_all_affected_symbols():
     assert queue.fault_for("BTCUSD") == "QUEUE_OVERFLOW"
     queue.mark_resynced("BTCUSD")
     assert queue.overflow_fault is False
+
+
+def test_missing_tick_size_can_verify_from_digits_and_quote_gcd():
+    verifier, spec = _verifier(raw=None, digits=2, pip=2, from_broker=True)
+    assert spec["tick_size_source"] == "DERIVED_FROM_BROKER_DIGITS"
+    assert spec["tick_size_verified"] is False
+    for price in ("3593.26", "3593.27", "3593.29", "3593.30"):
+        verifier.observe(price, price)
+    assert spec["tick_size"] == "0.01"
+    assert spec["tick_size_verified"] is True
+    assert spec["tick_size_observed_gcd"] == "0.01"
+
+
+def test_missing_tick_size_still_requires_pip_position():
+    _verifier_result, spec = _verifier(
+        raw=None, digits=2, pip=2, from_broker=False
+    )
+    assert spec["tick_size_verified"] is False
+    assert spec["tick_size_verification_reason"] == "BROKER_PIP_POSITION_MISSING"
+
+
+def test_missing_tick_size_rejects_inconsistent_quotes():
+    verifier, spec = _verifier(raw=None, digits=2, pip=2, from_broker=True)
+    verifier.observe("3593.261", "3593.271")
+    assert spec["tick_size_verified"] is False
+    assert "QUOTE_NOT_ALIGNED" in spec["tick_size_verification_reason"]
 
 
 def test_diag_feed_exposes_precision_failure_reason():

@@ -36,12 +36,16 @@ def _metadata_error(
         or not 0 <= pip_position <= digits
     ):
         return None, "INVALID_BROKER_PIP_POSITION"
-    if raw_tick_size is None or isinstance(raw_tick_size, bool):
-        return None, "BROKER_TICK_SIZE_MISSING"
+
+    expected = Decimal(1).scaleb(-digits)
+    if raw_tick_size is None:
+        # IC Markets may omit tickSize while supplying valid digits/pipPosition.
+        # This is only a candidate until live quote GCD proves the increment.
+        return expected, None
+    if isinstance(raw_tick_size, bool):
+        return None, "INVALID_BROKER_TICK_SIZE"
 
     try:
-        # JSON integer tickSize uses cTrader's 1e-5 quote-unit representation.
-        # Decimal payloads are accepted only as direct decimal price units.
         if isinstance(raw_tick_size, int):
             tick_size = Decimal(raw_tick_size) / QUOTE_SCALE
         elif isinstance(raw_tick_size, str) and raw_tick_size.strip().isdigit():
@@ -58,7 +62,6 @@ def _metadata_error(
     if scaled != scaled.to_integral_value():
         return None, "TICK_SIZE_INCOMPATIBLE_WITH_SPOT_DECODER"
 
-    expected = Decimal(1).scaleb(-digits)
     if tick_size != expected:
         return None, (
             "TICK_SIZE_DIGITS_MISMATCH:"
@@ -87,6 +90,10 @@ class TickSizeVerifier:
             pip_position=pip_position,
             pip_position_from_broker=pip_position_from_broker,
         )
+        self.tick_size_source = (
+            "BROKER_TICK_SIZE" if raw_tick_size is not None else "DERIVED_FROM_BROKER_DIGITS"
+        )
+        self.spec["tick_size_source"] = self.tick_size_source
         self.tick_units = (
             int(self.tick_size * QUOTE_SCALE) if self.tick_size is not None else None
         )
@@ -162,7 +169,7 @@ class TickSizeVerifier:
             self.spec["tick_size_verified"] = True
             self.spec["tick_size_verification_status"] = "VERIFIED_FROM_BROKER_AND_QUOTES"
             self.spec["tick_size_verification_reason"] = (
-                "broker metadata valid and decoded quote GCD equals tick size"
+                f"{self.tick_size_source} validated by decoded quote GCD"
             )
         else:
             self.spec["tick_size_verification_reason"] = (
