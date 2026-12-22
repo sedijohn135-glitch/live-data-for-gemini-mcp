@@ -1253,9 +1253,65 @@ _ZF_RUNTIME = {
     "wakeup": None,
     "dispatch_wakeup": None,
     "last_cache_sync_ms": {},
+    "cache_sync_backoff_until_ms": {},
     "init_error": None,
     "config": None,
 }
+
+
+_CACHE_SYNC_BACKOFF_MS = 30_000
+
+
+def _zf_cache_sync_due(symbol: str, now: int) -> bool:
+    backoff = _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {})
+    return now >= backoff.get(symbol.upper(), 0)
+
+
+async def _zf_sync_symbol_cache(
+    symbol: str, now: int, bid: float | None = None
+) -> bool:
+    """Attempt one cache sync; suppress retries for 30s after any failure."""
+    sym = symbol.upper()
+    if not _zf_cache_sync_due(sym, now):
+        return False
+    try:
+        if bid is None:
+            _, bid, _ = await quote(sym)
+        if not bid:
+            return False
+        await _zf_warm_symbol_cache(sym, float(bid), now)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {})[sym] = (
+            now + _CACHE_SYNC_BACKOFF_MS
+        )
+        raise
+    _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {}).pop(sym, None)
+    return True
+
+
+def _zf_cache_sync_plan(active_syms: set[str], now: int) -> list[str]:
+    """Sync stale active symbols and every symbol with unresolved queue evidence."""
+    q = _ZF_RUNTIME["queue"]
+    metrics = q.metrics()
+    candidates = set(active_syms)
+    for key in (
+        "overflow_symbols",
+        "out_of_order_symbols",
+        "reconnect_uncertain_symbols",
+    ):
+        candidates.update(metrics.get(key) or ())
+    planned = []
+    for sym in candidates:
+        if not _zf_cache_sync_due(sym, now):
+            continue
+        last_sync = _ZF_RUNTIME.setdefault("last_cache_sync_ms", {}).get(sym, 0)
+        if q.resync_required(sym) or (
+            sym in active_syms and now - last_sync >= 60_000
+        ):
+            planned.append(sym)
+    return sorted(planned)
 
 
 def _zf_broker_specs() -> dict[str, dict]:
@@ -1482,7 +1538,7 @@ async def _zf_evaluate_symbol(
             if ingest_tick:
                 cache.ingest_tick(tick)
     if not cache.is_warmed(symbol) and tick is not None:
-        await _zf_warm_symbol_cache(symbol, float(tick.bid), now)
+        await _zf_sync_symbol_cache(symbol, now, bid=float(tick.bid))
 
     bars_by_tf = cache.bars_by_tf(symbol, now)
     fault = q.fault_for(symbol)
@@ -1724,17 +1780,16 @@ async def zf_v6_event_loop():
             was_connected = is_conn
             if not is_conn:
                 continue
-            # Refresh closed-bar cache off the hot path when >= 60s stale (fallback only; trendbar closes arrive immediately!)
-            for sym in active_syms:
-                last_sync = _ZF_RUNTIME["last_cache_sync_ms"].get(sym, 0)
-                needs_resync = q.resync_required(sym)
-                if needs_resync or now - last_sync >= 60_000:
-                    try:
-                        _, bid, _ = await quote(sym)
-                        if bid:
-                            await _zf_warm_symbol_cache(sym, bid, now)
-                    except Exception as e:
-                        log.warning("zf_v6 cache sync %s: %s", sym, e)
+            # Refresh stale active caches and resolve faults, including inactive symbols.
+            for sym in _zf_cache_sync_plan(active_syms, now):
+                try:
+                    await _zf_sync_symbol_cache(sym, now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.warning(
+                        "zf_v6 cache sync %s: %s; retry after 30s", sym, e
+                    )
             # Drain queued events strictly in chronological order
             events = q.drain_all()
             if not events:
