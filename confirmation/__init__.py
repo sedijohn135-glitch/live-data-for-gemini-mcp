@@ -135,6 +135,14 @@ def announce(box, now, cfg, note=""):
     groups = {}
     for rec in box["records"].values():
         if rec["state"] not in state.TERMINAL and not rec.get("announced"):
+            if rec.get("shadowCorrelationId"):
+                # A correlated legacy record tracks a Unified contract (shadowComparisonId):
+                # Unified owns the single authoritative registration acknowledgement for it
+                # ("SETUP REGISTERED — WATCHING"). The legacy follow notice must not send a
+                # second monitoring acknowledgement or label this pipeline as the analysis
+                # source; monitoring/state evaluation of the record itself is unchanged.
+                rec["announced"] = True
+                continue
             groups.setdefault(rec["id"].rsplit(":", 1)[0], []).append(rec)
     for recs in groups.values():
         st, src = recs[0]["setup"], source_tag(recs[0])
