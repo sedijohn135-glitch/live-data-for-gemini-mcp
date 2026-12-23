@@ -756,7 +756,22 @@ def export_json_schema() -> dict:
                     "sweep_sequence": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                     "sweep_timeframe": {"enum": list(VALID_TFS)},
                     "rejection_definition": {"type": "object"},
-                    "shadow_delta_requirement": {"type": "object"},
+                    "shadow_delta_requirement": {
+                        "type": "object",
+                        "description": (
+                            "C08 explicit Shadow Delta definition (timeframe must equal "
+                            "collection_requirements.sweep_timeframe). Optional doji_policy='REJECT' "
+                            "(operator policy): zero-body/doji candles (exact zero real body) NEVER "
+                            "satisfy Shadow Delta even with an enormous wick, and the numeric doji "
+                            "thresholds (doji_body_epsilon, doji_min_wick_size, doji_min_wick_range_share) "
+                            "are not required and not used; normal nonzero-body candles still require "
+                            "the directional rejection wick >= min_wick_to_body_ratio * body. Without "
+                            "doji_policy the explicit numeric doji fields remain required (legacy form)."
+                        ),
+                        "properties": {
+                            "doji_policy": {"enum": ["REJECT"]},
+                        },
+                    },
                     "displacement_definition": {"type": "object"},
                     "displacement_timeframe": {"enum": list(VALID_TFS)},
                     "displacement_candle_window": {
