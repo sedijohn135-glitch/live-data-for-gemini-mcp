@@ -27,26 +27,37 @@ def _shadow_delta_config_error(sd_req: dict) -> str | None:
     """C08 must be specified explicitly; never invent a timeframe or doji threshold."""
     if not isinstance(sd_req, dict):
         return "C08_SHADOW_DELTA_TIMEFRAME: shadow_delta_requirement must be an object"
+    doji_policy = sd_req.get("doji_policy")
+    if doji_policy is not None and doji_policy != "REJECT":
+        return "C08_SHADOW_DELTA_TIMEFRAME: invalid doji_policy (only \"REJECT\" is supported)"
     required = sd_req.get("required", True)
     if not isinstance(required, bool):
         return "C08_SHADOW_DELTA_TIMEFRAME: required must be a boolean"
     if not required:
         return None
-    required_keys = (
-        "timeframe", "min_wick_to_body_ratio", "doji_body_epsilon",
-        "doji_min_wick_size", "doji_min_wick_range_share",
-    )
+    # doji_policy="REJECT" (operator C08 policy): zero-body/doji candles never satisfy Shadow
+    # Delta, so the numeric doji thresholds are NOT required (no invented values). Without the
+    # policy the explicit numeric doji fields remain required (legacy form, behavior unchanged).
+    required_keys = ["timeframe", "min_wick_to_body_ratio"]
+    if doji_policy != "REJECT":
+        required_keys += ["doji_body_epsilon", "doji_min_wick_size", "doji_min_wick_range_share"]
     missing = [key for key in required_keys if sd_req.get(key) is None]
     if missing:
         return "C08_SHADOW_DELTA_TIMEFRAME: explicit parameters required: " + ", ".join(missing)
     try:
         min_ratio = to_decimal(sd_req["min_wick_to_body_ratio"])
-        doji_body_eps = to_decimal(sd_req["doji_body_epsilon"])
-        doji_min_wick = to_decimal(sd_req["doji_min_wick_size"])
-        doji_min_wick_share = to_decimal(sd_req["doji_min_wick_range_share"])
+        if doji_policy != "REJECT":
+            doji_body_eps = to_decimal(sd_req["doji_body_epsilon"])
+            doji_min_wick = to_decimal(sd_req["doji_min_wick_size"])
+            doji_min_wick_share = to_decimal(sd_req["doji_min_wick_range_share"])
     except ValueError as exc:
         return f"C08_SHADOW_DELTA_TIMEFRAME: invalid numeric parameter: {exc}"
-    if min_ratio < 0 or doji_body_eps < 0 or doji_min_wick < 0 or not Decimal("0") <= doji_min_wick_share <= Decimal("1"):
+    if min_ratio < 0:
+        return "C08_SHADOW_DELTA_TIMEFRAME: ratios/thresholds must be non-negative and doji wick share must be within 0..1"
+    if doji_policy != "REJECT" and (
+        doji_body_eps < 0 or doji_min_wick < 0
+        or not Decimal("0") <= doji_min_wick_share <= Decimal("1")
+    ):
         return "C08_SHADOW_DELTA_TIMEFRAME: ratios/thresholds must be non-negative and doji wick share must be within 0..1"
     return None
 
@@ -66,11 +77,36 @@ def evaluate_shadow_delta(bar: Bar, side: str, sd_req: dict) -> dict:
         return {"status": "NOT_APPLICABLE", "ratio": None, "is_doji": False, "detail": "shadow delta not required"}
 
     min_ratio = to_decimal(sd_req["min_wick_to_body_ratio"])
+    wick = bar.upper_wick if side.upper() == "SHORT" else bar.lower_wick
+    body = bar.body
+
+    if sd_req.get("doji_policy") == "REJECT":
+        # Operator C08 policy: zero-body/doji candles NEVER satisfy Shadow Delta — even with an
+        # enormous wick. No invented epsilon: zero-body is exact (body == 0, open == close).
+        # Normal nonzero-body candles keep the directional wick >= min_ratio * body rule.
+        if body <= 0:
+            return {
+                "status": "FAIL",
+                "ratio": "DOJI_REJECTED",
+                "is_doji": True,
+                "wick": str(wick),
+                "body": str(body),
+                "detail": "doji_policy=REJECT: zero-body candle never satisfies Shadow Delta",
+            }
+        ratio = wick / body
+        ok = ratio >= min_ratio
+        return {
+            "status": "PASS" if ok else "FAIL",
+            "ratio": str(ratio.quantize(Decimal("0.01"))),
+            "is_doji": False,
+            "wick": str(wick),
+            "body": str(body),
+            "detail": f"wick/body={ratio:.2f} (min {min_ratio})",
+        }
+
     eps = to_decimal(sd_req["doji_body_epsilon"])
     min_w = to_decimal(sd_req["doji_min_wick_size"])
     min_sh = to_decimal(sd_req["doji_min_wick_range_share"])
-    wick = bar.upper_wick if side.upper() == "SHORT" else bar.lower_wick
-    body = bar.body
 
     if body <= eps:
         wick_share = (wick / bar.range) if bar.range > 0 else Decimal("0")
