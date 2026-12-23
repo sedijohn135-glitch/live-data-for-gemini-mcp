@@ -26,6 +26,16 @@ from .conditions import validate_condition
 from .conflicts import STRATEGY_CONFLICTS
 from .decimal_utils import SymbolSpec, fmt_price, validate_tick_price
 from .models import ENTRY_MODEL_REGISTRY
+from .standard_profile import (
+    BODY_BOUNDARY_MODEL_IDS,
+    STANDARD_ATR_PERIOD,
+    STANDARD_DISPLACEMENT_PROFILE_ID,
+    STANDARD_MIN_ATR_MULTIPLE,
+    STANDARD_MIN_BODY_RATIO,
+    STANDARD_MIN_FVG_SIZE_RULE,
+    VERIFIED_MIN_TICK_BY_SYMBOL,
+    standard_displacement_profile_report,
+)
 
 REQUIRED_SECTIONS = (
     "identity",
@@ -817,22 +827,75 @@ def export_json_schema() -> dict:
                     "displacement_definition": {
                         "type": "object",
                         "description": (
-                            "C05 explicit displacement definition. Required keys (enforced during "
-                            "collection evaluation, not at registration): atr_period (int >= 1), "
-                            "min_atr_multiple (> 0), min_body_ratio (0..1), require_fvg (bool), "
-                            "min_fvg_size (>= 0). When require_fvg is true, fvg_boundary_mode must be "
-                            "explicitly 'WICK' or 'BODY' (C07). Models #1/#6/#7/#8 (incl. ICT 2022, "
-                            "model #1) MANDATE 'BODY' - a 'WICK' value is blocked and forced to "
-                            "'BODY' at evaluation, so model #1 contracts should declare "
-                            "fvg_boundary_mode: 'BODY' here."
+                            "C05 explicit displacement definition. The object itself is REQUIRED at "
+                            "registration ('collection_requirements.displacement_definition: missing "
+                            "required field'), and EVERY key below is required with an explicit "
+                            "value: a contract that omits one FAILS CLOSED at collection evaluation "
+                            "with 'C05_DISPLACEMENT_DEFINITION: explicit parameters required: ...'. "
+                            "The server NEVER auto-fills or defaults them (no hidden fallback). The "
+                            "standard executor values are defined once by "
+                            + STANDARD_DISPLACEMENT_PROFILE_ID
+                            + " (see the top-level standard_displacement_profile section of this "
+                              "schema) - COPY THOSE VALUES UNCHANGED and do NOT call market-data "
+                              "tools to compute or optimize ATR thresholds per setup. When require_fvg "
+                              "is true, fvg_boundary_mode must be explicitly 'WICK' or 'BODY' (C07). "
+                              "Models #1/#6/#7/#8 (incl. ICT 2022, model #1) MANDATE 'BODY' - a "
+                              "'WICK' value is blocked and forced to 'BODY' at evaluation, so model "
+                              "#1 contracts declare fvg_boundary_mode: 'BODY' here. Force measurement "
+                              "is closed-candle RANGE >= min_atr_multiple x ATR(atr_period) plus "
+                              "real-body/range >= min_body_ratio (range-based, not body-only)."
                         ),
                         "properties": {
-                            "atr_period": {"type": "integer", "minimum": 1},
-                            "min_atr_multiple": {"type": ["string", "number"]},
-                            "min_body_ratio": {"type": ["string", "number"]},
-                            "require_fvg": {"type": "boolean"},
-                            "min_fvg_size": {"type": ["string", "number"]},
-                            "fvg_boundary_mode": {"enum": ["WICK", "BODY"]},
+                            "atr_period": {
+                                "type": "integer", "minimum": 1,
+                                "description": (
+                                    "Standard profile value: "
+                                    + str(STANDARD_ATR_PERIOD)
+                                    + " (mean True Range over the closed bars strictly before the "
+                                      "candidate candle; no look-ahead)."
+                                ),
+                            },
+                            "min_atr_multiple": {
+                                "type": ["string", "number"],
+                                "description": (
+                                    "Standard profile value: \"" + STANDARD_MIN_ATR_MULTIPLE
+                                    + "\" - closed candle RANGE must reach this multiple of ATR"
+                                      "(atr_period). Not a body-only requirement."
+                                ),
+                            },
+                            "min_body_ratio": {
+                                "type": ["string", "number"],
+                                "description": (
+                                    "Standard profile value: \"" + STANDARD_MIN_BODY_RATIO
+                                    + "\" - real body / candle range must reach this ratio."
+                                ),
+                            },
+                            "require_fvg": {
+                                "type": "boolean",
+                                "description": (
+                                    "Standard profile value: true (a directional FVG must be left by "
+                                    "the displacement candle)."
+                                ),
+                            },
+                            "min_fvg_size": {
+                                "type": ["string", "number"],
+                                "description": (
+                                    "Standard profile value: " + STANDARD_MIN_FVG_SIZE_RULE
+                                    + " for the contract symbol - \""
+                                    + VERIFIED_MIN_TICK_BY_SYMBOL["XAUUSD"]
+                                    + "\" verified for the supported XAUUSD/BTCUSD feed. Never "
+                                      "hardcode that constant blindly for another symbol."
+                                ),
+                            },
+                            "fvg_boundary_mode": {
+                                "enum": ["WICK", "BODY"],
+                                "description": (
+                                    "Model-specific (C07): \"BODY\" is mandated for models "
+                                    + "/".join(f"#{m}" for m in BODY_BOUNDARY_MODEL_IDS)
+                                    + " (incl. model #1, ICT 2022); every other model must state "
+                                      "'WICK' or 'BODY' explicitly."
+                                ),
+                            },
                         },
                     },
                     "displacement_timeframe": {"enum": list(VALID_TFS)},
@@ -971,4 +1034,8 @@ def export_json_schema() -> dict:
                 },
             }
         },
+        # Task 22C: the single source of truth for the standard executor displacement
+        # measurement parameters. Expository only - it never relaxes validation and is never
+        # injected into a submitted contract (no hidden fallback).
+        "standard_displacement_profile": standard_displacement_profile_report(),
     }

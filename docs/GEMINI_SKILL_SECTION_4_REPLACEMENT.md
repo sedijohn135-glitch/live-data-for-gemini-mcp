@@ -23,8 +23,20 @@ Before printing a Format B card (`NO TRADE`), call `get_v6_contract_schema` once
 - **NEVER** omit `execution_json` in `UNIFIED_PAPER` or `UNIFIED_LIVE` — incomplete legacy flat calls are rejected/non-executable.
 - **NEVER** send deprecated `contract_version: "6.0"` — v6.1 rejects `"6.0"` explicitly.
 - **NEVER** invent missing rules or self-approve unresolved conflicts (`C01`–`C14`) — omit `conflict_resolutions` unless explicitly signed off by the server operator.
-- **Models `#1, #6, #7, #8` strictly require `fvg_boundary_mode: "BODY"`**; contract `"WICK"` overrides are blocked. For model #1 (ICT 2022) the **operative field is `collection_requirements.displacement_definition.fvg_boundary_mode: "BODY"`** (with `require_fvg: true`) — it is read during collection evaluation; declare `pda_context.opposing_fvg_rules.boundary_mode: "BODY"` and `execution_model.model_parameters.fvg_boundary_mode: "BODY"` as well, and (when conflict resolutions are approved) `C07_FVG_BOUNDARY_BODY_VS_WICK: "BODY_BOUNDARY"`. A `"WICK"` value is never rejected at registration — it is blocked and forced to `"BODY"` during evaluation, and a **missing** `fvg_boundary_mode` while `require_fvg: true` blocks evaluation entirely (`C07_FVG_BOUNDARY_BODY_VS_WICK: displacement_definition.fvg_boundary_mode must be 'WICK' or 'BODY'`).
+- **Models `#1, #6, #7, #8` strictly require `fvg_boundary_mode: "BODY"`**; contract `"WICK"` overrides are blocked. For model #1 (ICT 2022) the **operative field is `collection_requirements.displacement_definition.fvg_boundary_mode: "BODY"`** (with `require_fvg: true`) — it is read during collection evaluation; declare `pda_context.opposing_fvg_rules.boundary_mode: "BODY"` and `execution_model.model_parameters.fvg_boundary_mode: "BODY"` as well, and (when conflict resolutions are approved) `C07_FVG_BOUNDARY_BODY_VS_WICK: "BODY_BOUNDARY"`. A `"WICK"` value is never rejected at registration — it is blocked and forced to `"BODY"` during evaluation. A **missing** `fvg_boundary_mode` while `require_fvg: true` behaves differently by model: for models `#1`/`#6`/`#7`/`#8` the BODY mandate itself supplies the boundary (evaluation still runs with `BODY`), whereas for every **other** model it blocks evaluation entirely (`C07_FVG_BOUNDARY_BODY_VS_WICK: displacement_definition.fvg_boundary_mode must be 'WICK' or 'BODY'`). Always declare it explicitly anyway — the standard profile below fixes it to `"BODY"` for model `#1`.
 - **Nested item shapes enforced at registration** (the validator's exact dotted paths): every `trap_context.required_liquidity_events[]` item MUST be an object with required `side` (`"BSL"` or `"SSL"`) and `level` (tick-aligned price); every `pda_context.existing_opposing_fvgs[]` item MUST be an object with required `lower` and `upper` (tick-aligned prices, `lower < upper`) — use **`lower`/`upper`, NEVER `low`/`high`**.
+- **Standard executor displacement profile — COPY UNCHANGED, never optimize (`MASTER_V6_STANDARD_DISPLACEMENT_V1`)**. Gemini supplies the real zones, SL/TP, model and setup-specific rules; the standard *executor measurement* parameters are defined once by the server and returned by `get_v6_contract_schema` under `standard_displacement_profile` (also `schema.standard_displacement_profile`). Copy these exact values into `collection_requirements.displacement_definition` of every applicable executable contract:
+  - `"atr_period": 14`
+  - `"min_atr_multiple": "1.0"`
+  - `"min_body_ratio": "0.60"`
+  - `"require_fvg": true`
+  - `"min_fvg_size": "0.01"` for the supported `XAUUSD`/`BTCUSD` feed (one verified broker minimum tick, broker digits = 2) — never hardcode that constant blindly for another symbol; use that symbol's verified broker minimum tick.
+  - `"fvg_boundary_mode"` stays **model-specific**: `"BODY"` for model `#1` (ICT 2022) and the other BODY-mandated models (`#6`, `#7`, `#8`); every other model must state `"WICK"` or `"BODY"` explicitly (C07).
+  - **NEVER call market-data tools (`get_market_data`, `get_prices`) to compute, tune or optimize ATR thresholds for an individual setup.** No per-analysis parameter optimization, no invented thresholds.
+  - Force measurement performed by Unified later, from real **closed** LTF candles: closed displacement-candle **range** ≥ `1.0` × `ATR(14)` **and** real-body/range ≥ `0.60` **plus** the required directional FVG. `1.0` ATR means the candle **range** reaches 1.0 × ATR — it is **not** reinterpreted as requiring the real body alone to exceed ATR.
+  - The server never auto-fills these values: the persisted contract stays complete and explicit. Omitting `displacement_definition` is rejected at registration (`collection_requirements.displacement_definition: missing required field`), and omitting any of its quantitative keys fails closed at collection evaluation (`C05_DISPLACEMENT_DEFINITION: explicit parameters required: ...`) — there is no hidden fallback, and existing explicitly supplied operator values remain accepted unchanged (this profile is the standard to copy, not a new gate).
+  - `sweep`, `displacement`, `FVG` and `MSS` are **PENDING at registration** — a registered contract never claims they occurred. Unified performs every later measurement itself from real closed candles; registration never fabricates an `ENTER NOW`.
+  - This is an **explicit initial operational profile** — not a claim that these exact numbers existed in the original MASTER V6 skill, and not a claim that they are statistically optimal.
 - **`final_gates.minimum_rr` must be a plain positive decimal number or null** (e.g. `"2.0"`); ratio notation like `"2:1"` or `"2.0R"` is rejected with an exact field error. `final_gates.dual_target_rr` (when present) must be `{"tp1_min_rr": "<number>", "dol_min_rr": "<number>"}`.
 - Populate all 8 required contract sections (`identity`, `original_levels`, `ilos_context`, `trap_context`, `collection_requirements`, `pda_context`, `execution_model`, `final_gates`) using structured AST combinators (`ALL_OF`, `ANY_OF`, `SEQUENCE`, `IF_THEN`, `NOT`).
 - HTF alignment facts `d1_aligned` / `h4_aligned` / `h1_aligned` are **tri-state**: `true` (HTF available and aligned), `false` (HTF available and affirmatively opposed), `null` (HTF data unavailable). A `null` fact evaluates as UNKNOWN and can never satisfy a condition via `equals: false` — never write `thesis_invalidation_conditions` that treat missing HTF data as misalignment.
@@ -114,12 +126,12 @@ The server is strictly read-only and NEVER places broker orders (manual MT5 exec
       "doji_min_wick_range_share": "0.5"
     },
     "displacement_definition": {
-      "atr_period": 5,
-      "min_atr_multiple": "1.5",
+      "atr_period": 14,
+      "min_atr_multiple": "1.0",
       "min_body_ratio": "0.60",
       "require_fvg": true,
       "fvg_boundary_mode": "BODY",
-      "min_fvg_size": "10.00"
+      "min_fvg_size": "0.01"
     },
     "displacement_timeframe": "M1",
     "displacement_candle_window": [1, 3],
@@ -272,12 +284,12 @@ The server is strictly read-only and NEVER places broker orders (manual MT5 exec
       "doji_min_wick_range_share": "0.5"
     },
     "displacement_definition": {
-      "atr_period": 5,
-      "min_atr_multiple": "1.5",
+      "atr_period": 14,
+      "min_atr_multiple": "1.0",
       "min_body_ratio": "0.60",
       "require_fvg": true,
       "fvg_boundary_mode": "WICK",
-      "min_fvg_size": "10.00"
+      "min_fvg_size": "0.01"
     },
     "displacement_timeframe": "M1",
     "displacement_candle_window": [1, 3],

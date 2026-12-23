@@ -54,6 +54,11 @@ from zf_v6.market_feed import Bar as ZFBar, Tick as ZFTick
 from zf_v6.models import list_model_registry as zf_model_registry
 from zf_v6.outbox import OutboxDispatcher
 from zf_v6.policy import export_policy_matrix as zf_policy_matrix
+from zf_v6.standard_profile import (
+    STANDARD_DISPLACEMENT_PROFILE_ID,
+    standard_displacement_profile_report,
+    verify_supported_feed_ticks,
+)
 from zf_v6.post_signal import PostSignalMonitor
 from zf_v6.registration_ack import maybe_enqueue_registration_ack
 from zf_v6.shadow import (
@@ -2249,12 +2254,16 @@ async def _run_v6_status() -> str:
 async def _run_v6_contract_schema() -> str:
     """Read-only: returns the canonical JSON Schema for `watch_v6(execution_json=...)`,
     the 22-model entry registry (SUPPORTED / NEEDS_CLARIFICATION / UNSUPPORTED),
-    and the C01-C14 strategy conflict report (default fail-closed)."""
+    the C01-C14 strategy conflict report (default fail-closed), and the versioned standard
+    executor displacement profile (Task 22C) whose values must be copied UNCHANGED."""
     return json.dumps({
         "schema": zf_export_schema(),
         "models": zf_model_registry(),
         "conflicts": zf_conflict_report(),
         "policy_matrix": zf_policy_matrix(),
+        "standard_displacement_profile": standard_displacement_profile_report(),
+        "standard_displacement_profile_id": STANDARD_DISPLACEMENT_PROFILE_ID,
+        "standard_displacement_profile_tick_verification": verify_supported_feed_ticks(),
     }, ensure_ascii=False, indent=2)
 
 

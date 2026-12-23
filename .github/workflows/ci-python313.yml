@@ -64,7 +64,8 @@ jobs:
             test_phase5c.py \
             test_phase5d_stress.py \
             test_phase6_production_readiness.py test_queue_hotfix.py \
-            test_watch_v6_validation_errors.py
+            test_watch_v6_validation_errors.py \
+            test_standard_displacement_profile.py
           do
             echo "=== $f ==="
             python "$f"
