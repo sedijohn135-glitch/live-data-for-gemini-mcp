@@ -330,6 +330,10 @@ class ZeroFloatEngine:
             "gate_matrix": {},
             "blocking_reasons": [],
             "last_trap_phase": contract["trap_context"]["trap_phase"],
+            # Task 21: contracts registered by notification-aware code may generate Unified
+            # lifecycle notifications on their first genuinely observed transitions (old
+            # contracts never replay current states as historical notifications).
+            "lifecycle_notify_new_contract": True,
         }
         self.db.upsert_setup({
             "setup_id": setup_id,

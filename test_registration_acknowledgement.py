@@ -27,7 +27,7 @@ from confirmation import state as cstate
 from zf_v6.db import ZFDatabase
 from zf_v6.engine import ZeroFloatEngine
 from zf_v6.market_feed import Tick
-from zf_v6.outbox import OutboxDispatcher
+from zf_v6.outbox import OutboxDispatcher, is_informational
 from zf_v6.registration_ack import (
     DEFAULT_SOURCE_LABEL,
     build_registration_ack_text,
@@ -252,7 +252,7 @@ def check_shadow_record_not_source_and_no_second_enter_now():
     disp = OutboxDispatcher(db, tu.PAPER_CFG)
     asyncio.run(disp.dispatch_registration_acks(send_fn=_ok_send, now_ms_fn=lambda: T0 + 2000))
     assert len(_SENT) == 1 and "ENTER NOW" not in _SENT[0]
-    assert [i for i in db.list_outbox() if not is_registration_ack(i)] == []  # no ENTER NOW outbox item
+    assert [i for i in db.list_outbox() if not is_informational(i)] == []  # no ENTER NOW outbox item (NOTIF: allowed - Task 21)
     db.close()
     print("PASS check_shadow_record_not_source_and_no_second_enter_now")
 
@@ -327,7 +327,7 @@ def check_ack_does_not_alter_flags_or_entry_gating():
     assert row_flags_before == row_flags_after, (row_flags_before, row_flags_after)
     assert out2.should_enqueue_outbox is False and out2.should_emit_live is False
     assert out2.first_eligible_event_ts_ms is None and out2.alert_dispatch_ts_ms is None
-    assert [i for i in db.list_outbox() if not is_registration_ack(i)] == []  # no ENTER NOW item
+    assert [i for i in db.list_outbox() if not is_informational(i)] == []  # no ENTER NOW item (NOTIF: allowed - Task 21)
     # the ack item itself carries NO entry/dispatch evidence
     item = _reg_items(db)[0]
     assert item["candidate_exec_price"] == "" and item["confirmation_ts_ms"] == 0

@@ -129,7 +129,8 @@ def check_cold_htf_eval_unknown_watching_active_no_park():
     assert row["engine_status"] == "WATCHING", row["engine_status"]
     assert not row["needs_reanalysis_reason"], row["needs_reanalysis_reason"]
     assert [r["setup_id"] for r in db.list_setups(active_only=True)] == ["BTC-HTF-AVAIL"]
-    assert db.list_outbox() == []
+    # Never an ENTER NOW item (informational Unified lifecycle notifications allowed - Task 21).
+    assert [i for i in db.list_outbox() if not i["outbox_id"].startswith("NOTIF:")] == []
     db.close()
     print("PASS check_cold_htf_eval_unknown_watching_active_no_park")
 

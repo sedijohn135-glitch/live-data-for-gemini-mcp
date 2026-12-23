@@ -59,7 +59,9 @@ def _assert_no_fabrication(out, db):
     assert out.zero_float_status != "PASS", out.zero_float_status
     assert out.should_enqueue_outbox is False and out.should_emit_live is False, out
     assert out.first_eligible_event_ts_ms is None, out.first_eligible_event_ts_ms
-    assert db.list_outbox() == [], db.list_outbox()   # never a late / phantom ENTER NOW
+    # Never a late / phantom ENTER NOW (informational Unified lifecycle notifications from
+    # genuinely observed transitions are allowed - Task 21).
+    assert [i for i in db.list_outbox() if not i["outbox_id"].startswith("NOTIF:")] == [], db.list_outbox()
 
 
 def check_fresh_future_long_below_price_stays_watching():
@@ -113,7 +115,7 @@ def check_second_evaluation_still_processes_same_setup():
     assert out1.engine_status == "WATCHING" and out2.engine_status == "WATCHING", (out1.engine_status, out2.engine_status)
     assert out2.gate_matrix, "second evaluation must process the full gate matrix again"
     assert out2.technical_confirmation_ts_ms is None and out2.first_eligible_event_ts_ms is None
-    assert db.list_outbox() == []
+    assert [i for i in db.list_outbox() if not i["outbox_id"].startswith("NOTIF:")] == []
     assert [r["setup_id"] for r in db.list_setups(active_only=True)] == ["BTC-SCEN-B-LONG"]
     db.close()
     print("PASS check_second_evaluation_still_processes_same_setup")
@@ -157,7 +159,13 @@ def check_genuine_late_confirmation_still_missed_entry_do_not_chase():
     assert out2.engine_status == "MISSED_ENTRY" and out2.final_decision == "MISSED_ENTRY", (out2.engine_status,)
     assert out2.technical_confirmation_ts_ms is not None                    # the evidence that made it genuine
     assert any("never chase" in r for r in out2.blocking_reasons), out2.blocking_reasons  # DO NOT CHASE
-    assert out2.should_enqueue_outbox is False and db.list_outbox() == []   # never a late ENTER NOW
+    # Never a late ENTER NOW: the only outbox items are informational Unified lifecycle
+    # notifications (Task 21): the TECHNICALLY CONFIRMED wait notice from out1 and the
+    # MISSED ENTRY / DO NOT CHASE notice from out2 - never an ENTER NOW candidate.
+    assert out2.should_enqueue_outbox is False
+    obx = db.list_outbox()
+    assert all(i["outbox_id"].startswith("NOTIF:") for i in obx), obx
+    assert any(i["outbox_id"].startswith("NOTIF:MISSED_ENTRY:") for i in obx), obx
     db.close()
     print("PASS check_genuine_late_confirmation_still_missed_entry_do_not_chase")
 
@@ -182,7 +190,9 @@ def check_genuine_late_engine_and_eligibility_paths_preserved():
     res = pipe.rearm_after_aborted_dispatch("BTC-SCEN-A-SHORT", 1, "STALE_OUT_OF_RANGE", T0 + 16 * MIN)
     assert res["action"] == "MARKED_MISSED_ENTRY", res
     assert db.get_setup("BTC-SCEN-A-SHORT", 1)["engine_status"] == "MISSED_ENTRY"
-    assert db.list_outbox() == []                                           # never a late ENTER NOW
+    # Never a late ENTER NOW: only the informational MISSED ENTRY notification may be queued.
+    obx = db.list_outbox()
+    assert all(i["outbox_id"].startswith("NOTIF:MISSED_ENTRY:") for i in obx), obx
     db.close()
     print("PASS check_genuine_late_engine_and_eligibility_paths_preserved")
 
@@ -209,7 +219,8 @@ def check_model_boundary_late_verdict_preserved():
     # and the same model-level verdict with NO prior confirmation/eligibility must stay WATCHING:
     out = _eval(pipe, "BTC-SCEN-A-SHORT", tu.synth_btc_short_bars(stage="TOUCH_ONLY"), "46850.00", "46851.00", T0 + 15 * MIN)
     assert out.engine_status == "WATCHING", out.engine_status
-    assert out.technical_confirmation_ts_ms is None and db.list_outbox() == []
+    assert out.technical_confirmation_ts_ms is None
+    assert [i for i in db.list_outbox() if not i["outbox_id"].startswith("NOTIF:")] == []
     db.close()
     print("PASS check_model_boundary_late_verdict_preserved")
 

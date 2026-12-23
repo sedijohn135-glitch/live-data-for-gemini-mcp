@@ -4,7 +4,8 @@ Covers:
 1. Safe in-place upgrade path (LEGACY_COMPATIBILITY, UNIFIED_SHADOW, UNIFIED_PAPER, UNIFIED_LIVE).
 2. Existing Railway env-var compatibility (unset OPERATING_MODE -> LEGACY_COMPATIBILITY keeps PR #35 alerts alive!).
 3. UNIFIED_SHADOW isolation, zero duplicate broker subscriptions, zero live delivery from the unified shadow engine,
-   deliberate preservation of the legacy confirmation route as the sole live Telegram authority, and honest
+   preservation of the legacy confirmation route's evaluation/Supervisor/shadow comparison while Unified v6.1 is the
+   sole user-facing Telegram authority for correlated contracts (Task 21 cutover), and honest
    SHADOW_CONTRACT_INCOMPLETE logging without fabricating missing strategy definitions.
 4. DATA_DIR -> <DATA_DIR>/zf_v6.db derivation, ZF_V6_DB_PATH override, non-interference with state.json,
    migration 005, restart recovery & duplicate suppression.
@@ -574,7 +575,7 @@ async def test_7_shadow_same_setup_correlation():
                 with mock.patch.object(main, "_zf_warm_symbol_cache", new=mock.AsyncMock(return_value=None)):
                     reply = await main._run_watch_v6(symbol="BTCUSD", execution_json=json.dumps(c))
             assert "Correlated legacy record BTC-SCEN-A-SHORT:v1 registered" in reply, reply
-            assert "legacy confirmation remains sole live Telegram authority" in reply
+            assert "legacy Telegram notifications for it are suppressed (Unified v6.1 is sole authority)" in reply, reply
 
             # Verify EXACT 1:1 correlation & identical unmodified original levels
             corr_id = "BTC-SCEN-A-SHORT:v1"

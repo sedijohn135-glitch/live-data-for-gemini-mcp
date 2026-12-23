@@ -59,7 +59,8 @@ def _assert_still_watching_and_fabrication_free(out, db, setup_id):
     assert out.zero_float_status != "PASS"
     assert out.should_enqueue_outbox is False and out.should_emit_live is False
     assert out.first_eligible_event_ts_ms is None
-    assert db.list_outbox() == []
+    # Never an ENTER NOW item (informational Unified lifecycle notifications allowed - Task 21).
+    assert [i for i in db.list_outbox() if not i["outbox_id"].startswith("NOTIF:")] == []
     row = db.get_setup(setup_id, 1)
     assert row["engine_status"] == "WATCHING"
     assert not row["needs_reanalysis_reason"]

@@ -275,8 +275,15 @@ def unfollow(box, symbol, v13=False):
 
 def act(box, rec, actions, now, cfg):
     """The follow-up's actions: a message to queue, or a new setup born from it (a stop hunt, a retest)."""
+    correlated = state.is_unified_correlated(box, rec)
     for a in actions:
         if a[0] == "send":
+            if correlated:
+                # Task 21: follow-up/after messages (trade health, stop hunt, outcome, retest)
+                # for a Unified-correlated record stay internal - Unified owns every
+                # user-facing lifecycle notification. Evaluation/persistence is unchanged.
+                JOURNAL.write("follow_suppressed", setupId=rec["id"], text=a[1])
+                continue
             box["outbox"].append([now, a[1]])
             JOURNAL.write("follow", setupId=rec["id"], text=a[1])
             continue
@@ -286,7 +293,9 @@ def act(box, rec, actions, now, cfg):
             new.update(announced=True, quietTouch=raw["source"] == "STOP_HUNT", origin=rec["id"])
         elif text:
             text += f"\n(Setup-i i ri u refuzua nga agjenti i hyrjes: {rep['summary']})"
-        if text:
+        if text and not correlated:
+            # The derived setup dict copies shadowCorrelationId, so the derived record itself
+            # is correlated too - Unified owns its notifications as well (Task 21).
             box["outbox"].append([now, text])
         JOURNAL.write("derived", setupId=raw["setupId"], origin=rec["id"], accepted=bool(new), text=text)
     del box["outbox"][:-state.OUTBOX]

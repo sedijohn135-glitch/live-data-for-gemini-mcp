@@ -98,11 +98,45 @@ def trade_text(st, ev, head, when):
     return f"⏱ {head} · NDJEKJA MBAROI\n7 ditë pa SL dhe pa TP{n}: boti nuk e ndjek më; vendos vetë në MT5."
 
 
+def _unified_correlated_texts(box):
+    """Correlation ids of persisted Unified v6.1 contracts maintained on the confirmation box by
+    main.py (Task 21). Empty tuple when absent. Kept dependency-free to avoid an import cycle
+    with the confirmation package."""
+    ids = box.get("unifiedCorrelationIds") if isinstance(box, dict) else None
+    return tuple(c for c in ids if isinstance(c, str) and c) if isinstance(ids, list) else ()
+
+
+def _text_mentions_any(text, corr_ids):
+    """True when the message text carries one of the correlation ids as a whole id (a trailing
+    digit continues a longer version number, e.g. "X:v1" must not match "X:v10")."""
+    for cid in corr_ids:
+        start = text.find(cid)
+        while start != -1:
+            nxt = text[start + len(cid):start + len(cid) + 1]
+            if not nxt.isdigit():  # end of string or a non-digit separator: a whole-id match
+                return True
+            start = text.find(cid, start + 1)
+    return False
+
+
 async def flush(box, now, send_fn, save_fn):
     """The queued messages, oldest first, until Telegram refuses one (it is retried at the next look); a message
-    that waited 2+ minutes says so."""
+    that waited 2+ minutes says so.
+
+    Task 21 central send boundary: a pending message that belongs to a Unified-correlated
+    contract (its text carries a persisted correlation id, e.g. "Setup ID: <setup_id>:v<version>")
+    is dropped unsent - including messages queued before a service restart. Unified v6.1 is the
+    sole user-facing Telegram authority for correlated contracts; non-correlated legacy-flat
+    messages keep their exact existing behavior."""
     while box["outbox"]:
         queued, msg = box["outbox"][0]
+        corr_ids = _unified_correlated_texts(box)
+        if corr_ids and _text_mentions_any(msg, corr_ids):
+            log_suppressed = box.setdefault("suppressedCorrelated", 0)
+            box["suppressedCorrelated"] = int(log_suppressed) + 1
+            box["outbox"].pop(0)
+            save_fn()
+            continue
         late = (now - queued) // MIN
         if not await send_fn(f"⚠️ I VONUAR {late} min (Telegram nuk e mori në kohë)\n{msg}" if late >= 2 else msg):
             break

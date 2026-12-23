@@ -29,6 +29,7 @@ from .conflicts import unresolved_conflict_entries
 from .contract import is_legacy_contract, parse_and_validate_contract
 from .db import ZFDatabase
 from .decimal_utils import SymbolSpec, fmt_price, fmt_ratio, to_decimal
+from . import lifecycle_notify as ln
 from .market_feed import Bar, Tick, executable_quote
 from .shared_facts import build_shared_facts
 
@@ -80,6 +81,7 @@ def format_unified_telegram_ticket(
 
     lines = [
         "🟢 REAL CONFIRMATION — ENTER NOW",
+        "Authority: Unified v6.1",
         "",
         f"{ident['symbol']} | {side_word}",
         f"{quote_label}: {risk['executable_price']}",
@@ -266,6 +268,10 @@ class UnifiedV6Pipeline:
             "gate_matrix": {},
             "blocking_reasons": [],
             "last_trap_phase": contract["trap_context"]["trap_phase"],
+            # Task 21: contracts registered by notification-aware code may generate Unified
+            # lifecycle notifications on their first genuinely observed transitions (old
+            # contracts never replay current states as historical notifications).
+            "lifecycle_notify_new_contract": True,
         }
         self.db.upsert_setup({
             "setup_id": sid,
@@ -332,6 +338,12 @@ class UnifiedV6Pipeline:
         ident = contract["identity"]
         spec = SymbolSpec.from_dict(contract["symbol_spec"])
         side, symbol = ident["side"], ident["symbol"]
+        # Task 21 transition capture (before this evaluation mutates state): lifecycle
+        # notifications fire only on genuinely observed transitions, never on replayed
+        # current states (no backfill of old setups merely because the code was deployed).
+        prev_engine_status = row["engine_status"]
+        prev_zone_obs = state.get("zone_touch_last_observed")
+        new_contract = bool(state.get("lifecycle_notify_new_contract"))
 
         if is_legacy_contract(contract):
             return self._terminal(setup_id, setup_version, symbol, side, "CANCELLED", "LEGACY_NON_EXECUTABLE",
@@ -357,6 +369,13 @@ class UnifiedV6Pipeline:
                     row["invalidation_ts_ms"] = inv_post["invalidation_ts_ms"]
                     row["updated_at_ms"] = now_ms
                     self.db.upsert_setup(row)
+                    if prev_engine_status not in ("INVALIDATED", "POST_CONFIRM_INVALIDATED"):
+                        try:
+                            ln.maybe_enqueue_lifecycle_notification(
+                                self.db, contract, ln.KIND_INVALIDATED, now_ms,
+                                reason=row["invalidation_reason"], mode=self.config.mode)
+                        except Exception:
+                            pass  # informational notification; never breaks evaluation/gates
                 return self._terminal(setup_id, setup_version, symbol, side, "POST_CONFIRM_INVALIDATED",
                                       "POST_CONFIRM_INVALIDATED", [inv_post["reason"]], state)
             return UnifiedOutcome(
@@ -722,6 +741,50 @@ class UnifiedV6Pipeline:
                 should_enqueue = True
                 should_emit_live = (outbox_state == "PENDING")
 
+        # Unified-owned lifecycle notifications (Task 21): at most ONE per evaluation from the
+        # genuinely observed transition, with the required coalescing priority
+        # (ENTER NOW > MISSED ENTRY > INVALIDATED/EXPIRED > TECHNICALLY CONFIRMED > ZONE TOUCHED).
+        # ENTER NOW is never a notification here (the ticket + outbox item is that event; in
+        # UNIFIED_SHADOW/paper it stays suppressed and is NOT replaced by a legacy ENTER NOW).
+        # Informational only: never sets setup_valid/confirmation_complete/execution_valid and
+        # never creates entry/dispatch evidence.
+        zone_touched_now = bool(shared["zone_touched"])
+        tech_conf_now_set = state.get("technical_confirmation_ts_ms") is not None
+        notif_kind = ln.select_lifecycle_notification(
+            enter_now=enter_now,
+            eng_status=eng_status,
+            prev_engine_status=prev_engine_status,
+            confirmation_complete=confirmation_complete,
+            tech_conf_now_set=tech_conf_now_set,
+            zone_touched_now=zone_touched_now,
+            prev_zone_obs=prev_zone_obs,
+            new_contract=new_contract,
+        )
+        if persist:
+            # Persist the zone-touch observation marker so a genuine False -> True interaction
+            # is observed (and never backfilled for old setups that were already in the zone).
+            state["zone_touch_last_observed"] = zone_touched_now
+            if notif_kind is not None:
+                try:
+                    blocker = None
+                    if notif_kind == ln.KIND_TECHNICALLY_CONFIRMED and blocking:
+                        blocker = blocking[0][:200]
+                    notif_reason = None
+                    if notif_kind == ln.KIND_MISSED_ENTRY:
+                        notif_reason = model_res.get("reason")
+                    elif notif_kind == ln.KIND_INVALIDATED:
+                        notif_reason = inv_res.get("reason") or row.get("invalidation_reason")
+                    ln.maybe_enqueue_lifecycle_notification(
+                        self.db, contract, notif_kind, now_ms,
+                        reason=notif_reason, blocker=blocker,
+                        event_identity=(state.get("technical_confirmation_ts_ms")
+                                        if notif_kind == ln.KIND_TECHNICALLY_CONFIRMED else None),
+                        confirmation_ts_ms=state.get("technical_confirmation_ts_ms"),
+                        mode=self.config.mode,
+                    )
+                except Exception:
+                    pass  # informational notification; never breaks evaluation/gates
+
         trace_event = {
             "ts_ms": now_ms,
             "processing_ts_ms": shared["processing_ts_ms"],
@@ -862,6 +925,17 @@ class UnifiedV6Pipeline:
             row["engine_status"] = "MISSED_ENTRY"
             row["execution_valid"] = 0
             action = "MARKED_MISSED_ENTRY"
+            # Task 21: a genuine MISSED_ENTRY transition (aborted dispatch on a strictly
+            # immediate-entry model) notifies exactly once per setup+version, same as the
+            # ladder's missed-entry transition. Informational only - never blocks the rearm.
+            try:
+                ln.maybe_enqueue_lifecycle_notification(
+                    self.db, contract, ln.KIND_MISSED_ENTRY, now_ms,
+                    reason=f"MISSED_ENTRY: dispatch aborted before delivery ({reason}) (never chase)",
+                    mode=getattr(self.config, "mode", "paper"),
+                )
+            except Exception:
+                pass
         row["state_json"] = json.dumps(state, ensure_ascii=False, sort_keys=True)
         row["updated_at_ms"] = now_ms
         self.db.upsert_setup(row)
