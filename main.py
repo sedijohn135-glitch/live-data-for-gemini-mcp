@@ -51,6 +51,14 @@ from zf_v6.contract import export_json_schema as zf_export_schema
 from zf_v6.db import ZFDatabase
 from zf_v6.decimal_utils import SymbolSpec, default_symbol_spec
 from zf_v6.event_stream import EventMarketCache, LatencyTracker, OrderedEventQueue
+from zf_v6.full_reset import (
+    database_counts as zf_database_counts,
+    database_integrity as zf_database_integrity,
+    legacy_counts as zf_legacy_counts,
+    remove_runtime_logs as zf_remove_runtime_logs,
+    reset_database as zf_reset_database,
+    reset_legacy_state as zf_reset_legacy_state,
+)
 from zf_v6.market_feed import Bar as ZFBar, Tick as ZFTick
 from zf_v6.models import list_model_registry as zf_model_registry
 from zf_v6.outbox import OutboxDispatcher
@@ -2332,6 +2340,110 @@ async def _run_clear_v6(symbol: RAW_SYMBOL) -> str:
              else f"{name}: no v6 scenarios were watched.") + note)
 
 
+FULL_RESET_CONFIRM_WINDOW_MS = 120_000
+_full_reset_armed = {"at": 0}
+
+
+def _full_reset_disk_line() -> str:
+    """Read-only free-space line for the data volume; never raises."""
+    try:
+        from zf_v6.storage_report import storage_report
+        db_path = zf_load_config(DATA).db_path
+        rep = storage_report(db_path, data_dir=str(DATA))
+        vol = rep.get("volume") or {}
+        free, total, used = vol.get("free_mib"), vol.get("total_mib"), vol.get("used_percent")
+        return (f"Disku /data: {free} MiB të lira nga {total} MiB ({used}% përdorur); "
+                f"SQLite {rep.get('sqlite_total_mib')} MiB.")
+    except Exception as exc:
+        return f"Disku /data: nuk u lexua ({type(exc).__name__})."
+
+
+def _run_full_reset(execute: bool) -> str:
+    """Operator-authorized FULL reset of every setup and monitoring record, run inside this process.
+
+    Runs in the single service process that owns the only SQLite connection and every background
+    writer, so no database file is ever unlinked or replaced under a live writer. It deletes ZF v6
+    rows and the legacy setup/monitoring/notification state, then reports what the database itself
+    says afterwards. It never changes the operating mode, never enables LIVE, never touches the news
+    configuration, credentials, environment variables or the volume, and never registers anything.
+    """
+    now = now_ms()
+    if not execute:
+        _full_reset_armed["at"] = now
+        db, _engine, _zf_err = _get_zf_safe()
+        zf_line = ""
+        if db is not None:
+            try:
+                counts = zf_database_counts(db)
+                zf_line = "SQLite: " + ", ".join(f"{k}={v}" for k, v in counts.items()) + "\n"
+            except Exception as exc:
+                zf_line = f"SQLite: nuk u lexua ({type(exc).__name__}).\n"
+        legacy = zf_legacy_counts(state)
+        return ("PARAPAMJE — asgjë nuk është fshirë ende.\n\n"
+                + zf_line
+                + "Të dhënat e vjetra (state.json): "
+                + ", ".join(f"{k}={v}" for k, v in legacy.items()) + "\n\n"
+                + "Kjo fshin të GJITHA setup-et, raportet e agjentëve, ngjarjet, krahasimet, watch-et e vjetra "
+                  "dhe historikun. Nuk mbetet asnjë setup aktiv.\n"
+                + "Nuk prek: kredencialet cTrader, cilësimet e lajmeve, mënyrën e punës, LIVE, "
+                  "variablat e mjedisit apo vetë volumin.\n"
+                + _full_reset_disk_line() + "\n\n"
+                + f"Për ta kryer, dërgo /fshije PO brenda {FULL_RESET_CONFIRM_WINDOW_MS // 60_000} minutash.")
+
+    armed_at = _full_reset_armed["at"]
+    if not armed_at or now - armed_at > FULL_RESET_CONFIRM_WINDOW_MS:
+        _full_reset_armed["at"] = 0
+        return ("Asgjë nuk u fshi. së pari dërgo /fshije për parapamje, pastaj /fshije PO "
+                f"brenda {FULL_RESET_CONFIRM_WINDOW_MS // 60_000} minutash.")
+    _full_reset_armed["at"] = 0
+
+    lines = []
+    db, _engine, zf_err = _get_zf_safe()
+    if db is None:
+        lines.append(f"SQLite: NUK u prek (nuk u hap: {zf_err}). Asgjë nuk u fshi në SQLite.")
+    else:
+        try:
+            res = zf_reset_database(db)
+            deleted_total = sum(v for k, v in res["deleted"].items())
+            remaining = {k: v for k, v in res["after"].items() if k != "schema_migrations"}
+            lines.append(f"SQLite: u fshin {deleted_total} rreshta ("
+                         + ", ".join(f"{k}={v}" for k, v in res["deleted"].items() if v) + ").")
+            lines.append("SQLite tani: " + ", ".join(f"{k}={v}" for k, v in remaining.items()) + ".")
+            lines.append(f"integrity_check={res['integrity_check']} · schema_version={res['schema_version']} "
+                         f"· vakuum={res['vacuum']} · schema_migrations={res['after'].get('schema_migrations')} (e ruajtur).")
+        except Exception as exc:
+            log.exception("full reset: database step failed")
+            lines.append(f"SQLite: DËSHTOI ({type(exc).__name__}: {exc}).")
+    try:
+        legacy = zf_reset_legacy_state(state, v6, old, confirmation)
+        lines.append("Të dhënat e vjetra u pastruan: "
+                     + ", ".join(f"{k} {legacy['before'][k]}→{legacy['after'][k]}" for k in legacy["before"]) + ".")
+        lines.append("U ruajtën të paprekura: " + ", ".join(legacy["kept"]) + ".")
+    except Exception as exc:
+        log.exception("full reset: legacy state step failed")
+        lines.append(f"Të dhënat e vjetra: DËSHTOI ({type(exc).__name__}: {exc}).")
+    try:
+        removed = zf_remove_runtime_logs(DATA)
+        lines.append("Regjistrat JSON: " + (", ".join(removed) if removed else "asnjë për të fshirë") + ".")
+    except Exception as exc:
+        lines.append(f"Regjistrat JSON: DËSHTOI ({type(exc).__name__}: {exc}).")
+    try:
+        save()
+    except Exception as exc:
+        lines.append(f"Ruajtja e state.json DËSHTOI ({type(exc).__name__}: {exc}).")
+    try:
+        q = _ZF_RUNTIME.get("queue")
+        if q is not None and hasattr(q, "drain_all"):
+            dropped = len(q.drain_all())
+            lines.append(f"Radha e ngjarjeve: u hoqën {dropped} ngjarje në pritje.")
+    except Exception as exc:
+        lines.append(f"Radha e ngjarjeve: {type(exc).__name__}.")
+    lines.append(_full_reset_disk_line())
+    lines.append("Asnjë njoftim i vjetër nuk është në radhë. Asgjë nuk u regjistrua, nuk u ndryshua mënyra e punës dhe LIVE mbetet siç ishte.")
+    return "FSHIRJA E PLOTË — përfundoi.\n\n" + "\n".join(lines)
+
+
+
 async def _run_v6_status() -> str:
     """Read-only: the MULTISNIPER07 v6.0 Zero Float & legacy_v0 scenarios currently tracked."""
     _, engine = _get_zf()
@@ -2866,7 +2978,8 @@ async def main():
                                               telegram_commands.poll(state, lambda: env("TELEGRAM_BOT_TOKEN"),
                                                                      lambda: env("TELEGRAM_CHAT_ID"), save,
                                                                      _run_clear_v6, _run_clear_v13, telegram_reply,
-                                                                     v6_diag=_build_v6_telegram_diagnostics()))]
+                                                                     v6_diag=_build_v6_telegram_diagnostics(),
+                                                                     full_reset=_run_full_reset))]
     try:
         await server.serve()
     finally:
