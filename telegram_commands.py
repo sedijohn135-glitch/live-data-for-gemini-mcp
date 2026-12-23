@@ -139,7 +139,7 @@ def watch_parts(root, cfg):
     return [f"WATCH · {i + 1}/{len(chunks)}\n{chunk}" for i, chunk in enumerate(chunks)]
 
 
-async def handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=None):
+async def handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=None, full_reset=None):
     if not authorized(update, chat_id):
         return
     text = update["message"]["text"].strip()
@@ -150,6 +150,7 @@ async def handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=None)
     if cmd in ("/start", "/ndihme"):
         await send("Komandat private:\n/watch — watch-et aktive\n/setupet — lista e ID-ve\n/anulo V6 XAUUSD ose /anulo V13 XAUUSD — "
                    "ndalon watch-et e atij burimi dhe simboli\n/eksporto SETUP_ID — mesazhet e arkivuara.\n"
+                   "/fshije — parapamje e fshirjes së plotë; /fshije PO — e kryen (fshin të gjitha setup-et dhe historikun).\n"
                    "Diagnostika read-only v6.1:\n"
                    "/v6status · /v6agents · /v6models · /v6watch · /v6why BTCUSD · /v6latency · /v6feed · /v6shadow BTCUSD\n"
                    "Anulimi nuk hap, ndryshon apo mbyll pozicione në MT5. Nuk ka komandë për aktivizim live.")
@@ -195,6 +196,29 @@ async def handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=None)
         for part in export_parts(words[1], root.get("telegram_archive") or {}):
             if not await send(part):
                 break
+    elif cmd == "/fshije":
+        # Destructive and irreversible: preview first, then an explicit "PO" within the armed window.
+        if full_reset is None:
+            await send("Fshirja e plotë nuk është e konfiguruar.")
+            return
+        arg = words[1].upper() if len(words) == 2 else ""
+        if len(words) > 2 or (len(words) == 2 and arg != "PO"):
+            await send("Përdor: /fshije (parapamje) ose /fshije PO (kryen fshirjen e plotë).")
+            return
+        try:
+            out = full_reset(arg == "PO")
+        except Exception:
+            log.exception("Telegram full reset failed")
+            await send("Fshirja e plotë dështoi. Kontrollo logun e shërbimit; gjendja mund të jetë e pandryshuar.")
+            return
+        for part in _chunks(out):
+            if not await send(part):
+                break
+
+
+def _chunks(text, size=3500):
+    text = str(text or "Nuk ka të dhëna.")
+    return [text[i:i + size] for i in range(0, len(text), size)] or ["Nuk ka të dhëna."]
 
 
 async def _send_diag(v6_diag, key, arg, send):
@@ -227,7 +251,7 @@ def fetch_updates(token, offset, timeout=20):
     return payload["result"]
 
 
-async def poll(root, token_fn, chat_fn, save, clear_v6, clear_v13, send, v6_diag=None):
+async def poll(root, token_fn, chat_fn, save, clear_v6, clear_v13, send, v6_diag=None, full_reset=None):
     """Single long poller; persist offsets and do not replay historical commands on first activation."""
     while True:
         token, chat_id = token_fn(), chat_fn()
@@ -244,7 +268,8 @@ async def poll(root, token_fn, chat_fn, save, clear_v6, clear_v13, send, v6_diag
                 continue
             updates = await asyncio.to_thread(fetch_updates, token, offset)
             for update in updates:
-                await handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=v6_diag)
+                await handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=v6_diag,
+                             full_reset=full_reset)
                 root["telegram_update_offset"] = update["update_id"] + 1
                 save()
         except Exception as exc:
