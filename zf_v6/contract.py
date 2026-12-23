@@ -18,7 +18,7 @@ and can NEVER generate REAL CONFIRMATION — ENTER NOW.
 """
 import json
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from . import CONTRACT_VERSION, DEPRECATED_CONTRACT_VERSIONS, LEGACY_CONTRACT_VERSION, STRATEGY_VERSION
@@ -462,7 +462,20 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
     if not all(c in ("A", "B") for c in conv_req):
         raise ValueError("final_gates.conviction_required must contain only 'A' and/or 'B'")
     min_rr_raw = _req(fg, "minimum_rr", "final_gates")
-    min_rr = Decimal(str(min_rr_raw)) if min_rr_raw is not None else None
+    if min_rr_raw is None:
+        min_rr = None
+    else:
+        # Never crash with decimal.InvalidOperation on a non-numeric string ("2:1", "2.0R", ...):
+        # every rejected field must report its exact dotted path as a ValueError (actionable!).
+        try:
+            min_rr = Decimal(str(min_rr_raw).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(
+                f"final_gates.minimum_rr: must be a plain positive decimal number or null "
+                f"(e.g. \"2.0\"), got {min_rr_raw!r} — ratio notation like \"2:1\" or \"2.0R\" is rejected"
+            ) from exc
+        if not min_rr.is_finite():
+            raise ValueError(f"final_gates.minimum_rr: must be a finite number, got {min_rr_raw!r}")
     if min_rr is not None and min_rr <= 0:
         raise ValueError("final_gates.minimum_rr must be > 0 or null")
     min_rr_target = _req_enum(fg, "minimum_rr_target", ("TP1", "TP2", "TP3", "DOL", "UNRESOLVED"), "final_gates")
@@ -481,9 +494,21 @@ def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) ->
     if dual_target_cfg is not None:
         if not isinstance(dual_target_cfg, dict):
             raise ValueError("final_gates.dual_target_rr must be an object or null")
+        try:
+            tp1_rr = Decimal(str(dual_target_cfg.get("tp1_min_rr", "2.0")).strip())
+            dol_rr = Decimal(str(dual_target_cfg.get("dol_min_rr", "3.0")).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(
+                "final_gates.dual_target_rr: tp1_min_rr and dol_min_rr must be plain decimal "
+                f"numbers (e.g. \"2.0\" / \"3.0\"), got {dual_target_cfg!r}"
+            ) from exc
+        if not tp1_rr.is_finite() or not dol_rr.is_finite() or tp1_rr <= 0 or dol_rr <= 0:
+            raise ValueError(
+                f"final_gates.dual_target_rr: tp1_min_rr and dol_min_rr must be finite and > 0, got {dual_target_cfg!r}"
+            )
         norm_dual = {
-            "tp1_min_rr": str(Decimal(str(dual_target_cfg.get("tp1_min_rr", "2.0")))),
-            "dol_min_rr": str(Decimal(str(dual_target_cfg.get("dol_min_rr", "3.0")))),
+            "tp1_min_rr": str(tp1_rr),
+            "dol_min_rr": str(dol_rr),
         }
     # Optional list of secondary context/confluence models (display/audit only; NEVER executed as primary!)
     confluence_models = em.get("confluence_models", [])
@@ -741,7 +766,24 @@ def export_json_schema() -> dict:
                     "trap_phase": {"enum": list(TRAP_PHASES)},
                     "trap_score": {"type": ["integer", "null"], "minimum": 0, "maximum": 9},
                     "required_trap_completion": cond_ref,
-                    "required_liquidity_events": {"type": "array", "minItems": 1},
+                    "required_liquidity_events": {
+                        "type": "array", "minItems": 1,
+                        "description": (
+                            "Required liquidity events. EVERY item must be an object with REQUIRED "
+                            "fields 'side' ('BSL' or 'SSL') and 'level' (broker tick-aligned price); "
+                            "'timeframe'/'event' are optional extra keys."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "required": ["side", "level"],
+                            "properties": {
+                                "side": {"enum": ["BSL", "SSL"]},
+                                "level": price_schema,
+                                "timeframe": {"enum": list(VALID_TFS)},
+                                "event": {"type": "string"},
+                            },
+                        },
+                    },
                 },
             },
             "collection_requirements": {
@@ -772,7 +814,27 @@ def export_json_schema() -> dict:
                             "doji_policy": {"enum": ["REJECT"]},
                         },
                     },
-                    "displacement_definition": {"type": "object"},
+                    "displacement_definition": {
+                        "type": "object",
+                        "description": (
+                            "C05 explicit displacement definition. Required keys (enforced during "
+                            "collection evaluation, not at registration): atr_period (int >= 1), "
+                            "min_atr_multiple (> 0), min_body_ratio (0..1), require_fvg (bool), "
+                            "min_fvg_size (>= 0). When require_fvg is true, fvg_boundary_mode must be "
+                            "explicitly 'WICK' or 'BODY' (C07). Models #1/#6/#7/#8 (incl. ICT 2022, "
+                            "model #1) MANDATE 'BODY' - a 'WICK' value is blocked and forced to "
+                            "'BODY' at evaluation, so model #1 contracts should declare "
+                            "fvg_boundary_mode: 'BODY' here."
+                        ),
+                        "properties": {
+                            "atr_period": {"type": "integer", "minimum": 1},
+                            "min_atr_multiple": {"type": ["string", "number"]},
+                            "min_body_ratio": {"type": ["string", "number"]},
+                            "require_fvg": {"type": "boolean"},
+                            "min_fvg_size": {"type": ["string", "number"]},
+                            "fvg_boundary_mode": {"enum": ["WICK", "BODY"]},
+                        },
+                    },
                     "displacement_timeframe": {"enum": list(VALID_TFS)},
                     "displacement_candle_window": {
                         "type": "array", "minItems": 2, "maxItems": 2,
@@ -800,8 +862,29 @@ def export_json_schema() -> dict:
                     "pda_anchor": {"type": "object"},
                     "pda_validity_conditions": cond_ref,
                     "breaker_precedence_conditions": {"type": "object"},
-                    "opposing_fvg_rules": {"type": "object"},
-                    "existing_opposing_fvgs": {"type": "array"},
+                    "opposing_fvg_rules": {
+                        "type": "object",
+                        "description": (
+                            "Opposing FVG/IFVG rules. boundary_mode ('WICK' or 'BODY') is the C07 "
+                            "companion field; models #1/#6/#7/#8 require 'BODY'."
+                        ),
+                    },
+                    "existing_opposing_fvgs": {
+                        "type": "array",
+                        "description": (
+                            "Existing opposing FVGs (may be empty). EVERY item must be an object with "
+                            "REQUIRED fields 'lower' and 'upper' (broker tick-aligned prices, "
+                            "lower < upper). Use 'lower'/'upper' - NEVER 'low'/'high'."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "required": ["lower", "upper"],
+                            "properties": {
+                                "lower": price_schema,
+                                "upper": price_schema,
+                            },
+                        },
+                    },
                     "dynamic_opposing_fvg_detection": {"type": "boolean"},
                     "ifvg_confirmation_rules": {"type": "object"},
                 },
@@ -837,9 +920,26 @@ def export_json_schema() -> dict:
                     "macro_conditions": cond_ref,
                     "collection_grade_required": {"type": "array", "minItems": 1, "items": {"enum": ["A", "B"]}},
                     "conviction_required": {"type": "array", "minItems": 1, "items": {"enum": ["A", "B"]}},
-                    "minimum_rr": {"type": ["string", "number", "null"]},
+                    "minimum_rr": {
+                        "type": ["string", "number", "null"],
+                        "description": (
+                            "Minimum RR as a plain positive decimal number (e.g. \"2.0\" or 2.0), or null. "
+                            "Any other string (ratio notation like '2:1' or '2.0R') is REJECTED with "
+                            "an exact field error."
+                        ),
+                    },
                     "minimum_rr_target": {"enum": ["TP1", "TP2", "TP3", "DOL", "UNRESOLVED"]},
-                    "dual_target_rr": {"type": ["object", "null"]},
+                    "dual_target_rr": {
+                        "type": ["object", "null"],
+                        "description": (
+                            "Optional C01 dual-target config. Both sub-fields must be plain positive "
+                            "decimal numbers (e.g. {\"tp1_min_rr\": \"2.0\", \"dol_min_rr\": \"3.0\"})."
+                        ),
+                        "properties": {
+                            "tp1_min_rr": {"type": ["string", "number"]},
+                            "dol_min_rr": {"type": ["string", "number"]},
+                        },
+                    },
                     "maximum_spread": price_schema,
                     "re_evaluation_conditions": cond_ref,
                     "mandatory_gates": cond_ref,

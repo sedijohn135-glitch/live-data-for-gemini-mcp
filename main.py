@@ -1865,6 +1865,165 @@ async def zf_v6_event_loop():
 V6_SIDE = Literal["LONG", "SHORT", ""]
 
 
+_DOTTED_PATH_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:(?:\.[A-Za-z_][A-Za-z0-9_]*)|(?:\[\d+\]))*)(?=[\s:])")
+
+
+def _extract_dotted_path(message: str) -> str | None:
+    """The exact dotted field path a contract-validation message starts with, if any."""
+    m = _DOTTED_PATH_RE.match(str(message).strip())
+    if not m:
+        return None
+    path = m.group(1)
+    # "execution_json" is the one legitimate single-token top-level field of this tool;
+    # other bare words (e.g. "Missing") are not dotted paths and must not be reported as one.
+    return path if ("." in path or "[" in path or path == "execution_json") else None
+
+
+def _contract_problem_scan(raw: dict) -> list[dict]:
+    """Diagnostic-only structural scan of a SUBMITTED contract payload: reports additional
+    missing/misnamed nested fields with their exact dotted paths. Reads the caller's payload
+    only - it never invents values, never fills anything in and never changes validation
+    (the authoritative rejection is always the real validator's own message)."""
+    problems: list[dict] = []
+
+    def add(path: str, message: str) -> None:
+        problems.append({"field": path, "message": message})
+
+    trap = raw.get("trap_context")
+    if isinstance(trap, dict) and isinstance(trap.get("required_liquidity_events"), list):
+        for i, ev in enumerate(trap["required_liquidity_events"]):
+            base = f"trap_context.required_liquidity_events[{i}]"
+            if not isinstance(ev, dict):
+                add(base, f"{base} must be an object with required fields 'side' (BSL|SSL) and 'level'")
+                continue
+            if "side" not in ev:
+                add(f"{base}.side", f"{base}.side: missing required field (must be 'BSL' or 'SSL')")
+            if "level" not in ev:
+                add(f"{base}.level", f"{base}.level: missing required field (tick-aligned price)")
+    pda = raw.get("pda_context")
+    if isinstance(pda, dict) and isinstance(pda.get("existing_opposing_fvgs"), list):
+        for i, fg in enumerate(pda["existing_opposing_fvgs"]):
+            base = f"pda_context.existing_opposing_fvgs[{i}]"
+            if not isinstance(fg, dict):
+                add(base, f"{base} must be an object with required fields 'lower' and 'upper'")
+                continue
+            if "lower" not in fg:
+                if "low" in fg:
+                    add(f"{base}.lower", f"{base}.lower: missing required field (use 'lower'/'upper', not 'low'/'high')")
+                else:
+                    add(f"{base}.lower", f"{base}.lower: missing required field (tick-aligned price)")
+            if "upper" not in fg:
+                if "high" in fg:
+                    add(f"{base}.upper", f"{base}.upper: missing required field (use 'lower'/'upper', not 'low'/'high')")
+                else:
+                    add(f"{base}.upper", f"{base}.upper: missing required field (tick-aligned price)")
+    fg_sec = raw.get("final_gates")
+    if isinstance(fg_sec, dict):
+        mrr = fg_sec.get("minimum_rr")
+        if mrr is not None:
+            try:
+                from decimal import Decimal
+                Decimal(str(mrr).strip())
+            except Exception:
+                add("final_gates.minimum_rr",
+                    f"final_gates.minimum_rr: must be a plain positive decimal number or null "
+                    f"(e.g. \"2.0\"), got {mrr!r} — ratio notation like \"2:1\" or \"2.0R\" is rejected")
+        dual = fg_sec.get("dual_target_rr")
+        if isinstance(dual, dict):
+            for key in ("tp1_min_rr", "dol_min_rr"):
+                if key in dual and dual[key] is not None:
+                    try:
+                        from decimal import Decimal
+                        Decimal(str(dual[key]).strip())
+                    except Exception:
+                        add(f"final_gates.dual_target_rr.{key}",
+                            f"final_gates.dual_target_rr.{key}: must be a plain decimal number, got {dual[key]!r}")
+    return problems
+
+
+def _watch_v6_rejection_text(execution_json: str, exc: Exception, db=None, stage: str = "contract_validation") -> str:
+    """Concise structured INVALID_REQUEST report for a rejected structured watch_v6 request
+    (Task 22A). Never returns secrets, the full contract or a traceback - only the code, the
+    exact dotted field path(s), the actual validation message(s), the setup_id/version when
+    safely available from the submitted payload, and a truthful statement of whether any
+    registration/persistence occurred (verified against the Unified database when possible)."""
+    raw: dict | None = None
+    setup_id = setup_version = None
+    try:
+        parsed = json.loads(execution_json) if isinstance(execution_json, str) else None
+        if isinstance(parsed, dict):
+            raw = parsed
+            ident = parsed.get("identity")
+            if isinstance(ident, dict):
+                sid = ident.get("setup_id")
+                ver = ident.get("setup_version")
+                if isinstance(sid, str) and sid.strip() and len(sid.strip()) <= 120:
+                    setup_id = sid.strip()
+                if isinstance(ver, int) and not isinstance(ver, bool) and ver >= 1:
+                    setup_version = ver
+    except Exception:
+        raw = None
+
+    if isinstance(exc, ValueError):
+        message = str(exc)
+    else:
+        # Unexpected (non-ValueError) failure: name the type and message, never a traceback.
+        message = f"{type(exc).__name__}: {exc}"
+    field = _extract_dotted_path(message)
+    if field is None and message.startswith("Missing or invalid required section: "):
+        field = message.split(": ", 1)[1].strip()
+    fields = [field] if field else []
+
+    # Truthful persistence statement: verified against the Unified DB whenever the submitted
+    # identity is known. The wording below never claims more than what is verified.
+    registered = False
+    if stage == "runtime":
+        note = ("No registration was persisted for this request: the failure occurred before contract "
+                "registration (no Unified row, no correlated legacy record, no outbox item, no "
+                "Telegram acknowledgement).")
+    else:
+        note = ("No registration was persisted for this request: contract validation fails before any "
+                "database write (no Unified row, no correlated legacy record, no outbox item, no "
+                "Telegram acknowledgement).")
+    if setup_id is not None and setup_version is not None and db is not None:
+        try:
+            existing = db.get_setup(setup_id, setup_version)
+        except Exception:
+            existing = None
+        if existing is not None:
+            registered = True
+            note = ("A Unified row for this setup_id/version exists; this request created no "
+                    "additional registration (registration is idempotent and never overwrites "
+                    "existing contracts).")
+    if stage == "post_registration":
+        registered = True
+        note = ("The Unified contract IS registered and persisted (WATCHING); a later reporting/"
+                "acknowledgement step failed. No duplicate registration was created.")
+
+    code = {"contract_validation": "INVALID_REQUEST",
+            "runtime": "RUNTIME_ERROR",
+            "post_registration": "REGISTRATION_POST_PROCESSING_ERROR"}.get(stage, "INVALID_REQUEST")
+
+    report: dict = {
+        "code": code,
+        "tool": "watch_v6",
+        "stage": stage,
+        "fields": fields,
+        "messages": [message],
+    }
+    additional = _contract_problem_scan(raw) if isinstance(raw, dict) else []
+    additional = [p for p in additional if p["field"] not in fields]
+    if additional:
+        report["additional_problems"] = additional[:10]
+    if setup_id is not None:
+        report["setup_id"] = setup_id
+    if setup_version is not None:
+        report["setup_version"] = setup_version
+    report["registered"] = registered
+    report["registration_note"] = note
+    return json.dumps(report, ensure_ascii=False)
+
+
 async def _run_watch_v6(
     symbol: RAW_SYMBOL,
     a_side: Annotated[V6_SIDE, Field(description="Legacy Scenario A side (optional when execution_json is provided)")] = "",
@@ -1925,9 +2084,18 @@ async def _run_watch_v6(
         raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
     now = now_ms()
     if execution_json.strip():
-        db, engine = _get_zf()
-        spec = _zf_symbol_spec(name, digits)
-        contract = engine.register_contract(execution_json, spec, now)
+        # Task 22A: every failure in the structured branch returns a concise structured,
+        # actionable error (exact dotted field path(s) + actual message(s) + truthful
+        # registration status) instead of the MCP SDK's masked generic INVALID_REQUEST.
+        try:
+            db, engine = _get_zf()
+            spec = _zf_symbol_spec(name, digits)
+        except Exception as exc:
+            raise ToolError(_watch_v6_rejection_text(execution_json, exc, db=None, stage="runtime")) from exc
+        try:
+            contract = engine.register_contract(execution_json, spec, now)
+        except Exception as exc:
+            raise ToolError(_watch_v6_rejection_text(execution_json, exc, db=db, stage="contract_validation")) from exc
         # Unified owns the single authoritative registration acknowledgement: exactly one
         # "SETUP REGISTERED — WATCHING" message per setup_id + setup_version, enqueued through
         # the existing outbox AFTER durable registration and AFTER the stored row is confirmed
@@ -1942,68 +2110,75 @@ async def _run_watch_v6(
         except Exception as e:
             log.warning("zf_v6 registration acknowledgement enqueue failed for %s: %s",
                         contract["identity"]["setup_id"], e)
-        submitted = json.loads(execution_json)
-        submitted_levels = submitted.get("original_levels") if isinstance(submitted, dict) else {}
-        stored_levels = contract["original_levels"]
-        log.info(
-            "watch_v6 structured registration setup=%s version=%s invalidation_input=%s invalidation_stored=%s "
-            "timeframes=%s operator=%s",
-            contract["identity"]["setup_id"], contract["identity"]["setup_version"],
-            (submitted_levels or {}).get("invalidation_level"), stored_levels["invalidation_level"],
-            stored_levels["invalidation_timeframes"], stored_levels["invalidation_operator"],
-        )
         try:
-            await _zf_warm_symbol_cache(name, bid, now)
-        except Exception as e:
-            log.warning("zf_v6 initial cache warm %s: %s", name, e)
-        ident = contract["identity"]
-        corr_id = f"{ident['setup_id']}:v{ident['setup_version']}"
-        # The persisted Unified contract's correlation id is recorded for the legacy
-        # notification-authority cutover (Task 21): Unified is the sole Telegram authority.
-        try:
-            box_ids = confirmation.ensure_state(state).get("unifiedCorrelationIds")
-            if isinstance(box_ids, list) and corr_id not in box_ids:
-                box_ids.append(corr_id)
-        except Exception as e:
-            log.warning("zf_v6 correlation id persist failed for %s: %s", corr_id, e)
-        shadow_note = ""
-        # UNIFIED_SHADOW: ALSO register a 1:1 correlated legacy confirmation record using the
-        # contract's EXACT unmodified original levels (zero fabricated rules!) so the existing
-        # production confirmation keeps its evaluation, Supervisor processing and persisted
-        # shadow comparison - while Unified v6.1 is the sole user-facing Telegram authority for
-        # correlated contracts (legacy Telegram output for them is suppressed).
-        if engine.config.operating_mode == "UNIFIED_SHADOW":
-            c_cfg = confirmation.settings()
-            if c_cfg.enabled:
-                box = confirmation.ensure_state(state)
-                raw_corr = zf_legacy_raw_from_contract(contract, digits)
-                leg_rec, leg_rep = confirmation.register(box, raw_corr, now, c_cfg)
-                if leg_rec is not None:
-                    leg_rec["setup"]["shadowCorrelationId"] = corr_id
-                    leg_rec["shadowCorrelationId"] = corr_id
-                    save()
-                    shadow_note = (
-                        f" [UNIFIED_SHADOW] Correlated legacy record {corr_id} registered "
-                        f"({leg_rec['state']}); comparison/evaluation continues, legacy Telegram "
-                        f"notifications for it are suppressed (Unified v6.1 is sole authority)."
-                    )
+            submitted = json.loads(execution_json)
+            submitted_levels = submitted.get("original_levels") if isinstance(submitted, dict) else {}
+            stored_levels = contract["original_levels"]
+            log.info(
+                "watch_v6 structured registration setup=%s version=%s invalidation_input=%s invalidation_stored=%s "
+                "timeframes=%s operator=%s",
+                contract["identity"]["setup_id"], contract["identity"]["setup_version"],
+                (submitted_levels or {}).get("invalidation_level"), stored_levels["invalidation_level"],
+                stored_levels["invalidation_timeframes"], stored_levels["invalidation_operator"],
+            )
+            try:
+                await _zf_warm_symbol_cache(name, bid, now)
+            except Exception as e:
+                log.warning("zf_v6 initial cache warm %s: %s", name, e)
+            ident = contract["identity"]
+            corr_id = f"{ident['setup_id']}:v{ident['setup_version']}"
+            # The persisted Unified contract's correlation id is recorded for the legacy
+            # notification-authority cutover (Task 21): Unified is the sole Telegram authority.
+            try:
+                box_ids = confirmation.ensure_state(state).get("unifiedCorrelationIds")
+                if isinstance(box_ids, list) and corr_id not in box_ids:
+                    box_ids.append(corr_id)
+            except Exception as e:
+                log.warning("zf_v6 correlation id persist failed for %s: %s", corr_id, e)
+            shadow_note = ""
+            # UNIFIED_SHADOW: ALSO register a 1:1 correlated legacy confirmation record using the
+            # contract's EXACT unmodified original levels (zero fabricated rules!) so the existing
+            # production confirmation keeps its evaluation, Supervisor processing and persisted
+            # shadow comparison - while Unified v6.1 is the sole user-facing Telegram authority for
+            # correlated contracts (legacy Telegram output for them is suppressed).
+            if engine.config.operating_mode == "UNIFIED_SHADOW":
+                c_cfg = confirmation.settings()
+                if c_cfg.enabled:
+                    box = confirmation.ensure_state(state)
+                    raw_corr = zf_legacy_raw_from_contract(contract, digits)
+                    leg_rec, leg_rep = confirmation.register(box, raw_corr, now, c_cfg)
+                    if leg_rec is not None:
+                        leg_rec["setup"]["shadowCorrelationId"] = corr_id
+                        leg_rec["shadowCorrelationId"] = corr_id
+                        save()
+                        shadow_note = (
+                            f" [UNIFIED_SHADOW] Correlated legacy record {corr_id} registered "
+                            f"({leg_rec['state']}); comparison/evaluation continues, legacy Telegram "
+                            f"notifications for it are suppressed (Unified v6.1 is sole authority)."
+                        )
+                    else:
+                        shadow_note = (
+                            f" [UNIFIED_SHADOW] Correlated legacy intake rejected ({leg_rep.get('summary')}); "
+                            "shadow runs paper-only without live authority."
+                        )
                 else:
-                    shadow_note = (
-                        f" [UNIFIED_SHADOW] Correlated legacy intake rejected ({leg_rep.get('summary')}); "
-                        "shadow runs paper-only without live authority."
-                    )
-            else:
-                shadow_note = " [UNIFIED_SHADOW] Legacy confirmation disabled; shadow runs paper-only."
-        return (
-            f"{name}: Unified v6.1 contract registered — {ident['setup_id']} v{ident['setup_version']} "
-            f"({ident['side']}, model #{contract['execution_model']['primary_entry_model']} "
-            f"{contract['execution_model'].get('primary_entry_model_name', '')}, "
-            f"operating_mode={engine.config.operating_mode}, mode={engine.config.mode}, "
-            f"live_enter_now={engine.config.live_enter_now_enabled}). "
-            "Monitoring with unified 32-agent + Supervisor + Zero Float pipeline (no order code)."
-            + ack_note
-            + shadow_note
-        )
+                    shadow_note = " [UNIFIED_SHADOW] Legacy confirmation disabled; shadow runs paper-only."
+            return (
+                f"{name}: Unified v6.1 contract registered — {ident['setup_id']} v{ident['setup_version']} "
+                f"({ident['side']}, model #{contract['execution_model']['primary_entry_model']} "
+                f"{contract['execution_model'].get('primary_entry_model_name', '')}, "
+                f"operating_mode={engine.config.operating_mode}, mode={engine.config.mode}, "
+                f"live_enter_now={engine.config.live_enter_now_enabled}). "
+                "Monitoring with unified 32-agent + Supervisor + Zero Float pipeline (no order code)."
+                + ack_note
+                + shadow_note
+            )
+        except ToolError:
+            raise
+        except Exception as exc:
+            log.exception("watch_v6 post-registration step failed for %s v%s",
+                          contract["identity"]["setup_id"], contract["identity"]["setup_version"])
+            raise ToolError(_watch_v6_rejection_text(execution_json, exc, db=db, stage="post_registration")) from exc
     if not (a_side and a_zone_low > 0 and a_zone_high > 0 and a_entry > 0 and a_sl > 0 and a_tp1 > 0):
         raise ValueError("Provide either `execution_json` (preferred v6.0 contract) or full legacy Scenario A levels.")
     if a_invalidation is None:
