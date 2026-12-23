@@ -55,6 +55,7 @@ jobs:
             test_single_authority.py \
             test_missed_entry_guard.py \
             test_htf_fact_tristate.py \
+            test_htf_available_and_conflict_diag.py \
             test_readiness_blockers.py \
             test_c08_doji_policy.py \
             test_phase5b.py \

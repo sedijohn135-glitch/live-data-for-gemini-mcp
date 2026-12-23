@@ -25,6 +25,7 @@ from . import CONTRACT_VERSION, POLICY_VERSION, STRATEGY_VERSION
 from .agent_bridge import run_unified_agents
 from .conditions import CONFLICT_UNRESOLVED, FAIL, NOT_APPLICABLE, PASS, PENDING, UNKNOWN, UNSUPPORTED, evaluate_condition
 from .config import ZFConfig
+from .conflicts import unresolved_conflict_entries
 from .contract import is_legacy_contract, parse_and_validate_contract
 from .db import ZFDatabase
 from .decimal_utils import SymbolSpec, fmt_price, fmt_ratio, to_decimal
@@ -889,6 +890,10 @@ class UnifiedV6Pipeline:
                 "first_eligible_event_ts_ms": st.get("first_eligible_event_ts_ms"),
                 "alert_dispatch_ts_ms": st.get("alert_dispatch_ts_ms"),
                 "blocking_reasons": st.get("blocking_reasons", [])[:10],
+                # Read-only conflict diagnostic: FULL entries (gate key + detail incl.
+                # the conflict ID) for every gate/blocking entry with status
+                # CONFLICT_UNRESOLVED - never truncated by blocking_reasons[:10] above.
+                "unresolved_conflicts": unresolved_conflict_entries(st),
             })
         return {
             "strategy_version": STRATEGY_VERSION,
