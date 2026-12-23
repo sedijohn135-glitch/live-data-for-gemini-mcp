@@ -77,7 +77,10 @@ class OutboxDispatcher:
                 results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": reason})
                 continue
 
-            if tick.timestamp_ms is not None and (now - tick.timestamp_ms) > self.config.max_tick_age_ms:
+            # Freshness on the truthful clock: broker timestamp when supplied, otherwise the
+            # local receive time (effective_ts_ms — never relabelled as broker time). Missing
+            # broker-timestamp metadata alone must NOT skip the genuine-staleness check.
+            if (now - tick.effective_ts_ms) > self.config.max_tick_age_ms:
                 reason = "stale latest quote at dispatch"
                 self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
                 if on_abort_fn is not None:
