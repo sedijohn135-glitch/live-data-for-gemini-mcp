@@ -1,7 +1,9 @@
 """Single-authority Unified cutover tests (dispatch authority only).
 
-Covers the required behaviors:
-- UNIFIED_SHADOW: existing legacy authority unchanged; Unified sends no live ENTER NOW.
+Covers the required behaviors (Task 21 cutover included):
+- UNIFIED_SHADOW: Unified sends no live ENTER NOW; correlated legacy 32-agent records send
+  ZERO legacy Telegram messages in EVERY operating mode (the Unified outbox is the sole
+  user-facing authority); the legacy decision/Supervisor/state persistence is unchanged.
 - UNIFIED_LIVE/UNIFIED_PAPER: correlated legacy 32-agent records send ZERO ENTER NOW messages
   (the Unified outbox is the sole sender); non-correlated legacy records are unchanged.
 - One setup event -> at most one authoritative ENTER NOW; restart/reevaluation never duplicate.
@@ -69,13 +71,17 @@ def _apply_enter_now(cfg, correlated: bool):
     return box, rec, fin, out
 
 
-def check_shadow_legacy_authority_unchanged():
-    """UNIFIED_SHADOW (unified_single_authority=False): correlated legacy record still sends
-    its ENTER NOW — existing legacy authority behavior remains unchanged."""
+def check_unified_shadow_correlated_legacy_zero_enter_now():
+    """Task 21 cutover — UNIFIED_SHADOW (unified_single_authority=False): a correlated legacy
+    record reaches CONFIRMED_ENTRY but sends ZERO legacy Telegram messages. Unified v6.1 is
+    the sole user-facing authority for correlated contracts in EVERY operating mode; the
+    legacy decision and Supervisor snapshot are unchanged and a suppressed Unified ENTER NOW
+    is never replaced by a legacy ENTER NOW."""
     box, rec, fin, _ = _apply_enter_now(_legacy_cfg(False), correlated=True)
-    assert len(box["outbox"]) == 1 and box["outbox"][0][1] == "ENTER NOW test message", box["outbox"]
-    assert rec["enterSent"] and fin["shouldNotifyTelegram"], rec
-    assert rec["state"] == "CONFIRMED_ENTRY"
+    assert box["outbox"] == [], box["outbox"]
+    assert not rec["enterSent"] and rec["sent"] == 0 and not fin["shouldNotifyTelegram"], (rec, fin)
+    assert rec["state"] == "CONFIRMED_ENTRY" and rec["decision"] == "ENTER NOW", rec  # decision unchanged
+    assert rec["why"] is not None  # the Supervisor snapshot is still recorded
 
 
 def check_unified_live_correlated_legacy_zero_enter_now():
@@ -96,9 +102,10 @@ def check_unified_live_non_correlated_legacy_unchanged():
     assert rec["enterSent"] and fin["shouldNotifyTelegram"], rec
 
 
-def check_unified_live_suppresses_only_enter_now():
-    """The suppression is ENTER NOW specific: other legacy messages for correlated records
-    (e.g. an ending) still flow."""
+def check_correlated_legacy_all_notifications_suppressed():
+    """Task 21 cutover: the suppression covers ALL legacy Telegram output for correlated
+    records (MISSED MOVE / INVALIDATED / EXPIRED / WAIT / ENTER NOW ...) — not only ENTER NOW.
+    The decision and state persistence for the correlated record are unchanged."""
     box = cstate.ensure_state({})
     now = T0 + 15 * MIN_MS
     st = {"setupId": "SA:H1", "pair": "XAUUSD", "symbol": "XAUUSD", "direction": "BUY",
@@ -116,8 +123,8 @@ def check_unified_live_suppresses_only_enter_now():
                       "invalidation": {"invalidated": False}},
           "message": "MISSED MOVE — DO NOT CHASE", "holdReset": False, "latestClosedM1": now - MIN_MS}
     cstate.apply(box, rec, ev, now, _legacy_cfg(True))
-    assert len(box["outbox"]) == 1 and "DO NOT CHASE" in box["outbox"][0][1], box["outbox"]
-    assert rec["state"] == "MISSED_MOVE" and not rec["enterSent"]
+    assert box["outbox"] == [], box["outbox"]  # no legacy MISSED MOVE Telegram message either
+    assert rec["state"] == "MISSED_MOVE" and rec["decision"] == "MISSED_MOVE" and not rec["enterSent"]
 
 
 def check_settings_wires_single_authority_flag():
@@ -295,7 +302,11 @@ def check_rearm_immediate_only_marks_missed_entry():
     assert out["action"] == "MARKED_MISSED_ENTRY", out
     row = db.get_setup(SID, 1)
     assert row["engine_status"] == "MISSED_ENTRY" and row["execution_valid"] == 0, row
-    assert db.list_outbox(states=("PENDING", "OUTBOX_PENDING")) == []  # never a late ENTER NOW
+    # Never a late ENTER NOW: the only outbox item may be the informational MISSED ENTRY
+    # notification (Task 21), never an ENTER NOW candidate.
+    pend = db.list_outbox(states=("PENDING", "OUTBOX_PENDING"))
+    assert all(i["outbox_id"].startswith("NOTIF:MISSED_ENTRY:") for i in pend), pend
+    assert any(i["outbox_id"].startswith("NOTIF:MISSED_ENTRY:") for i in pend), pend  # notified once
     db.close()
     # A retracement-capable contract instead re-arms and stays silent until the retest.
     db2 = ZFDatabase(":memory:")
@@ -376,10 +387,10 @@ def check_dispatch_wired_to_no_retry_transport():
 if __name__ == "__main__":
     print(f"=== single-authority tests — python {sys.version.split()[0]} ===")
     for fn in (
-        check_shadow_legacy_authority_unchanged,
+        check_unified_shadow_correlated_legacy_zero_enter_now,
         check_unified_live_correlated_legacy_zero_enter_now,
         check_unified_live_non_correlated_legacy_unchanged,
-        check_unified_live_suppresses_only_enter_now,
+        check_correlated_legacy_all_notifications_suppressed,
         check_settings_wires_single_authority_flag,
         check_unified_shadow_paper_sends_no_live_enter_now,
         check_one_event_one_send_and_restart_never_resends,

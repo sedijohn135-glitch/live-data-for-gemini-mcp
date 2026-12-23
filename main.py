@@ -1353,6 +1353,22 @@ def _zf_broker_specs() -> dict[str, dict]:
     return specs
 
 
+def _zf_refresh_unified_correlation_ids(db) -> list[str]:
+    """Persist the correlation ids ("<setup_id>:v<version>") of every persisted Unified v6.1
+    contract on the confirmation box (state.json). The legacy pipeline uses this set to
+    recognize records that track a persisted Unified contract (Task 21 notification-authority
+    cutover: Unified is the sole user-facing Telegram authority for them)."""
+    try:
+        ids = sorted({f"{r['setup_id']}:v{r['setup_version']}" for r in db.list_setups()})
+    except Exception as e:
+        log.warning("zf_v6 correlation id refresh failed: %s", e)
+        ids = None
+    if ids is not None:
+        box = confirmation.ensure_state(state)
+        box["unifiedCorrelationIds"] = ids
+    return ids or []
+
+
 def _get_zf():
     """Initialize SQLite + UnifiedV6Pipeline lazily or at startup.
 
@@ -1377,6 +1393,7 @@ def _get_zf():
             _ZF_RUNTIME["post_signal"] = PostSignalMonitor(db)
             _ZF_RUNTIME["latency"] = LatencyTracker()
             _ZF_RUNTIME["init_error"] = None
+            _zf_refresh_unified_correlation_ids(db)
             db_info = db.readiness_info()
             c_cfg = confirmation.settings()
             live_check = zf_check_live_readiness(cfg, _zf_broker_specs())
@@ -1715,6 +1732,7 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
         )
 
     ack_results = await outbox.dispatch_registration_acks(send_fn=telegram_once, now_ms_fn=now_ms)
+    ack_results += await outbox.dispatch_lifecycle_notifications(send_fn=telegram_once, now_ms_fn=now_ms)
     results = await outbox.dispatch_pending(
         send_fn=telegram_once,
         latest_tick_fn=cache.latest_tick,
@@ -1940,11 +1958,20 @@ async def _run_watch_v6(
             log.warning("zf_v6 initial cache warm %s: %s", name, e)
         ident = contract["identity"]
         corr_id = f"{ident['setup_id']}:v{ident['setup_version']}"
+        # The persisted Unified contract's correlation id is recorded for the legacy
+        # notification-authority cutover (Task 21): Unified is the sole Telegram authority.
+        try:
+            box_ids = confirmation.ensure_state(state).get("unifiedCorrelationIds")
+            if isinstance(box_ids, list) and corr_id not in box_ids:
+                box_ids.append(corr_id)
+        except Exception as e:
+            log.warning("zf_v6 correlation id persist failed for %s: %s", corr_id, e)
         shadow_note = ""
         # UNIFIED_SHADOW: ALSO register a 1:1 correlated legacy confirmation record using the
-        # contract's EXACT unmodified original levels (zero fabricated rules!) so existing
-        # production confirmation remains the sole live Telegram authority while both engines
-        # track the EXACT SAME setup identity & market events!
+        # contract's EXACT unmodified original levels (zero fabricated rules!) so the existing
+        # production confirmation keeps its evaluation, Supervisor processing and persisted
+        # shadow comparison - while Unified v6.1 is the sole user-facing Telegram authority for
+        # correlated contracts (legacy Telegram output for them is suppressed).
         if engine.config.operating_mode == "UNIFIED_SHADOW":
             c_cfg = confirmation.settings()
             if c_cfg.enabled:
@@ -1957,7 +1984,8 @@ async def _run_watch_v6(
                     save()
                     shadow_note = (
                         f" [UNIFIED_SHADOW] Correlated legacy record {corr_id} registered "
-                        f"({leg_rec['state']}); legacy confirmation remains sole live Telegram authority."
+                        f"({leg_rec['state']}); comparison/evaluation continues, legacy Telegram "
+                        f"notifications for it are suppressed (Unified v6.1 is sole authority)."
                     )
                 else:
                     shadow_note = (

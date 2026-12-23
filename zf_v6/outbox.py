@@ -19,6 +19,13 @@ from .db import ZFDatabase
 from .decimal_utils import to_decimal
 from .market_feed import Tick
 from .registration_ack import is_registration_ack
+from .lifecycle_notify import is_lifecycle_notification
+
+
+def is_informational(item: dict) -> bool:
+    """REG: registration acknowledgements and NOTIF: lifecycle notifications are
+    informational messages dispatched by the informational dispatchers only."""
+    return is_registration_ack(item) or is_lifecycle_notification(item)
 
 
 class OutboxDispatcher:
@@ -40,15 +47,19 @@ class OutboxDispatcher:
         """Drain all PENDING/OUTBOX_PENDING outbox items with full dispatch-time revalidation."""
         results: list[dict] = []
         pending_items = self.db.list_outbox(states=("PENDING", "OUTBOX_PENDING"))
-        # Registration acknowledgement items ("REG:...") are informational and dispatched by
-        # dispatch_registration_acks only - they never enter the ENTER NOW delivery paths below.
-        pending_items = [i for i in pending_items if not is_registration_ack(i)]
-        if self.config.mode != "live" or not self.config.live_enter_now_enabled:
+        # Registration acknowledgement ("REG:...") and lifecycle notification ("NOTIF:...") items
+        # are informational and dispatched by dispatch_registration_acks /
+        # dispatch_lifecycle_notifications only - they never enter the ENTER NOW paths below.
+        pending_items = [i for i in pending_items if not is_informational(i)]
+        if (self.config.mode != "live" or not self.config.live_enter_now_enabled
+                or getattr(self.config, "operating_mode", "") == "UNIFIED_SHADOW"):
+            # Unified ENTER NOW is never delivered in paper/shadow: truthful SUPPRESSED_PAPER
+            # evidence is persisted instead (Task 21: UNIFIED_SHADOW/paper never sends ENTER NOW).
             for item in pending_items:
                 now = now_ms_fn()
                 self.db.update_outbox_state(
                     item["outbox_id"], "SUPPRESSED_PAPER", now,
-                    last_error="live delivery disabled (paper mode or ZF_V6_LIVE_ENTER_NOW=false)",
+                    last_error="live delivery disabled (paper/shadow mode or ZF_V6_LIVE_ENTER_NOW=false)",
                 )
                 if on_delivery_fn is not None:
                     on_delivery_fn(item, "SUPPRESSED_PAPER", now, None)
@@ -181,25 +192,27 @@ class OutboxDispatcher:
                 results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK", "dispatch_state": "DELIVERY_AMBIGUOUS", "sent": False, "reason": "non_ack"})
         return results
 
-    async def dispatch_registration_acks(
+    async def _dispatch_informational(
         self,
         *,
+        predicate: Callable[[dict], bool],
         send_fn: Callable[[str], Awaitable[bool]],
         now_ms_fn: Callable[[], int],
     ) -> list[dict]:
-        """Drain PENDING registration acknowledgement items (outbox_id "REG:...") only.
+        """Drain PENDING informational items matching ``predicate``.
 
-        Informational messages ("SETUP REGISTERED — WATCHING"): no ENTER NOW revalidation,
-        no candidate entry, no entry/dispatch evidence, and no paper/live suppression - a
-        registration acknowledgement never authorizes entry, so its delivery is independent
-        of mode/live_enter_now. Reuses the existing delivery state machine exactly like the
-        ENTER NOW transport: IN_FLIGHT before the network call, SENT on delivery ACK, and on
-        an ambiguous transport failure AMBIGUOUS_MANUAL_CHECK WITHOUT blind duplicate retry.
-        Existing ENTER NOW transport behavior is untouched.
+        Informational messages ("SETUP REGISTERED — WATCHING" registration acknowledgements
+        and "UNIFIED v6.1 — ..." lifecycle notifications): no ENTER NOW revalidation, no
+        candidate entry, no entry/dispatch evidence, and no paper/live suppression - they
+        never authorize entry, so their delivery is independent of mode/live_enter_now.
+        Reuses the existing delivery state machine exactly like the ENTER NOW transport:
+        IN_FLIGHT before the network call, SENT on delivery ACK, and on an ambiguous
+        transport failure AMBIGUOUS_MANUAL_CHECK WITHOUT blind duplicate retry. Existing
+        ENTER NOW transport behavior is untouched.
         """
         results: list[dict] = []
         for item in self.db.list_outbox(states=("PENDING", "OUTBOX_PENDING")):
-            if not is_registration_ack(item):
+            if not predicate(item):
                 continue
             oid = item["outbox_id"]
             now = now_ms_fn()
@@ -211,7 +224,7 @@ class OutboxDispatcher:
                 done_ms = now_ms_fn()
                 self.db.update_outbox_state(
                     oid, "AMBIGUOUS_MANUAL_CHECK", done_ms, attempts=attempts,
-                    last_error=f"DELIVERY_AMBIGUOUS (not retried to avoid duplicate registration acknowledgement): {exc!r}",
+                    last_error=f"DELIVERY_AMBIGUOUS (not retried to avoid duplicate informational message): {exc!r}",
                 )
                 results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK",
                                 "dispatch_state": "DELIVERY_AMBIGUOUS", "sent": False, "reason": str(exc)})
@@ -237,3 +250,23 @@ class OutboxDispatcher:
                 results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK",
                                 "dispatch_state": "DELIVERY_AMBIGUOUS", "sent": False, "reason": "non_ack"})
         return results
+
+    async def dispatch_registration_acks(
+        self,
+        *,
+        send_fn: Callable[[str], Awaitable[bool]],
+        now_ms_fn: Callable[[], int],
+    ) -> list[dict]:
+        """Drain PENDING registration acknowledgement items (outbox_id "REG:...") only."""
+        return await self._dispatch_informational(
+            predicate=is_registration_ack, send_fn=send_fn, now_ms_fn=now_ms_fn)
+
+    async def dispatch_lifecycle_notifications(
+        self,
+        *,
+        send_fn: Callable[[str], Awaitable[bool]],
+        now_ms_fn: Callable[[], int],
+    ) -> list[dict]:
+        """Drain PENDING Unified lifecycle notification items (outbox_id "NOTIF:...") only."""
+        return await self._dispatch_informational(
+            predicate=is_lifecycle_notification, send_fn=send_fn, now_ms_fn=now_ms_fn)

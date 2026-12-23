@@ -6,6 +6,7 @@ states; INVALIDATED needs the Invalidation Agent's invalidated=true; a message e
 Agent output. Terminal states never change again (one ENTER NOW per setup at most)."""
 import json
 import logging
+import re
 from datetime import datetime, timezone
 
 from .agents import supervisor
@@ -14,6 +15,36 @@ from .agents.final import SPEC as FINAL
 from .contract import MIN
 
 log = logging.getLogger("confirmation")
+
+_CORRELATION_ID_RE = re.compile(r"^[^\s]+:v\d+$")
+
+
+def correlation_id_of(rec):
+    """The record's Unified correlation id (set ONLY by the Unified registration path), or None."""
+    if not isinstance(rec, dict):
+        return None
+    cid = rec.get("shadowCorrelationId") or (rec.get("setup") or {}).get("shadowCorrelationId")
+    return cid if isinstance(cid, str) else None
+
+
+def is_unified_correlated(box, rec):
+    """True when this legacy record tracks a persisted Unified v6.1 contract (Task 21 cutover).
+
+    Requires a valid shadowCorrelationId ("<setup_id>:v<version>"). When the confirmation box
+    carries the persisted correlation set `unifiedCorrelationIds` (maintained by main.py from
+    the Unified database), membership in it is required - i.e. the id must be associated with
+    a persisted Unified contract. If the set is absent (older state.json / isolated unit
+    tests) a valid-format correlation id is accepted: that id is only ever set by the Unified
+    registration path. Non-correlated legacy-flat records return False and keep their exact
+    existing behavior.
+    """
+    cid = correlation_id_of(rec)
+    if not cid or not _CORRELATION_ID_RE.match(cid):
+        return False
+    ids = (box or {}).get("unifiedCorrelationIds")
+    if isinstance(ids, list):
+        return cid in ids
+    return True
 STATES = ("REGISTERED", "WAITING_FOR_ZONE_TOUCH", "ZONE_TOUCHED", "AGENTS_ANALYZING", "WAITING_FOR_CONFIRMATION",
           "CONFIRMED_ENTRY", "WEAK_CONFIRMATION", "AVOID", "INVALIDATED", "CANCELLED", "EXPIRED", "MISSED_MOVE")
 TERMINAL = ("CONFIRMED_ENTRY", "INVALIDATED", "CANCELLED", "EXPIRED", "MISSED_MOVE")
@@ -181,15 +212,21 @@ def apply(box, rec, ev, now, cfg):
     # state machine run unchanged; only the notification + dispatched-alert bookkeeping are suppressed.
     sole_unified = (to == "CONFIRMED_ENTRY" and getattr(cfg, "unified_single_authority", False)
                     and (rec.get("shadowCorrelationId") or rec["setup"].get("shadowCorrelationId")))
-    if sole_unified:
+    # Task 21 cutover: Unified v6.1 is the sole user-facing Telegram authority for correlated
+    # contracts in EVERY operating mode - the legacy pipeline keeps evaluating, supervising and
+    # persisting, but sends ZERO Telegram messages for correlated records (registration/follow,
+    # WAIT, CONFIRMED_ENTRY/ENTER NOW, MISSED MOVE, INVALIDATED/CANCELLED, EXPIRED).
+    correlated = is_unified_correlated(box, rec)
+    if sole_unified or correlated:
         fin["shouldNotifyTelegram"] = False
     if to == "CONFIRMED_ENTRY":
-        if not sole_unified:
+        if not (sole_unified or correlated):
             rec["enterSent"] = True
             made(box, "enter", now)
             ev["message"] += daily_guard(box, now)  # a risk note, never a block
     elif to in TERMINAL and to != "CANCELLED":
-        made(box, "other", now)
+        if not correlated:
+            made(box, "other", now)
     if fin["shouldNotifyTelegram"]:
         queue(box, rec, ev["message"], now, terminal=to in TERMINAL, key=key_of(fin, cfg))
     if (rec["state"], rec["decision"]) == before and not fin["shouldNotifyTelegram"]:
@@ -199,6 +236,11 @@ def apply(box, rec, ev, now, cfg):
 
 
 def queue(box, rec, text, now, terminal=False, key=None):
+    if is_unified_correlated(box, rec):
+        # Task 21: a correlated record never produces a legacy Telegram message (not even a
+        # queued one) - Unified owns every user-facing lifecycle notification for it. State
+        # evaluation and persistence above are unchanged.
+        return
     box["outbox"].append([now, text])
     del box["outbox"][:-OUTBOX]
     rec["sent"] += 1
