@@ -55,6 +55,7 @@ from zf_v6.models import list_model_registry as zf_model_registry
 from zf_v6.outbox import OutboxDispatcher
 from zf_v6.policy import export_policy_matrix as zf_policy_matrix
 from zf_v6.post_signal import PostSignalMonitor
+from zf_v6.registration_ack import maybe_enqueue_registration_ack
 from zf_v6.shadow import (
     format_shadow_report as zf_format_shadow_report,
     legacy_raw_from_v61_contract as zf_legacy_raw_from_contract,
@@ -1713,7 +1714,8 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
             sl=None, tp1=None, tp2=None, tp3=None, now_ms=ts_done, note=reason,
         )
 
-    return await outbox.dispatch_pending(
+    ack_results = await outbox.dispatch_registration_acks(send_fn=telegram_once, now_ms_fn=now_ms)
+    results = await outbox.dispatch_pending(
         send_fn=telegram_once,
         latest_tick_fn=cache.latest_tick,
         safety_ok_fn=_safety_ok,
@@ -1722,6 +1724,7 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
         on_delivery_fn=_on_delivery,
         on_abort_fn=_on_abort,
     )
+    return ack_results + results
 
 
 async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
@@ -1907,6 +1910,20 @@ async def _run_watch_v6(
         db, engine = _get_zf()
         spec = _zf_symbol_spec(name, digits)
         contract = engine.register_contract(execution_json, spec, now)
+        # Unified owns the single authoritative registration acknowledgement: exactly one
+        # "SETUP REGISTERED — WATCHING" message per setup_id + setup_version, enqueued through
+        # the existing outbox AFTER durable registration and AFTER the stored row is confirmed
+        # actively monitored (WATCHING, not invalidated). Informational only — it never
+        # authorizes entry, and repeated registrations / status reads / reevaluations never
+        # produce another one (deterministic outbox_id, INSERT OR IGNORE).
+        ack_note = ""
+        try:
+            if maybe_enqueue_registration_ack(db, contract, now, mode=engine.config.mode):
+                _zf_notify_dispatch()
+                ack_note = " Telegram registration acknowledgement queued: SETUP REGISTERED — WATCHING."
+        except Exception as e:
+            log.warning("zf_v6 registration acknowledgement enqueue failed for %s: %s",
+                        contract["identity"]["setup_id"], e)
         submitted = json.loads(execution_json)
         submitted_levels = submitted.get("original_levels") if isinstance(submitted, dict) else {}
         stored_levels = contract["original_levels"]
@@ -1956,6 +1973,7 @@ async def _run_watch_v6(
             f"operating_mode={engine.config.operating_mode}, mode={engine.config.mode}, "
             f"live_enter_now={engine.config.live_enter_now_enabled}). "
             "Monitoring with unified 32-agent + Supervisor + Zero Float pipeline (no order code)."
+            + ack_note
             + shadow_note
         )
     if not (a_side and a_zone_low > 0 and a_zone_high > 0 and a_entry > 0 and a_sl > 0 and a_tp1 > 0):

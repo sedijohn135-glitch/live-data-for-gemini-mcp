@@ -18,6 +18,7 @@ from .config import ZFConfig
 from .db import ZFDatabase
 from .decimal_utils import to_decimal
 from .market_feed import Tick
+from .registration_ack import is_registration_ack
 
 
 class OutboxDispatcher:
@@ -39,6 +40,9 @@ class OutboxDispatcher:
         """Drain all PENDING/OUTBOX_PENDING outbox items with full dispatch-time revalidation."""
         results: list[dict] = []
         pending_items = self.db.list_outbox(states=("PENDING", "OUTBOX_PENDING"))
+        # Registration acknowledgement items ("REG:...") are informational and dispatched by
+        # dispatch_registration_acks only - they never enter the ENTER NOW delivery paths below.
+        pending_items = [i for i in pending_items if not is_registration_ack(i)]
         if self.config.mode != "live" or not self.config.live_enter_now_enabled:
             for item in pending_items:
                 now = now_ms_fn()
@@ -175,4 +179,61 @@ class OutboxDispatcher:
                 if on_delivery_fn is not None:
                     on_delivery_fn(item, "DELIVERY_AMBIGUOUS", done_ms, dispatch_audit)
                 results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK", "dispatch_state": "DELIVERY_AMBIGUOUS", "sent": False, "reason": "non_ack"})
+        return results
+
+    async def dispatch_registration_acks(
+        self,
+        *,
+        send_fn: Callable[[str], Awaitable[bool]],
+        now_ms_fn: Callable[[], int],
+    ) -> list[dict]:
+        """Drain PENDING registration acknowledgement items (outbox_id "REG:...") only.
+
+        Informational messages ("SETUP REGISTERED — WATCHING"): no ENTER NOW revalidation,
+        no candidate entry, no entry/dispatch evidence, and no paper/live suppression - a
+        registration acknowledgement never authorizes entry, so its delivery is independent
+        of mode/live_enter_now. Reuses the existing delivery state machine exactly like the
+        ENTER NOW transport: IN_FLIGHT before the network call, SENT on delivery ACK, and on
+        an ambiguous transport failure AMBIGUOUS_MANUAL_CHECK WITHOUT blind duplicate retry.
+        Existing ENTER NOW transport behavior is untouched.
+        """
+        results: list[dict] = []
+        for item in self.db.list_outbox(states=("PENDING", "OUTBOX_PENDING")):
+            if not is_registration_ack(item):
+                continue
+            oid = item["outbox_id"]
+            now = now_ms_fn()
+            attempts = int(item["attempts"]) + 1
+            self.db.update_outbox_state(oid, "IN_FLIGHT", now, attempts=attempts)
+            try:
+                acked = await send_fn(item["telegram_text"])
+            except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+                done_ms = now_ms_fn()
+                self.db.update_outbox_state(
+                    oid, "AMBIGUOUS_MANUAL_CHECK", done_ms, attempts=attempts,
+                    last_error=f"DELIVERY_AMBIGUOUS (not retried to avoid duplicate registration acknowledgement): {exc!r}",
+                )
+                results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK",
+                                "dispatch_state": "DELIVERY_AMBIGUOUS", "sent": False, "reason": str(exc)})
+                continue
+            except Exception as exc:
+                done_ms = now_ms_fn()
+                self.db.update_outbox_state(
+                    oid, "FAILED_RETRYABLE", done_ms, attempts=attempts, last_error=f"send error: {exc!r}",
+                )
+                results.append({"outbox_id": oid, "state": "FAILED_RETRYABLE",
+                                "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": str(exc)})
+                continue
+            done_ms = now_ms_fn()
+            if acked:
+                self.db.update_outbox_state(oid, "SENT", done_ms, attempts=attempts, dispatch_ts_ms=done_ms)
+                results.append({"outbox_id": oid, "state": "SENT", "dispatch_state": "DELIVERY_ACKNOWLEDGED",
+                                "sent": True, "dispatch_ts_ms": done_ms})
+            else:
+                self.db.update_outbox_state(
+                    oid, "AMBIGUOUS_MANUAL_CHECK", done_ms, attempts=attempts,
+                    last_error="DELIVERY_AMBIGUOUS: Telegram returned False/non-ACK (verify manually before resending)",
+                )
+                results.append({"outbox_id": oid, "state": "AMBIGUOUS_MANUAL_CHECK",
+                                "dispatch_state": "DELIVERY_AMBIGUOUS", "sent": False, "reason": "non_ack"})
         return results
