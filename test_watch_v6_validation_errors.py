@@ -97,8 +97,10 @@ def model1_xauusd_short():
             "sweep_sequence": ["BSL_SWEPT", "DISPLACEMENT", "MSS"],
             "sweep_timeframe": "M5",
             "rejection_definition": {"wick_ratio_min": "3.0"},
-            "shadow_delta_requirement": {"timeframe": "M1", "min_wick_body_ratio": "3.0",
-                                         "directional_wick_only": True},
+            # C08: documented operator-policy form (doji_policy="REJECT" -> numeric doji
+            # thresholds are neither required nor used); timeframe == sweep_timeframe.
+            "shadow_delta_requirement": {"required": True, "timeframe": "M5",
+                                         "min_wick_to_body_ratio": "3.0", "doji_policy": "REJECT"},
             "displacement_definition": {
                 "atr_period": 14, "min_atr_multiple": "1.5", "min_body_ratio": "0.5",
                 "require_fvg": True, "min_fvg_size": "0.30", "fvg_boundary_mode": "BODY",
