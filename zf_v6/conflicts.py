@@ -312,3 +312,33 @@ def conflict_report() -> list[dict]:
         }
         for c in STRATEGY_CONFLICTS.values()
     ]
+
+
+def unresolved_conflict_entries(state: dict) -> list[str]:
+    """Read-only diagnostic: the FULL, untruncated list of gate/blocking entries whose
+    status is CONFLICT_UNRESOLVED. Each entry keeps its gate key, status and complete
+    detail - including the conflict ID (e.g. ``U21_SL_AND_LIVE_RR=CONFLICT_UNRESOLVED:
+    C01_MIN_RR unresolved: ...``) - so a conflict can never be hidden by the
+    ``blocking_reasons[:10]`` display truncation in status_summary surfaces.
+
+    Exposes gate keys and gate details only (the same strings already stored in
+    ``state_json.blocking_reasons`` / ``state_json.gate_matrix``) - never contract
+    contents, credentials or other secrets. Never mutates ``state``.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    gm = state.get("gate_matrix") or {}
+    if isinstance(gm, dict):
+        for key, g in gm.items():
+            if isinstance(g, dict) and g.get("status") == "CONFLICT_UNRESOLVED":
+                entry = f"{key}={g.get('status')}: {g.get('detail', '')}"
+                if entry not in seen:
+                    seen.add(entry)
+                    out.append(entry)
+    # Fallback/supplement: rows without a gate_matrix (legacy) - scan the FULL stored
+    # blocking list, not the [:10] view.
+    for e in state.get("blocking_reasons") or []:
+        if isinstance(e, str) and "=CONFLICT_UNRESOLVED" in e and e not in seen:
+            seen.add(e)
+            out.append(e)
+    return out

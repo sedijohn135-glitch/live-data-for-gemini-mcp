@@ -21,7 +21,7 @@ from .conditions import (
     evaluate_condition,
 )
 from .config import ZFConfig
-from .conflicts import resolve_conflict
+from .conflicts import resolve_conflict, unresolved_conflict_entries
 from .contract import is_legacy_contract, parse_and_validate_contract
 from .db import ZFDatabase
 from .decimal_utils import SymbolSpec, fmt_price, to_decimal
@@ -913,6 +913,9 @@ class ZeroFloatEngine:
                 "needs_reanalysis_reason": r["needs_reanalysis_reason"],
                 "trap_phase": st.get("last_trap_phase"),
                 "blocking_reasons": st.get("blocking_reasons", [])[:10],
+                # Read-only conflict diagnostic: FULL entries incl. conflict IDs, never
+                # hidden by the [:10] truncation above (see conflicts.unresolved_conflict_entries).
+                "unresolved_conflicts": unresolved_conflict_entries(st),
                 "alerted_dedup_key": st.get("alerted_dedup_key"),
             })
         return {

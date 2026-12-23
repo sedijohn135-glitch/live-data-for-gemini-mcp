@@ -310,7 +310,14 @@ def evaluate_ilos_v2(
         "d1_aligned": {"value": d1_ok, "timestamp_ms": ident["created_at_ms"]},
         "h4_aligned": {"value": h4_ok, "timestamp_ms": ident["created_at_ms"]},
         "h1_aligned": {"value": h1_ok, "timestamp_ms": ident["created_at_ms"]},
-        "htf_available": {"value": live_htf["htf_available"], "timestamp_ms": ident["created_at_ms"]},
+        # Contract-facing availability is TRI-STATE: True when HTF data is available,
+        # None (UNKNOWN) when unavailable. Unavailable must never satisfy equals:true OR
+        # equals:false as affirmative evidence (conditions._eval_fact maps None -> UNKNOWN
+        # before any comparator). The RAW boolean live_htf["htf_available"] stays intact
+        # for the agent_bridge hard safety block (HTF_BARS_UNAVAILABLE) which must keep
+        # fail-closing confirmation/execution/ENTER NOW while data is missing.
+        "htf_available": {"value": True if live_htf["htf_available"] else None,
+                          "timestamp_ms": ident["created_at_ms"]},
         "thesis_matches_side": {"value": not opposite_thesis, "timestamp_ms": ident["created_at_ms"]},
         "original_objective_hit": {"value": orig_obj_hit_ts is not None, "timestamp_ms": orig_obj_hit_ts},
         "objective_hit": {"value": scen_obj_hit_ts is not None, "timestamp_ms": scen_obj_hit_ts},
