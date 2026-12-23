@@ -15,7 +15,9 @@ Enforces:
 - Double production guard (`mode == 'live' and live_enter_now_enabled == True`).
 - Exact concise §14 Telegram ticket showing LIVE Bid/Ask (never projected entry as live!).
 """
+import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -201,6 +203,92 @@ def _compute_live_conviction(orig: str, col_grade: str, pda_rank: int, htf_align
     if col_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned:
         return "B"
     return "C"
+
+
+# ----------------------------------------------------------------------------------------
+# Task 23: bounded agent-report snapshot producer (measured unbounded storage cause)
+# ----------------------------------------------------------------------------------------
+# `zf_agent_reports` was written UNCONDITIONALLY on every persisted evaluation. Production's
+# ordered event queue deliberately does NOT coalesce quotes (`_on_spot_event` enqueues EVERY
+# tick), and every tick evaluates EVERY active setup with persist=True -> one ~17 KB
+# `reports_json` INSERT per setup per tick, with no dedup key, no retention and no reader
+# anywhere in the codebase. Measured locally with 12 setups (see docs/TASK23_STORAGE_REPORT.md):
+# 350 ticks -> 4,200 rows -> 71.1 MiB = 95.6% of the whole database, growth continues across a
+# process restart. That is what fills a 500 MB Railway volume with only ~12 setups.
+#
+# The snapshot is audit/diagnostic evidence of the 32-agent + Supervisor evaluation, so it must
+# still capture every REAL transition. It must NOT be re-written once per tick when nothing
+# decision-relevant changed (measured: consecutive snapshots differ only in volatile
+# tick-time/price evidence strings, so a raw content hash would not deduplicate them).
+#
+# Policy (engineering choice, NOT a strategy-supplied trading parameter; no gate is changed):
+#   * always write the FIRST snapshot for a setup (so a record always exists);
+#   * write IMMEDIATELY whenever the decision signature below changes (never miss a transition);
+#   * otherwise write a bounded heartbeat snapshot at most once per AGENT_REPORT_HEARTBEAT_MS.
+# Nothing is ever deleted here; existing rows are preserved untouched.
+AGENT_REPORT_HEARTBEAT_MS = 15 * 60 * 1000        # engineering choice: <= 4 snapshots/hour/setup
+AGENT_REPORT_STATE_KEY_SIG = "agent_report_sig"
+AGENT_REPORT_STATE_KEY_TS = "agent_report_ts_ms"
+
+
+_VOLATILE_DIGITS_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def normalize_reason_for_signature(reason: str) -> str:
+    """Strip continuously-changing NUMBERS from a human-readable blocking reason.
+
+    Measured need: reasons such as
+    ``U05_FEED_AND_DATA_HEALTH=FAIL: STALE_M1_CANDLES(1200200ms>180000ms)`` re-render their
+    elapsed-millisecond counter on EVERY tick, so a raw signature never stabilised and the
+    dedup was ineffective. Digit normalisation keeps WHICH gate blocks and WHY (the reason
+    category text is preserved verbatim) while removing only the incrementing measurement.
+
+    This affects the DEDUP SIGNATURE ONLY. The unmodified reason text is always what gets
+    persisted in state_json and stored inside every written agent-report snapshot.
+    """
+    return _VOLATILE_DIGITS_RE.sub("#", str(reason))
+
+
+def agent_report_decision_signature(state: dict, engine_status: str, setup_valid: bool,
+                                    confirmation_complete: bool, execution_valid: bool,
+                                    zero_float_status: str) -> str:
+    """Deterministic signature of everything decision-relevant about an evaluation.
+
+    Built ONLY from already-authoritative, already-computed Unified state: gate matrix
+    statuses, engine status, validity flags, trap phase and the normalised blocking reasons.
+    Volatile tick timestamps and free-text evidence are excluded, so an unchanged market
+    picture yields an unchanged signature while any genuine gate/status/reason-category
+    transition changes it.
+    """
+    gates = state.get("gate_matrix") or {}
+    payload = {
+        "engine_status": engine_status,
+        "setup_valid": bool(setup_valid),
+        "confirmation_complete": bool(confirmation_complete),
+        "execution_valid": bool(execution_valid),
+        "zero_float_status": zero_float_status,
+        "trap_phase": state.get("last_trap_phase"),
+        "blocking_reasons": [normalize_reason_for_signature(r)
+                             for r in (state.get("blocking_reasons") or [])],
+        "gates": {k: (v or {}).get("status") for k, v in sorted(gates.items())
+                  if isinstance(v, dict)},
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def should_record_agent_report(state: dict, signature: str, now_ms: int,
+                               heartbeat_ms: int = AGENT_REPORT_HEARTBEAT_MS) -> bool:
+    """True when a new agent-report snapshot must be written for this evaluation."""
+    if not isinstance(state.get(AGENT_REPORT_STATE_KEY_SIG), str):
+        return True                                   # first snapshot for this setup
+    if state.get(AGENT_REPORT_STATE_KEY_SIG) != signature:
+        return True                                   # a real decision-relevant transition
+    last_ts = state.get(AGENT_REPORT_STATE_KEY_TS)
+    if not isinstance(last_ts, int):
+        return True                                   # no timestamp recorded -> write once
+    return (now_ms - last_ts) >= heartbeat_ms        # bounded heartbeat only
 
 
 @dataclass
@@ -826,10 +914,19 @@ class UnifiedV6Pipeline:
             row["last_tick_ms"] = tick.timestamp_ms if (tick and tick.timestamp_ms is not None and shared["feed_reliable"]) else row["last_tick_ms"]
             row["last_tick_seq"] = tick.sequence if (tick and tick.sequence and shared["feed_reliable"]) else row["last_tick_seq"]
             row["last_closed_bar_ms_json"] = json.dumps({tf: bs[-1].close_ms for tf, bs in shared["bars_by_tf"].items() if bs}, sort_keys=True)
+            # Task 23: bound the agent-report snapshot producer (the measured unbounded storage
+            # cause). The bookkeeping below lives in the EXISTING state_json - no schema change.
+            report_sig = agent_report_decision_signature(state, eng_status, setup_valid,
+                                                        confirmation_complete, execution_valid, zf_st)
+            if should_record_agent_report(state, report_sig, now_ms):
+                self.db.record_agent_reports(setup_id, setup_version, now_ms, POLICY_VERSION,
+                                             agent_res["reconciled"], now_ms)
+                state["agent_report_sig"] = report_sig
+                state["agent_report_ts_ms"] = now_ms
+                state["agent_report_count"] = int(state.get("agent_report_count") or 0) + 1
             row["state_json"] = json.dumps(state, ensure_ascii=False, sort_keys=True)
             row["updated_at_ms"] = now_ms
             self.db.upsert_setup(row)
-            self.db.record_agent_reports(setup_id, setup_version, now_ms, POLICY_VERSION, agent_res["reconciled"], now_ms)
 
         evidence = {
             "policy_version": POLICY_VERSION,

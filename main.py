@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import time
 import urllib.parse
 import urllib.request
@@ -1946,12 +1947,52 @@ def _contract_problem_scan(raw: dict) -> list[dict]:
     return problems
 
 
-def _watch_v6_rejection_text(execution_json: str, exc: Exception, db=None, stage: str = "contract_validation") -> str:
-    """Concise structured INVALID_REQUEST report for a rejected structured watch_v6 request
-    (Task 22A). Never returns secrets, the full contract or a traceback - only the code, the
-    exact dotted field path(s), the actual validation message(s), the setup_id/version when
-    safely available from the submitted payload, and a truthful statement of whether any
-    registration/persistence occurred (verified against the Unified database when possible)."""
+def _is_storage_failure(exc: BaseException) -> bool:
+    """True for SQLite/OS-level persistence failures (Task 23).
+
+    These are STORAGE problems (volume full, disk I/O error, read-only or unavailable
+    database) - they must NEVER be reported as a contract validation problem, because the
+    submitted contract may be perfectly valid.
+    """
+    return isinstance(exc, (sqlite3.Error, OSError))
+
+
+def _committed_registration_state(db, setup_id, setup_version) -> tuple[str, str | None]:
+    """Truthfully determine the COMMITTED registration state for setup_id/version.
+
+    Returns (state, engine_status) where state is one of:
+      "REGISTERED"  - a committed Unified row was actually read;
+      "ABSENT"      - the database answered and no such row exists;
+      "UNKNOWN"     - the committed state could NOT be verified (e.g. the database itself is
+                      failing, as when the volume is full). NEVER silently reported as ABSENT:
+                      claiming "no registration was persisted" without a successful committed
+                      read is exactly the false statement this function exists to prevent.
+    """
+    if db is None or setup_id is None or setup_version is None:
+        return "UNKNOWN", None
+    try:
+        row = db.get_setup(setup_id, setup_version)
+    except Exception:
+        return "UNKNOWN", None
+    if row is None:
+        return "ABSENT", None
+    return "REGISTERED", row.get("engine_status")
+
+
+def _watch_v6_rejection_text(execution_json: str, exc: Exception, db=None, stage: str = "contract_validation",
+                             existed_before: bool | None = None) -> str:
+    """Concise structured report for a failed structured watch_v6 request (Task 22A + Task 23).
+
+    Never returns secrets, the full contract or a traceback - only the code, the exact dotted
+    field path(s), the actual message(s), the setup_id/version when safely available from the
+    submitted payload, and a TRUTHFUL statement about whether a registration was persisted.
+
+    Task 23 corrections:
+      * a SQLite/OS-level failure is reported as STORAGE_ERROR / stage "persistence" - it is
+        NOT an INVALID_REQUEST and the contract is NOT implied to be invalid;
+      * the persistence statement is based on an actual committed-state read. When that read
+        itself fails the state is reported as UNKNOWN instead of falsely claiming that no
+        registration occurred."""
     raw: dict | None = None
     setup_id = setup_version = None
     try:
@@ -1969,44 +2010,68 @@ def _watch_v6_rejection_text(execution_json: str, exc: Exception, db=None, stage
     except Exception:
         raw = None
 
-    if isinstance(exc, ValueError):
+    storage_failure = _is_storage_failure(exc)
+    if isinstance(exc, ValueError) and not storage_failure:
         message = str(exc)
     else:
         # Unexpected (non-ValueError) failure: name the type and message, never a traceback.
         message = f"{type(exc).__name__}: {exc}"
-    field = _extract_dotted_path(message)
-    if field is None and message.startswith("Missing or invalid required section: "):
+
+    # Task 23: a storage failure is never a contract problem. Reclassify the stage so the
+    # caller is not told its contract was invalid when the database/volume actually failed.
+    if storage_failure and stage in ("contract_validation", "runtime"):
+        stage = "persistence"
+
+    field = _extract_dotted_path(message) if not storage_failure else None
+    if field is None and not storage_failure and message.startswith("Missing or invalid required section: "):
         field = message.split(": ", 1)[1].strip()
     fields = [field] if field else []
 
-    # Truthful persistence statement: verified against the Unified DB whenever the submitted
-    # identity is known. The wording below never claims more than what is verified.
-    registered = False
-    if stage == "runtime":
-        note = ("No registration was persisted for this request: the failure occurred before contract "
-                "registration (no Unified row, no correlated legacy record, no outbox item, no "
-                "Telegram acknowledgement).")
-    else:
-        note = ("No registration was persisted for this request: contract validation fails before any "
-                "database write (no Unified row, no correlated legacy record, no outbox item, no "
-                "Telegram acknowledgement).")
-    if setup_id is not None and setup_version is not None and db is not None:
-        try:
-            existing = db.get_setup(setup_id, setup_version)
-        except Exception:
-            existing = None
-        if existing is not None:
-            registered = True
-            note = ("A Unified row for this setup_id/version exists; this request created no "
-                    "additional registration (registration is idempotent and never overwrites "
-                    "existing contracts).")
+    # ---- Truthful persistence statement -------------------------------------------------
+    # The committed state is read from the database. If it cannot be read we say UNKNOWN -
+    # we never assert that no registration occurred without a successful committed read.
+    committed, committed_status = _committed_registration_state(db, setup_id, setup_version)
+    registered: bool | str
     if stage == "post_registration":
         registered = True
         note = ("The Unified contract IS registered and persisted (WATCHING); a later reporting/"
                 "acknowledgement step failed. No duplicate registration was created.")
+    elif committed == "REGISTERED":
+        registered = True
+        if existed_before is True:
+            note = ("A Unified row for this setup_id/version already existed BEFORE this request "
+                    "(engine_status=%s); this request created no additional registration "
+                    "(registration is idempotent and never overwrites existing contracts)."
+                    % (committed_status or "unknown"))
+        else:
+            note = ("A Unified row for this setup_id/version IS committed in the database "
+                    "(engine_status=%s) - this request DID persist the registration; a later step "
+                    "failed. Do not resubmit blindly: the setup may already be monitored."
+                    % (committed_status or "unknown"))
+    elif committed == "ABSENT":
+        registered = False
+        if storage_failure:
+            note = ("No registration is committed for this setup_id/version (verified by reading "
+                    "the database). The failure was a STORAGE/persistence error, not a contract "
+                    "problem - the submitted contract itself was not rejected.")
+        elif stage == "runtime":
+            note = ("No registration was persisted for this request (verified by reading the "
+                    "database): the failure occurred before contract registration (no Unified "
+                    "row, no correlated legacy record, no outbox item, no Telegram acknowledgement).")
+        else:
+            note = ("No registration was persisted for this request (verified by reading the "
+                    "database): contract validation fails before any database write (no Unified "
+                    "row, no correlated legacy record, no outbox item, no Telegram "
+                    "acknowledgement).")
+    else:  # committed == "UNKNOWN"
+        registered = "UNKNOWN"
+        note = ("The committed registration state could NOT be verified (the database read itself "
+                "failed). This request may or may not have persisted a registration - do NOT "
+                "assume nothing was stored. Re-check with get_v6_status once storage is healthy.")
 
     code = {"contract_validation": "INVALID_REQUEST",
             "runtime": "RUNTIME_ERROR",
+            "persistence": "STORAGE_ERROR",
             "post_registration": "REGISTRATION_POST_PROCESSING_ERROR"}.get(stage, "INVALID_REQUEST")
 
     report: dict = {
@@ -2016,6 +2081,13 @@ def _watch_v6_rejection_text(execution_json: str, exc: Exception, db=None, stage
         "fields": fields,
         "messages": [message],
     }
+    if storage_failure:
+        report["contract_validated"] = "UNKNOWN"
+        report["storage_hint"] = (
+            "SQLite/OS persistence failure (for example 'database or disk is full' when the "
+            "mounted volume has no free space). Free/reclaim storage before retrying; the "
+            "submitted contract was NOT rejected by validation."
+        )
     additional = _contract_problem_scan(raw) if isinstance(raw, dict) else []
     additional = [p for p in additional if p["field"] not in fields]
     if additional:
@@ -2097,10 +2169,35 @@ async def _run_watch_v6(
             spec = _zf_symbol_spec(name, digits)
         except Exception as exc:
             raise ToolError(_watch_v6_rejection_text(execution_json, exc, db=None, stage="runtime")) from exc
+        # Task 23: record whether this setup_id/version was ALREADY committed before this attempt,
+        # so a later failure can truthfully distinguish "this request created the row" from
+        # "the row already existed". Never fatal: an unreadable DB simply leaves it unknown.
+        existed_before: bool | None = None
+        try:
+            _pre = json.loads(execution_json)
+            _ident = _pre.get("identity") if isinstance(_pre, dict) else None
+            if isinstance(_ident, dict) and isinstance(_ident.get("setup_id"), str) \
+                    and isinstance(_ident.get("setup_version"), int):
+                try:
+                    existed_before = db.get_setup(_ident["setup_id"], _ident["setup_version"]) is not None
+                except Exception:
+                    existed_before = None
+        except Exception:
+            existed_before = None
         try:
             contract = engine.register_contract(execution_json, spec, now)
         except Exception as exc:
-            raise ToolError(_watch_v6_rejection_text(execution_json, exc, db=db, stage="contract_validation")) from exc
+            # Task 23: log storage/unexpected failures WITH the traceback (that is what the
+            # production log is for); an ordinary contract rejection is a normal user-facing
+            # validation answer and is logged compactly without a traceback.
+            if _is_storage_failure(exc) or not isinstance(exc, ValueError):
+                log.exception("watch_v6 structured registration failed (storage_failure=%s)",
+                              _is_storage_failure(exc))
+            else:
+                log.info("watch_v6 structured registration rejected: %s", exc)
+            raise ToolError(_watch_v6_rejection_text(execution_json, exc, db=db,
+                                                      stage="contract_validation",
+                                                      existed_before=existed_before)) from exc
         # Unified owns the single authoritative registration acknowledgement: exactly one
         # "SETUP REGISTERED — WATCHING" message per setup_id + setup_version, enqueued through
         # the existing outbox AFTER durable registration and AFTER the stored row is confirmed
