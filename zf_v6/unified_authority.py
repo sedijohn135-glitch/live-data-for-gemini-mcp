@@ -25,6 +25,13 @@ from zoneinfo import ZoneInfo
 
 from . import CONTRACT_VERSION, POLICY_VERSION, STRATEGY_VERSION
 from .agent_bridge import run_unified_agents
+from .agent_policy import (
+    build_shared_feature_snapshot,
+    consolidated_decision_or_fail_closed,
+    evaluate_shadow,
+    record_policy_shadow,
+)
+from .agent_policy_registry import CONSOLIDATED_VALUE, LEGACY_VALUE, SHADOW_VALUE
 from .conditions import CONFLICT_UNRESOLVED, FAIL, NOT_APPLICABLE, PASS, PENDING, UNKNOWN, UNSUPPORTED, evaluate_condition
 from .config import ZFConfig
 from .conflicts import unresolved_conflict_entries
@@ -506,6 +513,11 @@ class UnifiedV6Pipeline:
             external_facts=external_facts,
         )
 
+        # 1b. Agent Policy Consolidation: ONE immutable shared feature snapshot per evaluation
+        # (ATR, swings, sweep, displacement, FVG, MSS, spread, liquidity distances computed once).
+        # Informational for the champion path; consumed by the policy shadow / cutover guard below.
+        feature_snapshot = build_shared_feature_snapshot(shared)
+
         # 2. Run ALL 32 existing specialized agents + Supervisor on the SAME shared snapshot
         agent_res = run_unified_agents(shared, daily_losses_today=daily_losses_today)
 
@@ -758,6 +770,39 @@ class UnifiedV6Pipeline:
         else:
             decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
 
+        # 5. Agent Policy Consolidation (separate PR, single flag ZF_V6_AGENT_POLICY):
+        #    - legacy       : champion decision only (unchanged default);
+        #    - shadow       : champion decides; proposed consolidated verdict is recorded in
+        #                     zf_agent_policy_shadow (zero Telegram sends, zero outbox writes);
+        #    - consolidated : proposed verdict applies, but only ever equal or stricter than the
+        #                     champion (unexplained difference => WAIT, fail closed).
+        policy_mode = getattr(self.config, "agent_policy", LEGACY_VALUE)
+        policy_shadow = None
+        if policy_mode in (SHADOW_VALUE, CONSOLIDATED_VALUE):
+            legacy_decision = decision
+            legacy_eng_status = eng_status
+            try:
+                policy_shadow = evaluate_shadow(
+                    shared, agent_res, legacy_decision, legacy_engine_status=legacy_eng_status,
+                    feature_snapshot=feature_snapshot,
+                )
+                if policy_mode == CONSOLIDATED_VALUE:
+                    guarded = consolidated_decision_or_fail_closed(legacy_decision, policy_shadow)
+                    if guarded != legacy_decision:
+                        decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
+                        enter_now = False
+                if persist:
+                    record_policy_shadow(
+                        self.db, contract=contract, shared=shared, agent_res=agent_res,
+                        decision=legacy_decision, engine_status=legacy_eng_status, now_ms=now_ms,
+                        feature_snapshot=feature_snapshot, policy_mode=policy_mode,
+                    )
+            except Exception:
+                # Diagnostics must never break evaluation. In `consolidated` mode an exception is
+                # fail-closed: the champion decision (never more permissive) is kept.
+                import logging as _logging
+                _logging.getLogger("prices").exception("agent policy shadow failed")
+
         outbox_item: dict | None = None
         should_enqueue = False
         should_emit_live = False
@@ -945,6 +990,8 @@ class UnifiedV6Pipeline:
             "invalidation": inv_res,
             "inspector": inspector_res,
             "advisory_score_diagnostic": agent_res["advisory_score"],
+            "agent_policy_mode": getattr(self.config, "agent_policy", LEGACY_VALUE),
+            "agent_policy_shadow": policy_shadow,
             "total_modules_accounted": agent_res["total_modules_accounted"],
         }
 
