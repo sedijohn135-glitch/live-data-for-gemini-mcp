@@ -334,7 +334,7 @@ async def run_phase5d():
         # R9: SQLite disk restart recovery preserves exact state & blocks duplicates!
         db.close()
         db_re, _, _, _, _, _, _ = _reset_main_runtime(db_r7_path, paper_cfg)
-        assert db_re.schema_version() == 5
+        assert db_re.schema_version() == 6
         assert db_re.get_setup("BTC-ORIG-A-SHORT", 1) is not None
         assert len(db_re.list_outbox(states=("AMBIGUOUS_MANUAL_CHECK",))) == 1
         db_re.close()
