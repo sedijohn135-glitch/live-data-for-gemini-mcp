@@ -20,7 +20,7 @@ from .conflicts import resolve_conflict
 from .decimal_utils import to_decimal
 from .fvg import detect_fvg_at
 from .market_feed import Bar
-from .structure import check_displacement_candle, detect_structure_events, find_approach_swing
+from .structure import check_displacement_candle, detect_structure_events, find_approach_swing, find_protected_swing
 
 
 def _shadow_delta_config_error(sd_req: dict) -> str | None:
@@ -353,6 +353,12 @@ def _mss_reference_config(mss_rule: dict) -> tuple[str | None, int, Decimal | No
         if mss_rule.get("explicit_level") is not None:
             return "C06_MSS_SWING_DEFINITION: APPROACH_EXTREME_SWING cannot also set explicit_level", raw_k, None, None
         return None, raw_k, None, None
+    if mode == "PROTECTED_SWING":
+        if "pivot_k" not in mss_rule:
+            return "C06_MSS_SWING_DEFINITION: PROTECTED_SWING requires explicit pivot_k", 2, None, None
+        if mss_rule.get("explicit_level") is not None:
+            return "C06_MSS_SWING_DEFINITION: PROTECTED_SWING cannot also set explicit_level", raw_k, None, None
+        return None, raw_k, None, None
     return f"C06_MSS_SWING_DEFINITION: unsupported or missing swing_mode {mode!r}", raw_k, None, None
 
 
@@ -586,14 +592,26 @@ def evaluate_collection(
 
         tf_hits = []
         tf_passes = 0
+        no_protected_tfs: list[str] = []
+        swing_mode = mss_rule.get("swing_mode")
         for tf in mss_tfs:
             tb = bars_by_tf.get(tf) or []
             ref_lvl, ref_id = explicit_lvl, explicit_id
-            if ref_lvl is None and mss_rule.get("swing_mode") == "APPROACH_EXTREME_SWING":
+            if ref_lvl is None and swing_mode == "APPROACH_EXTREME_SWING":
                 ap = find_approach_swing(tb, side, z_lo, z_hi, k=pivot_k, since_ms=ident["created_at_ms"],
                                          before_ms=sweep_res["sweep_ts_ms"])
                 if ap is not None:
                     ref_lvl, ref_id = ap.level, ap.swing_id
+            elif ref_lvl is None and swing_mode == "PROTECTED_SWING":
+                ps = find_protected_swing(tb, side, k=pivot_k, since_ms=ident["created_at_ms"],
+                                          before_ms=sweep_res["sweep_ts_ms"])
+                if ps is None:
+                    # Fail closed: no confirmed protected swing before the sweep = no MSS reference
+                    # on this timeframe (never fall back to an implicit pivot or explicit override).
+                    no_protected_tfs.append(tf)
+                    shift_by_tf[tf] = {"passed": False, "break": None}
+                    continue
+                ref_lvl, ref_id = ps.level, ps.swing_id
             st = detect_structure_events(
                 tb, k=pivot_k, setup_side=side,
                 collection_ts_ms=sweep_res["sweep_ts_ms"],
@@ -632,6 +650,11 @@ def evaluate_collection(
             shift_ts = None
             shift_status = "PENDING"
             shift_detail = f"awaiting post-sweep MSS ({mss_op} across {mss_tfs})"
+            if no_protected_tfs:
+                shift_detail += (
+                    "; PROTECTED_SWING: no confirmed protected swing before sweep on "
+                    + ", ".join(no_protected_tfs)
+                )
 
     # Strict chronological ordering guard: Step 1 -> Step 2 -> Step 3
     steps_met = sum((
