@@ -542,6 +542,34 @@ def enter(e, price, spread, when):
              hits=[None] * len(e["tps"]), sl_hit=None)
 
 
+def setup_ages_min(collection, now):
+    """Minutes sweep -> MSS -> entry. Recorded only: there is no time limit until real numbers justify one."""
+    sweep = ((collection or {}).get("sweep") or {}).get("sweep_ts_ms")
+    mss = ((collection or {}).get("structure_shift") or {}).get("timestamp_ms")
+    if sweep is None or mss is None:
+        return None
+    return {"sweep_mss": round((mss - sweep) / 60_000, 1), "mss_entry": round((now - mss) / 60_000, 1)}
+
+
+def follow_unified_entry(db, item, audit, when):
+    """A delivered REAL CONFIRMATION joins the journal, so follow() reports its TPs and SL like any other entry."""
+    if any(e.get("dedup") == item["dedup_key"] for e in state["journal"]):
+        return
+    sig = next((x for x in db.list_signals(setup_id=item["setup_id"]) if x["dedup_key"] == item["dedup_key"]), None)
+    if sig is None:
+        log.warning("no signal row for %s: TP/SL will not be followed", item["dedup_key"])
+        return
+    # every value that could fail is read before the journal line exists: no half-made entry
+    price = float((audit or {}).get("dispatch_quote") or item["candidate_exec_price"])
+    spread = float((audit or {}).get("dispatch_spread") or sig["spread"])
+    e = journal_add("v6", item["symbol"], "buy" if item["side"] == "LONG" else "sell", dedup=item["dedup_key"],
+                    zone_tf="v6", zone_type=sig["primary_model_name"], conviction=sig["conviction"],
+                    ages_min=(audit or {}).get("ages_min"),
+                    sl=float(sig["sl"]), tps=[float(sig[k]) for k in ("tp1", "tp2", "tp3") if sig[k]])
+    enter(e, price, spread, when)
+    save()
+
+
 @tool(annotations=WRITE)
 async def watch_setup(
     symbol: SYMBOL,
@@ -881,7 +909,8 @@ def week_report(entries, start, end):
     trades = [e for e in entries if "entry" in e]
     out = [f"📊 ILOS — java {at(start, TIRANA, '%d.%m')}–{at(end, TIRANA, '%d.%m')}",
            f"Analiza: {len(entries) - kinds['qm']} · PLAN {kinds['plan']} · CONFIRMED {kinds['confirmed']} · "
-           f"NO TRADE {kinds['no_trade']}" + (f" · QM limit {kinds['qm']}" if kinds["qm"] else "")]
+           f"NO TRADE {kinds['no_trade']}" + (f" · QM limit {kinds['qm']}" if kinds["qm"] else "")
+           + (f" · ENTER NOW {kinds['v6']}" if kinds["v6"] else "")]
     if kinds["plan"]:
         st = Counter(e["status"] for e in entries if e["kind"] == "plan")
         hyr = sum(1 for e in entries if e["kind"] == "plan" and "entry" in e)
@@ -899,7 +928,7 @@ def week_report(entries, start, end):
         out.append("R me dalje te " + " · ".join(
             f"TP{k + 1}: {sum(r_at(e, k) for e in trades if r_at(e, k) is not None):+.1f}R" for k in range(depth)))
         for title, key in (("Simboli", lambda e: e["symbol"]), ("Drejtimi", lambda e: e["side"].upper()),
-                           ("Hyrja", lambda e: {"plan": "HYR", "qm": "QM"}.get(e["kind"], "CONFIRMED")),
+                           ("Hyrja", lambda e: {"plan": "HYR", "qm": "QM", "v6": "ENTER NOW"}.get(e["kind"], "CONFIRMED")),
                            ("Zona", lambda e: e["zone_tf"]), ("Lloji", lambda e: e["zone_type"]),
                            ("Sesioni", lambda e: session_of(e["entered"])), ("Conviction", lambda e: e["conviction"] or "—")):
             groups = {}
@@ -1708,25 +1737,33 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
         audit = {
             "dispatch_snapshot_id": fresh_out.trace_event.get("snapshot_id"),
             "dispatch_quote": fresh_out.evidence.get("risk", {}).get("executable_price"),
+            "dispatch_spread": fresh_out.evidence.get("risk", {}).get("spread"),
             "dispatch_timestamp": ts_now,
+            "ages_min": setup_ages_min(fresh_out.evidence.get("collection"), ts_now),
             "dispatch_validation_result": "APPROVED" if ok else "ABORTED",
             "blocking_reasons": fresh_out.blocking_reasons[:6],
         }
         return ok, (", ".join(fresh_out.blocking_reasons[:3]) if not ok else "OK"), fresh_out.telegram_text, audit
 
-    def _on_delivery(item: dict, state: str, ts_done: int, audit: dict | None) -> None:
+    def _on_delivery(item: dict, delivery: str, ts_done: int, audit: dict | None) -> None:
         st_map = {
             "DELIVERY_ACKNOWLEDGED": "DELIVERY_ACKNOWLEDGED",
             "SUPPRESSED_PAPER": "PAPER_SIMULATED_ENTRY",
             "DELIVERY_AMBIGUOUS": "DELIVERY_AMBIGUOUS",
         }
-        ps_st = st_map.get(state, state)
+        ps_st = st_map.get(delivery, delivery)
         ps.record_lifecycle_event(
             setup_id=item["setup_id"], setup_version=item["setup_version"],
             symbol=item["symbol"], side=item["side"], status=ps_st,
             reference_alert_price=(audit or {}).get("dispatch_quote") or item["candidate_exec_price"],
-            sl=None, tp1=None, tp2=None, tp3=None, now_ms=ts_done, note=f"outbox:{state}",
+            sl=None, tp1=None, tp2=None, tp3=None, now_ms=ts_done, note=f"outbox:{delivery}",
         )
+        # an ambiguous send may well have reached the user, so it is followed too
+        if delivery in ("DELIVERY_ACKNOWLEDGED", "DELIVERY_AMBIGUOUS"):
+            try:
+                follow_unified_entry(db, item, audit, ts_done)
+            except Exception:
+                log.exception("TP/SL follow not started for %s", item["dedup_key"])
 
     def _on_abort(item: dict, reason: str, ts_done: int) -> None:
         engine.rearm_after_aborted_dispatch(item["setup_id"], item["setup_version"], reason, ts_done)

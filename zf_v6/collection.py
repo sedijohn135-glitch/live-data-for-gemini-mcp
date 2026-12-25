@@ -498,20 +498,13 @@ def evaluate_collection(
         col["shadow_delta_requirement"], col["rejection_definition"], sweep_tf,
     )
 
-    # Track max favorable sweep extreme across bars after sweep confirmation for SL checks
-    sweep_extreme = sweep_res["sweep_extreme"]
-    if sweep_res["confirmed"] and sweep_res["sweep_ts_ms"] is not None:
-        for b in sweep_bars:
-            if b.close_ms >= sweep_res["sweep_ts_ms"]:
-                if side == "SHORT":
-                    sweep_extreme = max(sweep_extreme, b.high)
-                else:
-                    sweep_extreme = min(sweep_extreme, b.low)
-
-    # --- Step 2: DISPLACEMENT (1-3 candles after sweep leaving FVG) ---
+    # A sweep with no displacement must not block a later, clean one: move on to the next
+    # qualifying sweep. The earliest sweep that does displace always wins.
     disp_tf = col["displacement_timeframe"]
     disp_bars = bars_by_tf.get(disp_tf) or []
-    if sweep_res["confirmed"]:
+    disp_res = None
+    first_sweep_res = sweep_res
+    while sweep_res["confirmed"]:
         disp_res = _check_displacement(
             disp_bars, side, sweep_res["sweep_ts_ms"],
             col["displacement_definition"],
@@ -519,7 +512,28 @@ def evaluate_collection(
             lures,
             primary_model_id=contract.get("execution_model", {}).get("primary_entry_model"),
         )
-    else:
+        if disp_res["status"] != "PENDING":
+            break
+        later = _check_sweep(
+            sweep_bars, side, sweep_levels, sweep_res["sweep_ts_ms"] + 1,
+            col["shadow_delta_requirement"], col["rejection_definition"], sweep_tf,
+        )
+        if not later["confirmed"]:
+            break
+        sweep_res = later
+
+    # Track max favorable sweep extreme across bars after sweep confirmation for SL checks
+    sweep_extreme = first_sweep_res["sweep_extreme"]
+    if first_sweep_res["confirmed"] and first_sweep_res["sweep_ts_ms"] is not None:
+        for b in sweep_bars:
+            if b.close_ms >= first_sweep_res["sweep_ts_ms"]:
+                if side == "SHORT":
+                    sweep_extreme = max(sweep_extreme, b.high)
+                else:
+                    sweep_extreme = min(sweep_extreme, b.low)
+
+    # --- Step 2: DISPLACEMENT (1-3 candles after sweep leaving FVG; evaluated above) ---
+    if disp_res is None:
         disp_res = {
             "status": "PENDING", "confirmed": False, "evidence": None,
             "displacement_ts_ms": None, "fvg_created": None,
