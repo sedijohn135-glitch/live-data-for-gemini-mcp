@@ -20,6 +20,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .agent_policy_registry import LEGACY_VALUE, resolve_policy_mode
 from .conflicts import APPROVED_LIVE_POLICIES, STRATEGY_CONFLICTS
 
 OPERATING_MODES = (
@@ -86,6 +87,11 @@ class ZFConfig:
     require_spread_baseline: bool = False       # Optional strict gate when baseline <30 samples (still logs BASELINE_PENDING)
     spread_anomaly_multiple: float = 4.0        # Relative spread spike veto (>=4x median)
     event_queue_maxsize: int = 1024             # OrderedEventQueue capacity (overflow fails closed!)
+    # Agent Policy Consolidation cutover/rollback flag (single flag, default legacy = champion unchanged):
+    #   legacy       -> champion decision only (no policy shadow rows)
+    #   shadow       -> champion decides; proposed consolidated verdict recorded in zf_agent_policy_shadow (zero sends)
+    #   consolidated -> proposed consolidated verdict applies, but can only ever be equal or stricter than champion
+    agent_policy: str = LEGACY_VALUE
 
 
 def check_unified_live_readiness(
@@ -160,6 +166,7 @@ def load_config(data_dir: Path | None = None) -> ZFConfig:
         require_spread_baseline=_bool("ZF_V6_REQUIRE_SPREAD_BASELINE", False),
         spread_anomaly_multiple=float(_env("ZF_V6_SPREAD_ANOMALY_MULT", "4.0") or "4.0"),
         event_queue_maxsize=_int("ZF_V6_EVENT_QUEUE_MAXSIZE", 1024, 16, 65536),
+        agent_policy=resolve_policy_mode(_env("ZF_V6_AGENT_POLICY", LEGACY_VALUE)),
     )
 
     # Hard fail-closed guard: even if someone sets OPERATING_MODE=UNIFIED_LIVE, ZF_V6_MODE=live,
