@@ -9,6 +9,7 @@ every structured Gemini v6.1 contract:
 4. REAL CONFIRMATION — ENTER NOW          (existing Unified ticket + outbox, authority label added)
 5. MISSED ENTRY — DO NOT CHASE            (this module)
 6. SETUP INVALIDATED / EXPIRED — DO NOT ENTER (this module)
+7. NEEDS NEW ANALYSIS — DO NOT ENTER      (this module)
 
 All non-entry notifications are informational: they never set setup_valid /
 confirmation_complete / execution_valid, never create entry or dispatch evidence, never
@@ -32,6 +33,7 @@ KIND_TECHNICALLY_CONFIRMED = "TECHNICALLY_CONFIRMED"
 KIND_MISSED_ENTRY = "MISSED_ENTRY"
 KIND_INVALIDATED = "INVALIDATED"
 KIND_EXPIRED = "EXPIRED"
+KIND_NEEDS_REANALYSIS = "NEEDS_REANALYSIS"
 
 
 def notif_outbox_id(kind: str, setup_id: str, setup_version: int, event_identity: str | int | None = None) -> str:
@@ -116,6 +118,17 @@ def build_expired_text(contract: dict[str, Any]) -> str:
     ])
 
 
+def build_needs_reanalysis_text(contract: dict[str, Any], reason: str | None = None) -> str:
+    ident = contract["identity"]
+    return "\n".join([
+        "UNIFIED v6.1 — NEEDS NEW ANALYSIS",
+        f"Setup: {ident['setup_id']} · v{ident['setup_version']}",
+        f"Symbol / side: {ident['symbol']} / {ident['side']}",
+        "Status: NEEDS_REANALYSIS — DO NOT ENTER.",
+        f"Reason: {reason or 'request Gemini reanalysis'}",
+        "This setup version is no longer monitored.",
+        "Request a fresh Gemini analysis. No entry is authorized.",
+    ])
 def build_notification_text(contract: dict[str, Any], kind: str, *,
                             reason: str | None = None, blocker: str | None = None) -> str:
     if kind == KIND_ZONE_TOUCHED:
@@ -128,6 +141,8 @@ def build_notification_text(contract: dict[str, Any], kind: str, *,
         return build_invalidated_text(contract, reason)
     if kind == KIND_EXPIRED:
         return build_expired_text(contract)
+    if kind == KIND_NEEDS_REANALYSIS:
+        return build_needs_reanalysis_text(contract, reason)
     raise ValueError(f"unknown lifecycle notification kind: {kind!r}")
 
 
@@ -142,7 +157,7 @@ def select_lifecycle_notification(*,
                                   new_contract: bool) -> str | None:
     """Per-evaluation transition selection with the required coalescing priority:
 
-        ENTER NOW > MISSED ENTRY > INVALIDATED / EXPIRED
+        ENTER NOW > MISSED ENTRY > INVALIDATED / EXPIRED > NEEDS NEW ANALYSIS
         > TECHNICALLY CONFIRMED — WAIT FOR VALID ENTRY > ZONE TOUCHED — WAIT FOR CONFIRMATION
 
     Returns at most ONE notification kind for this evaluation. ENTER NOW is never a
@@ -165,6 +180,9 @@ def select_lifecycle_notification(*,
         return KIND_INVALIDATED
     if eng_status == "EXPIRED" and prev_engine_status != "EXPIRED":
         return KIND_EXPIRED
+    if (eng_status == "NEEDS_REANALYSIS"
+            and prev_engine_status not in (None, "NEEDS_REANALYSIS")):
+        return KIND_NEEDS_REANALYSIS
     if (eng_status == "CONFIRMED_AWAITING_ENTRY" and prev_engine_status != "CONFIRMED_AWAITING_ENTRY"
             and tech_conf_now_set):
         return KIND_TECHNICALLY_CONFIRMED

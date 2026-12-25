@@ -862,6 +862,8 @@ class UnifiedV6Pipeline:
                         notif_reason = model_res.get("reason")
                     elif notif_kind == ln.KIND_INVALIDATED:
                         notif_reason = inv_res.get("reason") or row.get("invalidation_reason")
+                    elif notif_kind == ln.KIND_NEEDS_REANALYSIS:
+                        notif_reason = row.get("needs_reanalysis_reason")
                     ln.maybe_enqueue_lifecycle_notification(
                         self.db, contract, notif_kind, now_ms,
                         reason=notif_reason, blocker=blocker,
