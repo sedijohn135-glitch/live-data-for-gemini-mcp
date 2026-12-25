@@ -1,0 +1,150 @@
+"""Single FinalDecision Authority, Single FinalInspector Veto, and Concise §14 Telegram Ticket.
+
+This module is the ONLY authority allowed to emit `REAL CONFIRMATION — ENTER NOW` for
+unified MULTISNIPER07 v6.0 setups.
+
+Enforces:
+- Single pipeline (ZERO dual voting, ZERO 3rd scoring engine).
+- ZERO artificial delays (no 60s hold, no 2s clamp, no extra M1, no 0.5R, no 0.5 ATR,
+  no 3-5 bar momentum lag, no board-vote wait).
+- Advisory score 100/100 CANNOT bypass any mandatory gate.
+- Irrelevant advisory agent lacking data CANNOT delay or block a valid setup.
+- Missing required data (news calendar when required, spread baseline when strict, HTF when required,
+  feed health, model trigger) is NEVER treated as PASS.
+- C01-C14 unapproved conflicts remain fail-closed in `live` mode.
+- Double production guard (`mode == 'live' and live_enter_now_enabled == True`).
+- Exact concise §14 Telegram ticket showing LIVE Bid/Ask (never projected entry as live!).
+"""
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from . import CONTRACT_VERSION, POLICY_VERSION, STRATEGY_VERSION
+from .agent_bridge import run_unified_agents
+from .conditions import CONFLICT_UNRESOLVED, FAIL, NOT_APPLICABLE, PASS, PENDING, UNKNOWN, UNSUPPORTED, evaluate_condition
+from .config import ZFConfig
+from .conflicts import unresolved_conflict_entries
+from .contract import is_legacy_contract, parse_and_validate_contract
+from .db import ZFDatabase
+from .decimal_utils import SymbolSpec, fmt_price, fmt_ratio, to_decimal
+from . import lifecycle_notify as ln
+from .market_feed import Bar, Tick, executable_quote
+from .shared_facts import build_shared_facts
+
+NY = ZoneInfo("America/New_York")
+TIRANA = ZoneInfo("Europe/Tirane")
+
+
+def _fmt_ts_tz(ms: int | None) -> str:
+    if ms is None:
+        return "—"
+    dt = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    return f"{dt.astimezone(TIRANA):%Y-%m-%d %H:%M:%S %Z} ({dt.astimezone(NY):%H:%M:%S %Z})"
+
+
+def format_unified_telegram_ticket(
+    *,
+    contract: dict,
+    shared: dict,
+    conviction: str,
+    confirmation_ts_ms: int,
+    quote_ts_ms: int,
+) -> str:
+    """Exact concise §14 critical entry ticket.
+    Displays LIVE executable Bid/Ask (never projected entry as live!).
+    """
+    ident = contract["identity"]
+    risk = shared["risk"]
+    model = shared["model"]
+    col = shared["collection"]
+    trap = shared["trap"]
+    digits = shared["spec"].digits
+    side_word = "BUY" if ident["side"] == "LONG" else "SELL"
+    quote_label = "LIVE ENTRY ASK" if side_word == "BUY" else "LIVE ENTRY BID"
+    vr = model.get("valid_entry_range") or {}
+    valid_range = f"{vr.get('low', '—')} – {vr.get('high', '—')}" if vr else "—"
+
+    tp_lines = [f"TP1: {risk['tp1']} | {fmt_ratio(Decimal(risk['live_rr_tp1']))}" if risk.get("live_rr_tp1") else f"TP1: {risk['tp1']} | —"]
+    if risk.get("tp2"):
+        r2 = fmt_ratio(Decimal(risk["live_rr_tp2"])) if risk.get("live_rr_tp2") else "—"
+        tp_lines.append(f"TP2: {risk['tp2']} | {r2}")
+    if risk.get("tp3"):
+        r3 = fmt_ratio(Decimal(risk["live_rr_tp3"])) if risk.get("live_rr_tp3") else "—"
+        tp_lines.append(f"TP3: {risk['tp3']} | {r3}")
+
+    prop_score = trap.get("proposed_rubric", {}).get("score")
+    trap_score_str = f"{prop_score}/9 (proposed)" if prop_score is not None else (
+        f"{trap['trap_score']}/9" if trap.get("trap_score") is not None else "n/a"
+    )
+
+    lines = [
+        "🟢 REAL CONFIRMATION — ENTER NOW",
+        "Authority: Unified v6.1",
+        "",
+        f"{ident['symbol']} | {side_word}",
+        f"{quote_label}: {risk['executable_price']}",
+        f"VALID ENTRY: {valid_range}",
+        "",
+        f"SL: {risk['sl']}",
+        "",
+        *tp_lines,
+        "",
+        f"MODEL: #{model['model_id']} {model['model_name']}",
+        f"COLLECTION: {col['grade']} ({col['steps_met']}/3)",
+        f"CONVICTION: {conviction}",
+        f"TRAP: {trap['phase']} | {trap_score_str}",
+        "",
+        f"Spread: {risk['spread']}",
+        f"Confirmed: {_fmt_ts_tz(confirmation_ts_ms)}",
+        f"Quote time: {_fmt_ts_tz(quote_ts_ms)}",
+        "",
+        "MANUAL EXECUTION ONLY",
+        "DO NOT CHASE OUTSIDE VALID ENTRY",
+    ]
+    return "\n".join(lines)
+
+
+def unified_inspector(
+    *,
+    contract: dict,
+    shared: dict,
+    agent_res: dict,
+    decision: str,
+    telegram_text: str | None,
+    confirmation_ts_ms: int | None,
+    quote_ts_ms: int | None,
+    is_duplicate: bool,
+    config: ZFConfig,
+) -> dict:
+    """Single FinalInspector veto at the end of the unified V6 pipeline."""
+    defects: list[str] = []
+    checked = 0
+    if decision != "ENTER NOW":
+        return {"approved": True, "defects": [], "checked": 1}
+
+    tick = shared["tick"]
+    spec = shared["spec"]
+    side = contract["identity"]["side"]
+    lv = contract["original_levels"]
+    risk = shared["risk"]
+    model = shared["model"]
+
+    def _chk(ok: bool, msg: str) -> None:
+        nonlocal checked
+        checked += 1
+        if not ok:
+            defects.append(msg)
+
+    _chk(tick is not None and tick.bid > 0 and tick.ask > 0, "missing valid live Bid/Ask quote")
+    _chk(shared["feed_reliable"], f"feed unreliable: {', '.join(shared['feed_issues'])}")
+    _chk(not agent_res["safety_blocks"], f"safety blocks active: {', '.join(agent_res['safety_blocks'])}")
+    _chk(not agent_res["supervisor_stuck"], f"supervisor stuck workers: {agent_res['supervisor_stuck']}")
+    _chk(model.get("model_trigger_verified", False), "primary model trigger not verified")
+    _chk(model.get("execution_price_valid", False), "current live executable price not valid")
+    _chk(risk["status"] == PASS, f"risk/SL/RR failed: {risk['reason']}")
+    _chk(confirmation_ts_ms is not None and quote_ts_ms is not None and quote_ts_ms >= confirmation_ts_ms,
+         "quote timestamp predates technical confirmation (no retroactive fill)")

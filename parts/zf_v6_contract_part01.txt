@@ -1,0 +1,150 @@
+"""Phase 3: Versioned structured execution contract for watch_v6.
+
+Every field required by Phase 3 is strictly validated:
+- IDENTITY
+- ORIGINAL LEVELS (all tick-aligned Decimal strings/numbers)
+- ILOS CONTEXT
+- TRAP CONTEXT
+- COLLECTION REQUIREMENTS
+- PDA CONTEXT
+- EXECUTION MODEL (strictly ONE primary_entry_model 1..22; NO blending)
+- FINAL GATES
+- Structured logical conditions (ALL_OF, ANY_OF, SEQUENCE, IF_THEN, NOT)
+- Optional explicit `conflict_resolutions` (empty by default -> conflicting paths stay fail-closed)
+
+Human-readable scenario names and free text are NEVER parsed as execution logic.
+Legacy payloads without a validated execution contract are explicitly tagged `legacy_v0`
+and can NEVER generate REAL CONFIRMATION — ENTER NOW.
+"""
+import json
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+from . import CONTRACT_VERSION, DEPRECATED_CONTRACT_VERSIONS, LEGACY_CONTRACT_VERSION, STRATEGY_VERSION
+from .conditions import validate_condition
+from .conflicts import STRATEGY_CONFLICTS
+from .decimal_utils import SymbolSpec, fmt_price, validate_tick_price
+from .models import ENTRY_MODEL_REGISTRY
+from .standard_profile import (
+    BODY_BOUNDARY_MODEL_IDS,
+    STANDARD_ATR_PERIOD,
+    STANDARD_DISPLACEMENT_PROFILE_ID,
+    STANDARD_MIN_ATR_MULTIPLE,
+    STANDARD_MIN_BODY_RATIO,
+    STANDARD_MIN_FVG_SIZE_RULE,
+    VERIFIED_MIN_TICK_BY_SYMBOL,
+    standard_displacement_profile_report,
+)
+
+REQUIRED_SECTIONS = (
+    "identity",
+    "original_levels",
+    "ilos_context",
+    "trap_context",
+    "collection_requirements",
+    "pda_context",
+    "execution_model",
+    "final_gates",
+)
+
+EXECUTION_METHODS = (
+    "MARKET_ON_CONFIRMED_CLOSE",
+    "FIRST_VALID_RETRACEMENT",
+    "FVG_ENTRY",
+    "FVG_CE_ENTRY",
+    "IFVG_RETEST",
+    "OB_OPEN_ENTRY",
+    "OB_MEAN_THRESHOLD_ENTRY",
+    "CISD_ENTRY",
+    "BREAKER_RETEST",
+    "OTE_ENTRY",
+    "MODEL_SPECIFIC_ENTRY",
+)
+
+TRAP_TYPES = (
+    "TYPE_1_EQH_BREAKOUT_TRAP",
+    "TYPE_2_EQL_BREAKDOWN_TRAP",
+    "TYPE_3_FALSE_BOS_TRAP",
+    "TYPE_4_CHOCH_CONFIRMATION_TRAP",
+    "TYPE_5_RANGE_HL_EARLY_SELLERS_TRAP",
+    "TYPE_6_DISPLACEMENT_AS_LURE_TRAP",
+    "TYPE_0_UNCLASSIFIED",
+)
+
+TRAP_PHASES = ("ENGINEERING", "ACTIVE", "COMPLETE")
+OBJECTIVE_LOCK_STATUSES = ("LOCKED", "UNLOCKED")
+BIAS_VALUES = ("BULLISH", "BEARISH", "NEUTRAL", "UNCLEAR", "UNKNOWN")
+INVAL_OPS = ("ANY_OF", "ALL_OF", "M5_ONLY", "M15_ONLY", "UNRESOLVED")
+MSS_OPS = ("ANY_OF", "ALL_OF", "UNRESOLVED")
+VALID_TFS = ("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1")
+PDA_TYPES = (
+    "BREAKER_BLOCK", "MITIGATION_BLOCK", "LIQUIDITY_VOID", "FVG", "ORDER_BLOCK",
+    "REJECTION_BLOCK", "IFVG", "IOFED", "PROPULSION_BLOCK", "OLD_HIGH", "OLD_LOW",
+    "BPR", "SUSPENSION_BLOCK", "RECLAIMED_FVG", "INVERSION_BREAKER_BLOCK", "KILL_CANDLE",
+)
+POST_CONFIRM_ACTIONS = (
+    "EXECUTE_IMMEDIATELY_ON_QUOTE",
+    "WAIT_FOR_RETRACEMENT_TOUCH",
+    "WAIT_FOR_FVG_TOUCH",
+    "WAIT_FOR_IFVG_RETEST",
+    "WAIT_FOR_PDA_TOUCH",
+)
+KILL_ZONE_ENUM = (
+    "LONDON_OPEN_KZ", "NY_PRE_MARKET_KZ", "NY_PRE_OPEN_KZ", "NY_RTH_OPEN_KZ",
+    "NY_AM_KZ", "PM_SESSION_KZ", "LONDON_SB", "AM_SB", "PM_SB", "ANY_NON_LUNCH",
+)
+
+
+def parse_iso_tz_ms(value: Any, field_name: str) -> int:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name}: must be an ISO-8601 timestamp string with UTC offset")
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError as exc:
+        raise ValueError(f"{field_name}: invalid ISO-8601 timestamp {value!r}") from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"{field_name}: must include explicit UTC offset (e.g. -05:00 or Z)")
+    return int(dt.timestamp() * 1000)
+
+
+def _req(obj: dict, key: str, path: str):
+    if key not in obj:
+        raise ValueError(f"{path}.{key}: missing required field")
+    return obj[key]
+
+
+def _req_dict(obj: dict, key: str, path: str) -> dict:
+    val = _req(obj, key, path)
+    if not isinstance(val, dict):
+        raise ValueError(f"{path}.{key}: must be an object")
+    return val
+
+
+def _req_list(obj: dict, key: str, path: str, allow_empty: bool = True) -> list:
+    val = _req(obj, key, path)
+    if not isinstance(val, list):
+        raise ValueError(f"{path}.{key}: must be a list")
+    if not allow_empty and not val:
+        raise ValueError(f"{path}.{key}: must not be empty")
+    return val
+
+
+def _req_bool(obj: dict, key: str, path: str) -> bool:
+    val = _req(obj, key, path)
+    if not isinstance(val, bool):
+        raise ValueError(f"{path}.{key}: must be a boolean")
+    return val
+
+
+def _req_enum(obj: dict, key: str, allowed: tuple, path: str) -> str:
+    val = _req(obj, key, path)
+    if not isinstance(val, str) or val not in allowed:
+        raise ValueError(f"{path}.{key}: {val!r} not in {allowed}")
+    return val
+
+
+def _opt_condition(obj: dict, key: str, path: str) -> dict | None:
+    val = obj.get(key)
+    if val is None:
+        return None

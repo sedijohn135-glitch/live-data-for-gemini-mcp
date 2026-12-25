@@ -1,0 +1,150 @@
+    ask = float(tick.ask) if tick is not None else None
+    spread_f = float(tick.spread) if tick is not None else None
+    data_age = (now - (m1_t[-1][0] + MIN)) if m1_t else None
+    h4_up = (
+        True if shared["live_htf"]["h4"]["bias"] == ("BULLISH" if g.s > 0 else "BEARISH")
+        else (False if shared["live_htf"]["h4"]["bias"] in ("BULLISH", "BEARISH") else None)
+    )
+
+    data = {
+        "setup": st, "geo": g, "now": now, "cfg": cfg,
+        "bid": bid, "ask": ask, "spread": spread_f,
+        "m1": [flip(b, g.s) for b in m1_t],
+        "m5": [flip(b, g.s) for b in m5_t],
+        "h1": [flip(b, g.s) for b in h1_t],
+        "h4": [flip(b, g.s) for b in h4_t],
+        "d1": [flip(b, g.s) for b in d1_t],
+        "m5h": [flip(b, g.s) for b in m5_t],
+        "partners": {p: [flip(b, g.s) for b in ts] for p, ts in partners_t.items()},
+        "h4Up": h4_up,
+        "news": shared.get("news_events"),
+        "spreadBaseline": shared.get("spread_baseline"),
+        "dataAgeMs": data_age,
+        "maxAgeMin": cfg.max_age_min,
+        "staff": staff or {},
+        "daily": daily_losses_today,
+        "facts": {},
+    }
+
+    raw_reports: dict[str, dict] = {}
+    used: dict[str, list[str]] = {}
+    facts = data["facts"]
+
+    intake_rep = {
+        "agent": intake.SPEC.name, "key": "intake", "status": "PASS", "score": 100, "confidence": 100,
+        "riskFlags": [], "hardBlock": False, "needsMoreData": False,
+        "evidenceFor": [f"v6.1 contract validated ({c['identity']['setup_id']} v{c['identity']['setup_version']})"],
+        "evidenceAgainst": [], "summary": "v6.1 contract validation replacement for intake.py", "recommendation": "SUPPORT_ENTRY",
+    }
+    raw_reports["intake"] = intake_rep
+
+    def _run(mod):
+        rep = call(mod, data, used)
+        raw_reports[mod.SPEC.key] = rep
+        if isinstance(rep.get("facts"), dict):
+            facts[mod.SPEC.key] = rep["facts"]
+        return rep
+
+    zt = _run(zone_touch)
+    data["touch"] = {k: zt.get(k) for k in ("touched", "touchTime", "touchPrice", "visitStart", "touchCount", "touchQuality")}
+    _run(metrics)
+    for mod in SPECIALISTS:
+        _run(mod)
+
+    data["reports"] = {k: v for k, v in raw_reports.items() if k != "intake"}
+    data["specs"] = {mod.SPEC.key: mod.SPEC for mod in (zone_touch, metrics, *SPECIALISTS)}
+    data["available"] = {
+        "m1": bool(data["m1"]), "m5": bool(data["m5"]), "h1": bool(data["h1"]),
+        "h4": bool(data["h4"]), "d1": bool(data["d1"]),
+        "h4Up": data["h4Up"] is not None, "news": data["news"] is not None,
+        "spread": data["spread"] is not None, "spreadBaseline": data["spreadBaseline"] is not None,
+        "bid": data["bid"] is not None, "ask": data["ask"] is not None,
+        "dataAgeMs": data["dataAgeMs"] is not None,
+    }
+    data["used"] = used
+    qc_rep = call(quality, data)
+    raw_reports["qc"] = qc_rep
+    data["qc"] = qc_rep
+
+    cons_rep = call(consensus, data)
+    raw_reports["consensus"] = cons_rep
+    data["consensus"] = cons_rep
+
+    # Applicability-aware QC filtering (Phase 5B.6):
+    # Separate critical issues on required agents from irrelevant legacy advisory gaps!
+    qc_raw_issues = list(qc_rep.get("issues") or [])
+    qc_critical_required: list[str] = []
+    qc_advisory_notes: list[str] = []
+    for item in qc_raw_issues:
+        # quality.py issues are strings like "[SCHEMA] agent: msg" or tuples depending on version
+        if isinstance(item, (tuple, list)) and len(item) >= 4:
+            a_key, kind, msg, is_crit = item[0], str(item[1]), str(item[2]), bool(item[3])
+            if is_crit and a_key not in ADVISORY_KEYS and kind in CRITICAL_QC_KINDS:
+                qc_critical_required.append(f"{a_key}:{kind}:{msg}")
+            else:
+                qc_advisory_notes.append(f"{a_key}:{kind}:{msg}")
+        else:
+            s_item = str(item)
+            if any(f"[{k}]" in s_item or k in s_item for k in CRITICAL_QC_KINDS):
+                qc_critical_required.append(s_item)
+            else:
+                qc_advisory_notes.append(s_item)
+    # Test-injected QC critical issue support
+    ext_qc = shared.get("external_facts", {}).get("critical_qc_issue")
+    if isinstance(ext_qc, dict) and ext_qc.get("value"):
+        qc_critical_required.append(str(ext_qc.get("detail", "critical QC issue")))
+
+    # Supervisor checks: stuck(), line(), optional periodic spot_check()
+    ev_like = {"reports": raw_reports, "qc": qc_rep, "consensus": cons_rep, "final": {"riskFlags": []}}
+    stuck_now = supervisor.stuck(ev_like)
+    injected_fault = shared.get("external_facts", {}).get("critical_agent_failure")
+    if isinstance(injected_fault, dict) and injected_fault.get("value"):
+        stuck_now["injected_fault"] = str(injected_fault.get("detail", "critical agent failure"))
+    line_alert = supervisor.line(sup_box, stuck_now, now)
+    spot_defects: dict = {}
+    if run_spot_check:
+        rec_like = {"setup": st, "spotAt": 0}
+        spot_defects = supervisor.spot_check(
+            sup_box, rec_like, ev_like, data, cfg, now, staff or {},
+            [zone_touch, metrics, *SPECIALISTS], lambda m, _r, _s, _c, _n, _e, _st, _ctx=data: call(m, _ctx),
+        )
+
+    ownership_by_key = {a.key: a for a in AGENT_OWNERSHIP_MATRIX}
+    reconciled: dict[str, dict] = {}
+    safety_blocks: list[str] = []
+    missing_required: list[str] = []
+    advisory_notes: list[str] = []
+    critical_flags: list[str] = []
+    flagged_audit: list[dict] = []
+
+    req_ctx_agents = set(c["execution_model"].get("model_parameters", {}).get("required_context_agents") or ())
+
+    for key, owner in ownership_by_key.items():
+        if key == "final":
+            reconciled[key] = {
+                "policy_status": owner.policy_status, "ownership": owner.ownership,
+                "raw_status": "NOT_INVOKED", "raw_score": None, "raw_flags": [], "raw_evidence": [],
+                "canonical_status": "DELEGATED", "canonical_evidence": ["zf_v6/unified_authority.py"],
+                "effective_status": "DELEGATED_TO_UNIFIED", "policy_classification": "CANONICAL_SHARED_REPLACEMENT",
+                "override_reason": "Single unified authority replaces confirmation/agents/final.py (kept for V13).",
+                "blocking_effect": "DELEGATED", "note": "Superseded by zf_v6/unified_authority.py.",
+            }
+            continue
+        if key in ("inspector", "reporter"):
+            reconciled[key] = {
+                "policy_status": owner.policy_status, "ownership": owner.ownership,
+                "raw_status": "NOT_INVOKED", "raw_score": None, "raw_flags": [], "raw_evidence": [],
+                "canonical_status": "UNIFIED_STAGE", "canonical_evidence": [f"unified_{key}"],
+                "effective_status": "PENDING_AUTHORITY", "policy_classification": "CANONICAL_SHARED_REPLACEMENT",
+                "override_reason": f"Replaced by unified_{key} after single FinalDecision.",
+                "blocking_effect": "YES" if key == "inspector" else "NONE", "note": f"Executed by unified_{key}.",
+            }
+            continue
+        if key in {m.SPEC.key for m in AFTER}:
+            reconciled[key] = {
+                "policy_status": owner.policy_status, "ownership": owner.ownership,
+                "raw_status": "POST_SIGNAL_ADAPTER", "raw_score": None, "raw_flags": [], "raw_evidence": [],
+                "canonical_status": "POST_SIGNAL_ACTIVE", "canonical_evidence": ["zf_v6/post_signal.py"],
+                "effective_status": "POST_SIGNAL_READY", "policy_classification": "POST_SIGNAL_ONLY",
+                "override_reason": "Runs post-signal via PostSignalMonitor invoking real confirmation.agents module.",
+                "blocking_effect": "NONE", "note": "Real module adapter wired in zf_v6/post_signal.py.",

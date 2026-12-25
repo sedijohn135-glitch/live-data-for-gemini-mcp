@@ -1,0 +1,150 @@
+"""Authoritative Shared Market Facts for the Unified MULTISNIPER07 v6.0 Pipeline.
+
+Computed ONCE per synchronized snapshot/event and consumed by:
+- The 32 existing confirmation agents + Supervisor (via agent_bridge.py)
+- The single FinalDecision authority & FinalInspector (via unified_authority.py)
+
+Guarantees:
+- ZERO forming bars in any structural/HTF/FVG/sweep/invalidation calculation.
+- Live broker D1/H4/H1/M15/M5/M1 context (never relies solely on Gemini's static text).
+- Missing HTF / news / spread baseline is explicitly UNAVAILABLE / BASELINE_PENDING (never PASS!).
+- Supports Scenario B objective lock + pre-authorized thesis transition without silent flipping.
+- Evaluates permanent invalidation strictly from contract `invalidation_level` (never zone outer edge).
+"""
+from decimal import Decimal
+
+from .collection import evaluate_collection
+from .conditions import (
+    CONFLICT_UNRESOLVED,
+    FAIL,
+    NOT_APPLICABLE,
+    PASS,
+    PENDING,
+    evaluate_condition,
+)
+from .conflicts import canonical_paper_resolutions, is_approved_for_live, resolve_conflict
+from .decimal_utils import SymbolSpec, fmt_price, to_decimal
+from .fvg import evaluate_opposing_fvg_gate
+from .market_feed import Bar, DataHealthReport, SessionState, Tick, check_data_health, closed_only, session_state
+from .models import compute_model_execution_zone, evaluate_model_filters
+from .pda import evaluate_pda
+from .risk import evaluate_risk_and_rr
+from .structure import confirmed_swings, detect_structure_events
+from .trap import evaluate_trap_cycle
+from .trap_rubric import compute_proposed_trap_score
+
+
+def _effective_resolutions(contract: dict, mode: str, paper_dev_profile: str) -> tuple[dict, list[str]]:
+    """Return effective conflict resolutions + explicit list of any PAPER-ONLY assumptions applied.
+
+    - Uses the SINGLE canonical `PAPER_ONLY_DEV_PROFILE` from `zf_v6/conflicts.py` (no duplicate dicts!).
+    - In `live` mode, `paper_dev_profile` is ALWAYS IGNORED, and any contract-supplied conflict
+      resolution NOT listed in server-controlled `APPROVED_LIVE_POLICIES` is stripped (fail-closed!).
+    """
+    raw_explicit = dict(contract.get("conflict_resolutions") or {})
+    paper_assumptions: list[str] = []
+    if mode == "live":
+        # Server-controlled policy guard: Gemini contracts CANNOT self-approve live policies!
+        approved_only = {k: v for k, v in raw_explicit.items() if is_approved_for_live(k, v)}
+        return approved_only, []
+    explicit = dict(raw_explicit)
+    if mode == "paper" and paper_dev_profile == "paper_c01_c14":
+        for cid, val in canonical_paper_resolutions().items():
+            if cid not in explicit:
+                explicit[cid] = val
+                paper_assumptions.append(f"PAPER_ONLY:{cid}={val}")
+    return explicit, paper_assumptions
+
+
+def _tf_bias(bars: list[Bar], k: int = 2) -> dict:
+    """Derive live non-repainting structure bias from closed Bid bars.
+    Returns UNAVAILABLE when insufficient bars exist (never fabricates alignment!).
+    """
+    if len(bars) < 3:
+        return {"bias": "UNAVAILABLE", "available": False, "last_close": None, "swing_high": None, "swing_low": None}
+    pivots = confirmed_swings(bars, k=k)
+    highs = [p for p in pivots if p.kind == "HIGH"]
+    lows = [p for p in pivots if p.kind == "LOW"]
+    last_close = bars[-1].close
+    if len(highs) >= 2 and len(lows) >= 2:
+        if highs[-1].level > highs[-2].level and lows[-1].level >= lows[-2].level:
+            bias = "BULLISH"
+        elif lows[-1].level < lows[-2].level and highs[-1].level <= highs[-2].level:
+            bias = "BEARISH"
+        else:
+            bias = "NEUTRAL"
+    else:
+        # Compare latest close against earlier bar range midpoint strictly from available closed bars
+        anchor = bars[0].close
+        if last_close > anchor:
+            bias = "BULLISH"
+        elif last_close < anchor:
+            bias = "BEARISH"
+        else:
+            bias = "NEUTRAL"
+    return {
+        "bias": bias,
+        "available": True,
+        "last_close": str(last_close),
+        "swing_high": str(highs[-1].level) if highs else None,
+        "swing_low": str(lows[-1].level) if lows else None,
+        "bar_count": len(bars),
+    }
+
+
+def compute_live_htf_context(bars_by_tf: dict[str, list[Bar]], setup_side: str, digits: int = 2) -> dict:
+    """Live broker D1/H4/H1/M15 structure, PDH/PDL, liquidity pools & opposing breaker check."""
+    want_bias = "BULLISH" if setup_side.upper() == "LONG" else "BEARISH"
+    d1 = _tf_bias(bars_by_tf.get("D1") or [], k=1)
+    h4 = _tf_bias(bars_by_tf.get("H4") or [], k=2)
+    h1 = _tf_bias(bars_by_tf.get("H1") or [], k=2)
+    m15 = _tf_bias(bars_by_tf.get("M15") or [], k=2)
+
+    d1_bars = bars_by_tf.get("D1") or []
+    pdh = str(d1_bars[-1].high) if d1_bars else None
+    pdl = str(d1_bars[-1].low) if d1_bars else None
+
+    # Newly formed liquidity pools (EQH/EQL proxy from confirmed H1/M15 pivots)
+    pools: list[dict] = []
+    for tf in ("H1", "M15", "M5"):
+        bs = bars_by_tf.get(tf) or []
+        pivs = confirmed_swings(bs, k=2)[-4:]
+        for p in pivs:
+            pools.append({
+                "tf": tf,
+                "side": "BSL" if p.kind == "HIGH" else "SSL",
+                "level": fmt_price(p.level, digits),
+                "swing_id": p.swing_id,
+                "confirmed_at_ms": p.confirmed_at_ms,
+            })
+
+    # HTF availability: missing H4 AND missing D1 is explicitly UNAVAILABLE (never ALIGNED!)
+    htf_available = d1["available"] or h4["available"]
+    opposing_bias = "BEARISH" if want_bias == "BULLISH" else "BULLISH"
+    # Tri-state HTF alignment facts: True = available & aligned, False = available &
+    # affirmatively opposed, None = HTF data unavailable. Missing data is NOT evidence of
+    # misalignment: it must evaluate as UNKNOWN, never as a False that could satisfy a
+    # thesis_invalidation_conditions check via equals:false.
+    d1_aligned = (d1["bias"] == want_bias) if d1["available"] else None
+    h4_aligned = (h4["bias"] == want_bias) if h4["available"] else None
+    h1_aligned = (h1["bias"] == want_bias) if h1["available"] else None
+    h4_opposes = h4["available"] and h4["bias"] == opposing_bias
+
+    if not htf_available:
+        live_aligned = False
+        alignment_status = "UNAVAILABLE"
+    elif (d1_aligned or h4_aligned) and not h4_opposes:
+        live_aligned = True
+        alignment_status = "ALIGNED"
+    else:
+        live_aligned = False
+        alignment_status = "COUNTER_OR_NEUTRAL"
+
+    return {
+        "htf_available": htf_available,
+        "alignment_status": alignment_status,
+        "live_htf_aligned": live_aligned,
+        "d1": d1,
+        "h4": h4,
+        "h1": h1,
+        "m15": m15,

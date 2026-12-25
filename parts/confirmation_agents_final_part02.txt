@@ -1,0 +1,150 @@
+                   and adverse_location)
+    weak = [i for i in qc["issues"] if "weak_evidence" in i and i.split(":")[0] in core_s]
+    b_o = [k for k in BOARD if k in r and stance(r[k]) == "AGAINST" and not r[k]["needsMoreData"]]
+    b_s = [k for k in BOARD if k in r and stance(r[k]) == "SUPPORT"]
+    vote = lambda k: (staff or {}).get(k, {}).get("vote", 1)  # noqa: E731  the sheet: probation 0.5, benched 0
+    core_v, bo, bs = (sum(vote(k) for k in x) for x in (core_s, b_o, b_s))
+    st = setup or {}
+    window_ok = ((st.get("notBefore") is None or (now is not None and now >= st["notBefore"]))
+                 and (st.get("notAfter") is None or (now is not None and now <= st["notAfter"])))
+    sweep_ok = (st.get("requiredSweep") is None
+                or bool((lq.get("facts") or {}).get("requiredSweepConfirmed")))
+    mss_ok = (not st.get("requireMss") or (
+        bool(st_f.get("chochConfirmed")) and "displacement" in (r["priceAction"].get("signals") or [])))
+    ifvg_ok = (st.get("requiredIfvgLevel") is None
+               or bool((pa.get("facts") or {}).get("requiredFvgInversionConfirmed")))
+    # --- real confirmation: the reaction, the devil's advocate, the wall before TP1, the base rate, a losing day ---
+    mo_f = mo.get("facts") or {}
+    fc_f = (r.get("falseConfirm") or {}).get("facts") or {}
+    major = [x for x in fc_f.get("majorProofs") or () if cfg.no_false_proof]
+    hist = r.get("historian") or {}
+    rate, base, analogs = hist.get("hitRateTP1"), hist.get("randomBaseline"), hist.get("analogs") or 0
+    near_r, lost_today = htf.get("nearestObstacleR"), int(daily or 0)
+    away = rk.get("distanceR") is not None and rk["distanceR"] > AT_ZONE_R
+    pullback = bool(mo_f.get("pullback")) or controlled_pullback(geo, m1, m5)
+    if not cfg.no_chop_entry or mo["momentumBias"] == "WITH_SETUP":
+        reaction_ok = True
+    elif mo["momentumBias"] == "AGAINST_SETUP":
+        reaction_ok = False
+    elif mo["momentumBias"] == "CHOP":  # never: a chop is not a confirmation, at the zone or away from it
+        reaction_ok = pullback
+    else:  # NEUTRAL: a drift is acceptable at the zone; away from it only on a controlled pullback off the extreme
+        reaction_ok = not away or pullback
+    inst = r.get("institution") or {}
+    inst_w = inst.get("weight") if isinstance(inst.get("weight"), (int, float)) else 0
+    # The magnet map (CONFIRMATION_PROFILE=hybrid): a free way in enters at once; a way with magnets must first eat its
+    # own pull-back - the return to the origin that used to take the profit back after ENTER NOW.
+    hybrid = getattr(cfg, "profile", "zone") == "hybrid"
+    mg = r.get("magnets") or {}
+    mg_f = mg.get("facts") or {}
+    mg_count = int(mg_f.get("forward") or 0)
+    free_way = bool(mg.get("freePath"))
+    way_ok = (not hybrid) or free_way or (bool(mg.get("consumed")) and bool(mg.get("held")))
+    vol_ok = mg.get("resumptionVol") is None or mg.get("resumptionVol") >= cfg.min_resumption_vol
+    resume_ok = (not hybrid) or free_way or (bool(mg.get("resumed")) and vol_ok)
+    inst_ok = cfg.min_footprints <= 0 or inst_w >= cfg.min_footprints  # the institution leaves footprints or it is not here
+    live_last = (rk.get("rrEstimate") or {}).get("last")
+    live_rr = cfg.min_live_rr <= 0 or live_last is None or live_last >= cfg.min_live_rr  # market entry, not the plan
+    obstacle_ok = (cfg.min_obstacle_r <= 0 or near_r is None or near_r >= cfg.min_obstacle_r)
+    hist_ok = (cfg.min_hist_edge <= 0 or rate is None or base is None or analogs < cfg.min_analogs
+               or rate >= base + cfg.min_hist_edge)
+    cool_ok = (cfg.cool_down_after <= 0 or lost_today < cfg.cool_down_after
+               or (score >= cfg.enter_score + cfg.cool_down_score and cons["conflictLevel"] == "LOW"))
+    checks = (
+        (qc["qualityOk"], f"data quality not OK ({qc['overallDataQuality']}/100"
+                          + (f"; {qc['issues'][0]}" if qc["issues"] else "") + ")"),
+        (not blocks, "blocked by " + ", ".join(f"{k} ({', '.join(r[k]['riskFlags']) or r[k]['summary']})"
+                                              for k in blocks)),
+        (not bool(r["invalidation"].get("preEntrySLTouched")),
+         "the protective SL was touched before entry; do not dispatch ENTER NOW for this setup"),
+        (zt["touchQuality"] in OK_TOUCH and zt["status"] != "FAIL", f"zone interaction: {zt['summary']}"),
+        (window_ok, "outside the setup's explicit entry time window"),
+        (sweep_ok, "setup's required liquidity level has not been swept and reclaimed after the zone touch"),
+        (mss_ok, "setup requires closed M1/M5 MSS plus a displacement candle; both are not confirmed"),
+        (ifvg_ok, "setup's opposing FVG has not been body-closed beyond its required IFVG boundary"),
+        (pa["status"] == "PASS", f"price action not confirmed ({pa['status']} {pa['score']}: {pa['summary']})"),
+        (r.get("ltf", {}).get("status") != "FAIL",
+         f"LTF alignment failed ({r.get('ltf', {}).get('summary', 'not available')})"),
+        (ms["structureBias"] != "AGAINST_SETUP" and ms["status"] not in ("FAIL", "BLOCK"),
+         f"market structure against the setup ({ms['summary']})"),
+        (lq["status"] in ("PASS", "CAUTION"), f"liquidity against the setup ({lq['summary']})"),
+        (mo["status"] in ("PASS", "CAUTION") and mo["momentumBias"] != "AGAINST_SETUP",
+         f"momentum not acceptable ({mo['summary']})"),
+        (reaction_ok, f"no real reaction to confirm ({mo['summary']}): "
+         + ("a chop is not an entry; wait for an impulse with the setup, or for a pullback off the extreme that "
+            "holds" if mo["momentumBias"] != "AGAINST_SETUP" else "the momentum is still against the setup")),
+        (inst_ok, f"no institutional footprint at the level (weight {inst_w:g} of {cfg.min_footprints}): "
+                  + "; ".join(inst.get("footprints") or ())
+                  + ("" if inst.get("footprints") else "nothing shows the institution is here - this is retail noise, "
+                                                       "not a confirmation")),
+        (way_ok, f"{mg_count} magnet(s) stand between this price and the target (nearest "
+                 f"{fmt(mg.get('nearestForwardR'), 2)}R) and the pull-back is not consumed yet: "
+                 + (mg.get("pullback") or "wait for the pull-back to be eaten before the entry")),
+        (resume_ok, "the pull-back is consumed and holds, but the second leg has not closed yet: "
+                    + (mg.get("pullback") or "wait for the M1 close beyond the pull-back on volume")),
+        (rk["status"] == "PASS", f"risk/RR not acceptable ({rk['summary']})"),
+        (live_rr, f"an entry at this price gives only {fmt((rk.get('rrEstimate') or {}).get('last'), 2)}R to "
+                  f"TP{len(st.get('takeProfits') or ())} (need {cfg.min_live_rr:g}R): the move already ran - do not "
+                  "enter at market, wait for a pullback"),
+        (not major, "the devil's advocate proved the confirmation fake: " + ", ".join(major)
+         + " (the push was undone: do not enter it)"),
+        (obstacle_ok, "a HTF obstacle stands only " + fmt(near_r, 2) + "R before TP1; need "
+         + f"{cfg.min_obstacle_r:g}R of room"),
+        (hist_ok, "history gives no edge: TP1 came before the SL in " + f"{(rate or 0):.0%} of {analogs} past turns, "
+         + f"a random walk gives {(base or 0):.0%} (need +{cfg.min_hist_edge:.0%})"),
+        (core_v >= cfg.min_core_supporters,
+         f"only {core_v:g} of {len(CORE)} weighted core votes support; need {cfg.min_core_supporters} "
+         f"({', '.join(core_s) or 'none'})"),
+        (cons["conflictLevel"] in allowed, f"conflict {cons['conflictLevel']} between the agents"),
+        (conf >= cfg.min_confidence, f"confidence {conf} below {cfg.min_confidence}"),
+        (not cons["majorRisks"], "major risks: " + ", ".join(cons["majorRisks"])),
+        (not adverse_htf, "HTF veto: higher-timeframe report FAILS, H4 bias is against and the zone is in adverse "
+         + ("premium for BUY" if (setup or {}).get("direction") == "BUY" else "discount for SELL")),
+        (h4_ok, "H4 trend is unknown or against the setup without a liquidity reclaim or confirmed CHoCH"),
+        (score >= cfg.enter_score or near, f"score {score} below {cfg.enter_score}"
+         + (f" (from {cfg.enter_score - 10} only when price action, risk/RR and structure or CHoCH+momentum support, "
+            "invalidation is clean and conflict LOW)"
+            if score >= cfg.enter_score - 10 else "")),
+        (not weak, "weak evidence behind: " + ", ".join(i.split(":")[0] for i in weak)),
+        (bo < 3 or bo <= bs, "the specialist board is against: "
+         + "; ".join(f"{k} ({r[k]['summary']})" for k in b_o)),
+        (cool_ok, f"{lost_today} ENTER NOW lost today: the next one needs score >= "
+                  f"{cfg.enter_score + cfg.cool_down_score} and LOW conflict"),
+        (not mem["enterSent"], "ENTER NOW was already sent for this setup"))
+    return [(key, text) for key, (ok, text) in zip(GATE_KEYS, checks, strict=True) if not ok]
+
+
+def live_acceptance(setup, g, bid, ask, m5):
+    """Watch-monitor acceptance, mirrored into BUY geometry. Missing inputs fail closed."""
+    if bid is None or ask is None or bid <= 0 or ask < bid or len(m5) < 2:
+        return False
+    a = atr(m5)
+    risk = abs(g.entry - g.inv)
+    if a <= 0 or risk <= 0:
+        return False
+    mid = (bid + ask) / 2
+    tolerance = {"XAUUSD": 0.1, "XAGUSD": 0.02}.get(setup["symbol"], max(mid * 0.0001, 0.00001))
+    buffer = min(max(tolerance, 0.5 * a), 0.35 * risk)
+    margin = max(tolerance, min(0.25 * a, 0.2 * risk))
+    protective = bid if g.s > 0 else ask
+    return g.s * mid - g.entry >= buffer and g.s * protective - g.inv >= margin
+
+
+def run(ctx):
+    r, qc, cons, mem, cfg, now = (ctx[k] for k in ("reports", "qc", "consensus", "memory", "cfg", "now"))
+    zt, inv, rk = r["zoneTouch"], r["invalidation"], r["riskReward"]
+    score, conf = cons["confidenceAdjustedScore"], confidence(r, qc, cons)
+    setup = ctx["setup"]
+    if setup.get("source") == "MASTER_V6" and setup.get("legacyContract") and not getattr(cfg, "allow_legacy_v6", False):
+        return decide(ctx, "CANCELLED", 0, conf,
+                      ["legacy_v0 watch_v6 setup lacks structured execution_json contract; cannot emit ENTER NOW"])
+    if setup.get("notAfter") is not None and now > setup["notAfter"]:
+        return decide(ctx, "EXPIRED", 0, conf, ["the setup's explicit entry time window ended"])
+    if inv["invalidated"] and inv["confidence"] >= 80:
+        return decide(ctx, "EXPIRED" if inv["invalidationType"] == "EXPIRED" else "INVALIDATED", 0, conf,
+                      [inv["reason"]])
+    if zt["touchQuality"] == "MISSED_MOVE":
+        return decide(ctx, "MISSED_MOVE", score, conf, zt["evidenceAgainst"][:1])
+    if not zt["touched"]:
+        return decide(ctx, "WAIT", 0, conf, ["the zone has not been touched yet"])
+    if rk["distanceR"] is not None and rk["distanceR"] >= MISSED_R and rk["lateOnClose"] == "EXTREME":

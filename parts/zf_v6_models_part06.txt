@@ -1,0 +1,150 @@
+            if b_lo >= b_hi:
+                return {**base, "status": "FAIL", "reason": "Model #20 Breaker Block: breaker_low must be < breaker_high"}
+            if not (sweep_ok and shift_ok):
+                return {**base, "status": "PENDING", "reason": "Model #20 Breaker Block awaiting sweep + break confirmation"}
+            breaker_info = {
+                "side": "BULLISH_BREAKER" if side == "LONG" else "BEARISH_BREAKER",
+                "lower": b_lo, "upper": b_hi,
+                "cisd_open": to_decimal(params["cisd_open"]) if params.get("cisd_open") is not None else midpoint(b_lo, b_hi),
+                "confirmation_ts_ms": shift_info.get("timestamp_ms"),
+                "source": "CONTRACT_EXPLICIT",
+            }
+        else:
+            if not sweep_ok:
+                return {**base, "status": "PENDING", "reason": "Model #20 Breaker Block awaiting sweep before Failed-OB detection"}
+            det = _detect_failed_ob_breaker(tf_bars, side, after_ms=ident["created_at_ms"])
+            if det is None:
+                return {**base, "status": "PENDING", "reason": "Model #20 Breaker Block: no confirmed Failed-OB pattern detected"}
+            breaker_info = {**det, "source": "LIVE_DETECTED"}
+        target_lo, target_hi = breaker_info["lower"], breaker_info["upper"]
+        base["breaker_info"] = {
+            "side": breaker_info["side"],
+            "lower": fmt_price(target_lo, digits),
+            "upper": fmt_price(target_hi, digits),
+            "cisd_open": fmt_price(breaker_info["cisd_open"], digits),
+            "source": breaker_info["source"],
+        }
+        anchor_desc = f"Breaker [{fmt_price(target_lo, digits)}, {fmt_price(target_hi, digits)}] CISD={fmt_price(breaker_info['cisd_open'], digits)}"
+        trigger_verified = True
+        trigger_ts_ms = breaker_info.get("confirmation_ts_ms") or shift_info.get("timestamp_ms")
+        is_retracement_model = True
+
+    elif model_id == 22:  # PO3: Real Accumulation -> Manipulation sweep -> Distribution displacement/MSS (IMMEDIATE)
+        if not (sweep_ok and disp_ok and shift_ok):
+            missing = [n for n, ok in (("manipulation sweep", sweep_ok), ("distribution displacement", disp_ok), ("distribution MSS", shift_ok)) if not ok]
+            return {**base, "status": "PENDING", "reason": f"Model #22 PO3 awaiting {', '.join(missing)}"}
+        acc = params.get("accumulation_range")
+        if acc is not None:
+            acc_lo, acc_hi = to_decimal(acc["low"]), to_decimal(acc["high"])
+            if acc_lo >= acc_hi:
+                return {**base, "status": "FAIL", "reason": "Model #22 PO3 accumulation_range low must be < high"}
+            manip_ok = any(
+                (b.low < acc_lo if side == "LONG" else b.high > acc_hi)
+                for b in tf_bars if b.close_ms >= ident["created_at_ms"]
+            )
+            if not manip_ok:
+                return {**base, "status": "PENDING", "reason": "Model #22 PO3 awaiting Manipulation sweep outside accumulation_range"}
+        else:
+            # Phase 5C: require genuine prior bounded Accumulation bars BEFORE the manipulation sweep!
+            pre_bars = [b for b in tf_bars if b.close_ms < int(sweep_ts)]
+            if len(pre_bars) < 3:
+                return {**base, "status": "PENDING", "reason": "Model #22 PO3 requires >=3 closed accumulation bars before manipulation sweep"}
+            acc_lo = min(b.low for b in pre_bars)
+            acc_hi = max(b.high for b in pre_bars)
+            sweep_broke_out = any(
+                (b.low < acc_lo if side == "LONG" else b.high > acc_hi)
+                for b in tf_bars if b.close_ms >= int(sweep_ts)
+            )
+            if not sweep_broke_out:
+                return {**base, "status": "PENDING", "reason": "Model #22 PO3: manipulation sweep did not break outside prior accumulation range"}
+            base["detected_accumulation_range"] = {"low": fmt_price(acc_lo, digits), "high": fmt_price(acc_hi, digits)}
+        target_lo, target_hi = auth_lo, auth_hi
+        anchor_desc = "PO3 Distribution leg immediate on confirmed displacement/MSS"
+        trigger_verified = True
+        trigger_ts_ms = max(t for t in (sweep_ts, disp_info.get("displacement_ts_ms"), shift_info.get("timestamp_ms")) if t is not None)
+        is_retracement_model = bool(em["retracement_required"])
+
+    # Compute exact valid entry range = target_zone ∩ authorized_execution_boundaries
+    valid_pair = _intersect_zones(target_lo, target_hi, auth_lo, auth_hi)
+    target_dict = {"low": fmt_price(target_lo, digits), "high": fmt_price(target_hi, digits)}
+    if valid_pair is None:
+        return {
+            **base,
+            "status": "FAIL",
+            "execution_anchor": anchor_desc,
+            "model_trigger_verified": trigger_verified,
+            "model_trigger_ts_ms": trigger_ts_ms,
+            "target_zone": target_dict,
+            "reason": (
+                f"Model #{model_id} target zone [{target_dict['low']}, {target_dict['high']}] does not overlap "
+                f"authorized_execution_boundaries [{fmt_price(auth_lo, digits)}, {fmt_price(auth_hi, digits)}]"
+            ),
+        }
+    v_lo, v_hi = valid_pair
+    valid_dict = {"low": fmt_price(v_lo, digits), "high": fmt_price(v_hi, digits)}
+
+    # Chronology guard: NEVER retroactively authorize using a tick older than technical confirmation!
+    eff_conf_ts = max(t for t in (confirmation_ts_ms, trigger_ts_ms) if t is not None) if (confirmation_ts_ms or trigger_ts_ms) else None
+    if quote_ts_ms is not None and eff_conf_ts is not None and quote_ts_ms < eff_conf_ts:
+        return {
+            **base,
+            "status": "PENDING",
+            "execution_anchor": anchor_desc,
+            "model_trigger_verified": trigger_verified,
+            "model_trigger_ts_ms": trigger_ts_ms,
+            "target_zone": target_dict,
+            "valid_entry_range": valid_dict,
+            "reason": f"Quote ts {quote_ts_ms} predates technical confirmation {eff_conf_ts} (no retroactive tick fill)",
+        }
+
+    # Boundary check (authorized execution boundaries)
+    if not (auth_lo <= executable_price <= auth_hi):
+        ran_away = (executable_price > auth_hi) if side == "LONG" else (executable_price < auth_lo)
+        return {
+            **base,
+            "status": "FAIL" if ran_away else "PENDING",
+            "missed_entry": bool(ran_away and missed_cfg.get("boundary_exit_is_missed", False)),
+            "execution_anchor": anchor_desc,
+            "model_trigger_verified": trigger_verified,
+            "model_trigger_ts_ms": trigger_ts_ms,
+            "target_zone": target_dict,
+            "valid_entry_range": valid_dict,
+            "reason": (
+                f"Executable price {fmt_price(executable_price, digits)} outside authorized range "
+                f"[{fmt_price(auth_lo, digits)}, {fmt_price(auth_hi, digits)}]"
+            ),
+        }
+
+    # Retracement vs immediate check
+    if is_retracement_model and not (v_lo <= executable_price <= v_hi):
+        return {
+            **base,
+            "status": "PENDING",
+            "execution_anchor": anchor_desc,
+            "model_trigger_verified": trigger_verified,
+            "model_trigger_ts_ms": trigger_ts_ms,
+            "target_zone": target_dict,
+            "valid_entry_range": valid_dict,
+            "reason": (
+                f"Model #{model_id} ({spec.name}) CONFIRMED, awaiting retracement tick inside "
+                f"[{valid_dict['low']}, {valid_dict['high']}] (live {fmt_price(executable_price, digits)})"
+            ),
+        }
+
+    return {
+        **base,
+        "status": "PASS",
+        "execution_price_valid": True,
+        "execution_anchor": anchor_desc,
+        "model_trigger_verified": True,
+        "model_trigger_ts_ms": trigger_ts_ms,
+        "target_zone": target_dict,
+        "valid_entry_range": valid_dict,
+        "reason": f"Model #{model_id} ({spec.name}) triggered & executable @ {fmt_price(executable_price, digits)}",
+    }
+
+
+def list_model_registry() -> list[dict]:
+    return [
+        {
+            "model_id": m.model_id,

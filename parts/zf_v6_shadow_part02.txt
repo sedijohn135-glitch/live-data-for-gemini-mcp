@@ -1,0 +1,121 @@
+        "invalidation": float(lv["invalidation_level"]),
+        "momentumTrigger": None,
+        "legacyContract": False,
+        "notBefore": None,
+        "notAfter": ident.get("valid_until_ms"),
+        "requireMss": True,
+        "requiredSweep": float(req_sweeps[0]) if req_sweeps else None,
+        "requiredIfvgLevel": None,
+        "timestamp": ident["created_at_ms"],
+        "timeframe": "H1",
+        "digits": digits,
+        "name": ident.get("display_label", ""),
+    }
+
+
+def record_unified_shadow_comparison(
+    db: ZFDatabase,
+    *,
+    setup_id: str,
+    setup_version: int,
+    symbol: str,
+    eval_out: Any,
+    legacy_record: dict[str, Any] | None,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Compare a complete unified v6.1 paper evaluation against an active legacy confirmation record."""
+    legacy_id = (legacy_record or {}).get("id")
+    legacy_dec = (legacy_record or {}).get("decision")
+    legacy_ts = (legacy_record or {}).get("decidedAt") or (legacy_record or {}).get("updatedAt")
+    state_risk = (eval_out.evidence or {}).get("risk") or {}
+    model_info = (eval_out.evidence or {}).get("model") or {}
+    trace = eval_out.trace_event or {}
+    unified_dec = eval_out.final_decision
+    unified_ts = trace.get("first_eligible_timestamp") or (now_ms if unified_dec == "ENTER NOW" else None)
+
+    relation, delta_ms = compute_timing_relation(legacy_dec, legacy_ts, unified_dec, unified_ts, "COMPLETE_V61")
+    gate_diffs: list[str] = []
+    if legacy_dec and legacy_dec != unified_dec:
+        gate_diffs.append(f"decision: legacy={legacy_dec} vs unified={unified_dec}")
+    legacy_failed = ((legacy_record or {}).get("last") or {}).get("failedKeys") or []
+    for k in legacy_failed:
+        gate_diffs.append(f"legacy_failed:{k}")
+    for b in (eval_out.blocking_reasons or [])[:6]:
+        gate_diffs.append(f"unified_block:{b}")
+
+    current_rr = state_risk.get("live_rr_target") or state_risk.get("live_rr_tp1")
+    row = {
+        "shadow_id": f"SHADOW:{setup_id}:v{setup_version}",
+        "symbol": symbol.upper(),
+        "setup_id": setup_id,
+        "setup_version": setup_version,
+        "legacy_watch_id": legacy_id,
+        "contract_completeness": "COMPLETE_V61",
+        "missing_fields_json": json.dumps([], ensure_ascii=False),
+        "legacy_decision": legacy_dec,
+        "legacy_ts_ms": legacy_ts,
+        "unified_decision": unified_dec,
+        "unified_ts_ms": unified_ts,
+        "first_conf_ts_ms": trace.get("technical_confirmation_available_at_ms"),
+        "first_eligible_price": trace.get("first_eligible_quote"),
+        "current_exec_price": state_risk.get("executable_price"),
+        "current_rr": str(current_rr) if current_rr is not None else None,
+        "failed_gates_json": json.dumps(list(eval_out.blocking_reasons or [])[:10], ensure_ascii=False),
+        "model_id": model_info.get("model_id"),
+        "timing_relation": relation,
+        "timing_delta_ms": delta_ms,
+        "gate_diffs_json": json.dumps(gate_diffs, ensure_ascii=False),
+        "notes": "Shadow paper-only diagnostic comparison (cannot authorize live delivery).",
+        "created_at_ms": now_ms,
+        "updated_at_ms": now_ms,
+    }
+    db.upsert_shadow_comparison(row)
+    return row
+
+
+def format_shadow_report(
+    symbol: str,
+    db: ZFDatabase,
+    legacy_root: dict[str, Any],
+    operating_mode: str,
+) -> str:
+    """Format owner-only `/v6shadow <SYMBOL>` diagnostic report using REAL runtime DB/state only."""
+    sym = symbol.upper()
+    rows = db.list_shadow_comparisons(symbol=sym)
+    records = ((legacy_root.get("confirm") or {}).get("records") or {})
+    legacy_for_sym = [
+        r for r in records.values()
+        if str((r.get("setup") or {}).get("symbol", "")).upper() == sym
+    ]
+    lines = [f"SHADOW DIAGNOSTIC · {sym} (mode={operating_mode})"]
+    if not rows and not legacy_for_sym:
+        lines.append("No shadow comparison rows or legacy confirmation records found for this symbol.")
+        return "\n".join(lines)
+    if legacy_for_sym and not rows:
+        lr = legacy_for_sym[-1]
+        lines.append(
+            f"Legacy confirmation: {lr.get('id')} | state={lr.get('state')} | decision={lr.get('decision') or 'PENDING'}"
+        )
+        lines.append("Unified shadow: none registered (validity: INCOMPLETE — no shadow comparison row yet).")
+        return "\n".join(lines)
+    for row in rows[:5]:
+        missing = json.loads(row.get("missing_fields_json") or "[]")
+        failed = json.loads(row.get("failed_gates_json") or "[]")
+        valid_tag = "VALID" if row["contract_completeness"] == "COMPLETE_V61" else "INCOMPLETE (SHADOW_CONTRACT_INCOMPLETE)"
+        lines.extend([
+            "",
+            f"ID: {row['shadow_id']} · Validity: {valid_tag}",
+            f"Legacy decision: {row.get('legacy_decision') or 'NONE'} (watch={row.get('legacy_watch_id') or 'none'})",
+            f"Unified decision: {row.get('unified_decision') or 'NONE'} | Relation: {row.get('timing_relation')}"
+            + (f" (delta={row['timing_delta_ms']}ms)" if row.get("timing_delta_ms") is not None else ""),
+            f"Model: #{row['model_id']}" if row.get("model_id") is not None else "Model: none (incomplete legacy contract)",
+            f"First conf TS: {row.get('first_conf_ts_ms') if row.get('first_conf_ts_ms') is not None else 'n/a'}",
+            f"First eligible px: {row.get('first_eligible_price') or 'n/a'} | Current exec px: {row.get('current_exec_price') or 'n/a'}",
+            f"Current RR: {row.get('current_rr') or 'n/a'}",
+            f"Missing/failed gates: {', '.join(failed[:6]) if failed else 'none'}",
+        ])
+        if missing:
+            lines.append(f"Missing contract fields ({len(missing)}): {', '.join(missing[:4])}" + (" ..." if len(missing) > 4 else ""))
+    lines.append("")
+    lines.append("Read-only diagnostic only. Shadow engine cannot authorize or send live Telegram ENTER NOW.")
+    return "\n".join(lines)

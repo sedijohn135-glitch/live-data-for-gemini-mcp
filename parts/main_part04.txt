@@ -1,0 +1,150 @@
+    return "\n".join(out + (["", LEVELS_HEADER, *levels] if levels else []))
+
+
+mcp = MCPServer(
+    "IC Markets Live Data",
+    instructions="Exact live market data of XAUUSD (gold) and BTCUSD (bitcoin) from the user's IC Markets account, "
+                 "for any trading skill or prompt. get_prices gives the current quotes; get_market_data gives candles "
+                 "from MN1 down to M1 plus the liquidity levels computed exactly from them (untouched swing highs and "
+                 "lows, equal highs/lows, open FVGs, session ranges, PDH/PDL, PWH/PWL, sweeps and breaks). They are the "
+                 "same candles as the user's IC Markets MT5 charts, so when a skill asks for chart screenshots of these "
+                 "two symbols, call get_market_data instead. Use watch_setup and log_no_trade only when the active skill "
+                 "says so (ILOS), and watch_v6 / clear_v6 / get_v6_status only for MULTISNIPER07 v6.0 (master-v6). "
+                 "get_confirmation_status is read-only diagnostics for the confirmation service.",
+)
+# The same data with no method in it, for an AI that analyses on its own (/raw/<MCP_SECRET>): quotes and candles,
+# no LEVELS, no ICT words, no ILOS tools.
+raw = MCPServer(
+    "IC Markets Raw Data",
+    instructions="Live market data of any symbol of the user's IC Markets account (gold, crypto, forex, indices...): "
+                 "the current quotes and the candles, the same as the user's MT5 charts; get_v11_data and set_alarms "
+                 "for V11; watch_v6 / clear_v6 / get_v6_status for MULTISNIPER07 v6.0 (master-v6): the server follows "
+                 "the analysis' Scenario A / B and sends Telegram (zone touched, HYR TANI on momentum); watch_v13 / "
+                 "clear_v13 / get_v13_status for the V13 Zero Float Sniper: the server fires HYR TANI at the first "
+                 "touch of the zone and follows the trade on Telegram (BSL / SSL pre-check, STAGE 2 SWEEP, "
+                 "INVALIDATION, TP / SL). get_confirmation_status reports enablement, feed/Telegram readiness and "
+                 "registered setup counts. Never places orders.",
+)
+READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+SYMBOL = Annotated[Literal["XAUUSD", "BTCUSD"], Field(description="XAUUSD (gold) or BTCUSD (bitcoin)")]
+
+
+def tool(fn=None, annotations=READ, on=None, name=None):
+    """mcp.tool (or the `on` server's) that tells the model WHY a call failed (MCP v2 hides the text of any
+    exception but ToolError), e.g. 'cTrader is not connected' or a bad timeframe."""
+    def register(fn):
+        @functools.wraps(fn)
+        async def run(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except (ValueError, CTraderError) as e:
+                raise ToolError(str(e)) from e
+        return (on or mcp).tool(name=name, annotations=annotations, structured_output=False)(run)
+    return register(fn) if fn else register
+
+
+@tool
+async def get_prices() -> str:
+    """Exact live prices right now for XAUUSD (gold) and BTCUSD (bitcoin) from the user's IC Markets account:
+    bid, ask and spread, with the current time in UTC, Tirana, New York and MT5 server time. Use this, never a
+    web search, for these prices."""
+    now = now_ms()
+    return "\n".join([f"IC Markets live quotes · {clock(now)}"] + [quote_line(s, *await quote(s)) for s in SYMBOLS])
+
+
+@tool
+async def get_market_data(
+    symbol: Annotated[Literal["XAUUSD", "BTCUSD"], Field(description="XAUUSD (gold) or BTCUSD (bitcoin)")],
+    timeframes: Annotated[str, Field(description="Comma list from MN1,W1,D1,H4,H1,M30,M15,M5,M1")] = "D1,H4,H1,M15,M5,M1",
+    bars: Annotated[int, Field(ge=0, le=2000, description="Candles per timeframe (M1 back to ~33 h at 2000); 0 = MN1 12, W1 26, D1 40, H4 60, H1 72, M30 96, M15 96, M5 144, M1 90")] = 0,
+    time_zone: Annotated[Literal["new_york", "mt5_server", "utc", "tirana"], Field(description="Clock of the candle times; mt5_server = the time axis of the MT5 charts")] = "new_york",
+) -> str:
+    """Live candles (Bid OHLC + tick volume) and the current quote of XAUUSD or BTCUSD from the user's IC Markets
+    account, for any trading skill or chart analysis. They are the same candles as the IC Markets MT5 charts: use
+    this instead of chart screenshots, and never search the web for these prices or levels (web pages quote other
+    feeds, and older). The newest candle of each timeframe is the one still forming, marked *. A LEVELS section
+    follows, computed exactly from these candles: day, week and session highs/lows, the New York midnight open,
+    and per W1/D1/H4/H1/M15/M5 the untouched swing highs (BSL) and lows (SSL), equal highs/lows, open FVGs, order
+    blocks, breakers and the last sweeps / breaks."""
+    return await market_data(symbol, timeframes, bars, time_zone)
+
+
+DAY = 86_400_000
+TRADE_DAYS = 7  # a logged trade is followed until SL, its last TP, or this many days
+
+
+def journal_add(kind, symbol, side, **fields):
+    """A new line of the user's trading journal; it only feeds the Sunday-evening report."""
+    jid = max([now_ms()] + [e["id"] + 1 for e in state["journal"]])
+    e = {"id": jid, "kind": kind, "symbol": symbol, "side": side, "created": now_ms(), **fields}
+    state["journal"].append(e)
+    return e
+
+
+def journal_entry(jid):
+    return next((e for e in state["journal"] if e["id"] == jid), None)
+
+
+def enter(e, price, spread, when):
+    """The journal line becomes a trade, followed silently on closed M1 candles until SL or its last TP."""
+    e.update(status="entered", entry=price, spread=spread, entered=when, checked=(when // 60_000 + 1) * 60_000,
+             hits=[None] * len(e["tps"]), sl_hit=None)
+
+
+@tool(annotations=WRITE)
+async def watch_setup(
+    symbol: SYMBOL,
+    side: Annotated[Literal["sell", "buy"], Field(description="SELL or BUY of the ILOS plan")],
+    zone_low: Annotated[float, Field(gt=0, description="Entry Zone low")],
+    zone_high: Annotated[float, Field(gt=0, description="Entry Zone high")],
+    zone_timeframe: Annotated[Literal["W1", "D1", "H4", "H1", "M15", "M5"], Field(description="Timeframe of the Entry Zone's PDA")],
+    stop_loss: Annotated[float, Field(gt=0, description="STOP LOSS")],
+    tp1: Annotated[float, Field(gt=0, description="TP1")],
+    tp2: Annotated[float, Field(ge=0, description="TP2; 0 = none")] = 0.0,
+    tp3: Annotated[float, Field(ge=0, description="TP3; 0 = none")] = 0.0,
+    zone_type: Annotated[Literal["OB", "FVG", "breaker", "other"], Field(description="PDA type of the Entry Zone")] = "other",
+    conviction: Annotated[Literal["A", "B", "C", ""], Field(description="Module 07.C conviction, if rated")] = "",
+    confirmed: Annotated[bool, Field(description="True when Zero Float is CONFIRMED (Module 07 entry now)")] = False,
+    entry: Annotated[float, Field(ge=0, description="With confirmed=true: the Module 07 entry price")] = 0.0,
+) -> str:
+    """Only when the active skill says so (ILOS). confirmed=false is the PLAN while Zero Float waits for price: watch
+    the Entry Zone and send the user ONE Telegram message, HYR TANI with SL and TP1-TP3, at the refined entry: the
+    bot finds the fresh M5 supply (demand for a BUY) inside the zone, untouched when the plan was made, and waits
+    for an M1 candle (M5 for BTCUSD) to reject it with a wick and close back inside it. HYR TANI carries the trade's
+    own SL just beyond that wick and TP1 at the last swing, then the plan's targets. The plan fails only when an M5
+    candle closes beyond its stop loss (a wick beyond the zone is a sweep). If the reaction then forms a Quasimodo,
+    the user also gets one SELL/BUY LIMIT at its shoulder, SL beyond the head; every trade sends a message at each
+    TP (at TP1: move the stop to break-even), at the stop and at break-even. Nothing is sent either if the stop level trades first, TP1
+    is reached before the entry, or the plan expires (24 h; 6 h for M15/M5 zones); a new plan replaces the symbol's
+    previous one.
+    confirmed=true is a Zero Float CONFIRMED entry. The analysis took time, so the bot judges it at the live price:
+    still within a third of the stop distance from `entry` -> HYR TANI now at the live price; further away -> it waits,
+    like a plan, for price to come back into the zone and confirm again. Both are followed silently for the user's
+    weekly report on Sunday evening."""
+    sell = side == "sell"
+    tps = [tp1] + [t for t in (tp2, tp3) if t]
+    chain = [stop_loss, zone_high, zone_low, *tps] if sell else [stop_loss, zone_low, zone_high, *tps]
+    if not all(a > b if sell else a < b for a, b in zip(chain, chain[1:])):
+        raise ValueError("a SELL needs stop_loss > zone_high > zone_low > tp1 > tp2 > tp3" if sell else
+                         "a BUY needs stop_loss < zone_low < zone_high < tp1 < tp2 < tp3")
+    digits, bid, ask = await quote(symbol)
+    if not (bid and ask):
+        raise ValueError(f"No live {symbol} quote yet (market closed?)")
+    if bid <= tp1 if sell else bid >= tp1:
+        raise ValueError(f"Bid {bid} is already beyond TP1 {tp1}: the move has gone, analyse again")
+    if ask >= stop_loss if sell else bid <= stop_loss:
+        raise ValueError(f"Price is already beyond the stop loss {stop_loss}: analyse again")
+    if entry and not (stop_loss > entry > tp1 if sell else stop_loss < entry < tp1):
+        raise ValueError("the entry must lie between the stop loss and TP1")
+    if (old := state["setups"].pop(symbol, None)) and (oe := journal_entry(old.get("journal"))) and oe["status"] == "waiting":
+        oe["status"] = "replaced"  # the newest ILOS answer for the symbol is the only one watched
+    e = journal_add("confirmed" if confirmed else "plan", symbol, side, zone_tf=zone_timeframe, zone_type=zone_type,
+                    conviction=conviction, sl=stop_loss, tps=tps, status="waiting")
+    price = bid if sell else ask
+    if confirmed and (not entry or (entry - price if sell else price - entry) <= abs(stop_loss - entry) / 3):
+        enter(e, price, ask - bid, now_ms())  # still at the entry: go now, at the live price
+        save()
+        await send_hyr(symbol, side, price, stop_loss, tps, digits, "ILOS: CONFIRMED")
+        return f"HYR TANI sent to the user at the live price {price}."
+    state["setups"][symbol] = {"side": side, "zone_low": zone_low, "zone_high": zone_high, "zone_tf": zone_timeframe,

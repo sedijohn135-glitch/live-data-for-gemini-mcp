@@ -1,0 +1,150 @@
+    h1_raw = await history(symbol, "H1", 240, bid, now)
+    h4_raw = aggregate(h1_raw, "H4")
+    d1_raw = aggregate(h1_raw, "D1")
+    bars_by_tf = {
+        "M1": [ZFBar.from_tuple("M1", b, now) for b in m1_raw],
+        "M5": [ZFBar.from_tuple("M5", b, now) for b in m5_raw],
+        "M15": [ZFBar.from_tuple("M15", b, now) for b in m15_raw],
+        "H1": [ZFBar.from_tuple("H1", b, now) for b in h1_raw],
+        "H4": [ZFBar.from_tuple("H4", b, now) for b in h4_raw],
+        "D1": [ZFBar.from_tuple("D1", b, now) for b in d1_raw],
+    }
+    cache.warm_from_bars(symbol, bars_by_tf, now)
+    if not cache.is_warmed(symbol.upper()):
+        # Empty/partial history is not ready: bound retries with the existing sync backoff so
+        # the tick hot path never hammers history() while no closed candles exist yet.
+        _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {})[symbol.upper()] = (
+            now + _CACHE_SYNC_BACKOFF_MS
+        )
+    _ZF_RUNTIME["last_cache_sync_ms"][symbol.upper()] = now
+    # Twin-symbol SMT partner bars (off hot path)
+    twin_map = {"EURUSD": ("GBPUSD",), "GBPUSD": ("EURUSD",), "XAUUSD": ("XAGUSD",), "XAGUSD": ("XAUUSD",)}
+    for partner in twin_map.get(symbol.upper(), ()):
+        if partner in ct.symbols:
+            try:
+                _, pbid, _ = await quote(partner)
+                if pbid:
+                    pm5 = await history(partner, "M5", 80, pbid, now)
+                    cache.set_partner_bars(partner, [ZFBar.from_tuple("M5", b, now) for b in pm5])
+            except Exception:
+                pass
+    try:
+        got = await news(now)
+        if got.get("news_status") == "ok" and news_cache.get("events") is not None:
+            cache.set_news(
+                [{"ms": int(t), "title": title} for t, title, _ in news_cache["events"]
+                 if now - 3_600_000 <= t <= now + 3 * 3_600_000],
+                now,
+            )
+        else:
+            cache.set_news(None, now)
+    except Exception:
+        cache.set_news(None, now)
+    q.mark_resynced(symbol)
+
+
+async def _zf_evaluate_symbol(
+    symbol: str,
+    now: int,
+    tick: ZFTick | None = None,
+    *,
+    allow_dispatch: bool = True,
+    ingest_tick: bool = True,
+    partner_bars: dict[str, list[ZFBar]] | None = None,
+) -> None:
+    """Hot-path evaluation using strictly the warmed EventMarketCache (ZERO history() calls inside tick path!).
+    When `allow_dispatch=False` (inside batch drain), candidate outbox rows are staged WITHOUT sending until
+    the entire drained batch has updated `cache` (the latest authoritative market state)!
+    """
+    import time as _time
+    t0 = _time.perf_counter() * 1000.0
+    db, engine = _get_zf()
+    cache: EventMarketCache = _ZF_RUNTIME["cache"]
+    q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+    outbox: OutboxDispatcher = _ZF_RUNTIME["outbox"]
+    ps: PostSignalMonitor = _ZF_RUNTIME["post_signal"]
+    lat: LatencyTracker = _ZF_RUNTIME["latency"]
+
+    # PHASE 5D FIX: ALWAYS ingest the incoming tick into `latest_market_state` BEFORE the `active` early-return,
+    # so post-stage ticks (e.g. OUTSIDE right after EXECUTABLE_ALERTED) ALWAYS update dispatch revalidation state!
+    if tick is not None and ingest_tick:
+        cache.ingest_tick(tick)
+    active = db.list_setups(symbol=symbol, active_only=True)
+    if not active:
+        return
+    if tick is None:
+        meta = ct.latest_tick_meta(symbol)
+        if meta and meta.get("bid") and meta.get("ask"):
+            tick = ZFTick.from_raw(
+                symbol, meta["bid"], meta["ask"], meta.get("timestamp_ms"),
+                meta["received_ms"], int(meta.get("broker_sequence") or 0),
+                event_id=meta.get("event_id"),
+                bid_broker_ts_ms=meta.get("bid_broker_ts_ms"),
+                ask_broker_ts_ms=meta.get("ask_broker_ts_ms"),
+                bid_receive_ts_ms=meta.get("bid_receive_ts_ms"),
+                ask_receive_ts_ms=meta.get("ask_receive_ts_ms"),
+                last_bid_update_event_id=meta.get("last_bid_update_event_id"),
+                last_ask_update_event_id=meta.get("last_ask_update_event_id"),
+                quote_pair_skew_ms=meta.get("quote_pair_skew_ms"),
+                quote_validity=meta.get("quote_validity", "VALID"),
+                connection_epoch=int(meta.get("connection_epoch") or 0),
+                local_ingress_sequence=int(meta.get("local_ingress_sequence") or meta.get("sequence") or 0),
+                broker_sequence=meta.get("broker_sequence"),
+            )
+            if ingest_tick:
+                cache.ingest_tick(tick)
+    if not cache.is_warmed(symbol) and tick is not None:
+        await _zf_sync_symbol_cache(symbol, now, bid=float(tick.bid))
+
+    bars_by_tf = cache.bars_by_tf(symbol, now)
+    fault = q.fault_for(symbol)
+    reconn = q.is_reconnect_uncertain(symbol)
+    news_ev = cache.get_news()
+    sp_base = cache.get_spread_baseline(symbol)
+    p_bars = partner_bars if partner_bars is not None else cache.get_partner_bars()
+
+    for row in active:
+        out = engine.evaluate(
+            row["setup_id"], row["setup_version"],
+            tick=tick, raw_bars_by_tf=bars_by_tf,
+            connected=ct.ready.is_set(), now_ms=now,
+            queue_fault=fault, reconnect_uncertain=reconn,
+            news_events=news_ev, spread_baseline=sp_base,
+            partner_bars=p_bars,
+            daily_losses_today=ps.user_confirmed_daily_losses(now),
+            persist=True,
+        )
+        # Phase 5B.4: NEVER call record_signal_emitted / SIGNAL_SENT here before delivery ACK!
+        if out.should_enqueue_outbox and out.outbox_item and engine.config.operating_mode != "UNIFIED_SHADOW":
+            init_st = "SUPPRESSED_PAPER" if engine.config.mode != "live" or not engine.config.live_enter_now_enabled else "OUTBOX_PENDING"
+            ps.record_lifecycle_event(
+                setup_id=out.setup_id, setup_version=out.setup_version,
+                symbol=out.symbol, side=out.side, status=init_st,
+                reference_alert_price=out.outbox_item["candidate_exec_price"],
+                sl=out.evidence["risk"]["sl"], tp1=out.evidence["risk"]["tp1"],
+                tp2=out.evidence["risk"].get("tp2"), tp3=out.evidence["risk"].get("tp3"),
+                now_ms=now, note=f"staged:{init_st}",
+            )
+        # UNIFIED_SHADOW: exact 1:1 correlated shadow comparison (NO symbol guesswork, isolated from trade accounting!)
+        if engine.config.operating_mode == "UNIFIED_SHADOW":
+            corr_id = f"{out.setup_id}:v{out.setup_version}"
+            records = (state.get("confirm") or {}).get("records") or {}
+            correlated_legacy = records.get(corr_id)
+            if correlated_legacy is None:
+                correlated_legacy = next(
+                    (r for r in records.values()
+                     if (r.get("setup") or {}).get("shadowCorrelationId") == corr_id),
+                    None,
+                )
+            zf_record_shadow_comparison(
+                db,
+                setup_id=out.setup_id,
+                setup_version=out.setup_version,
+                symbol=symbol,
+                eval_out=out,
+                legacy_record=correlated_legacy,
+                now_ms=now,
+            )
+
+    if allow_dispatch:
+        _zf_notify_dispatch()

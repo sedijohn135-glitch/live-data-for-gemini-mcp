@@ -1,0 +1,150 @@
+        reeval_res = evaluate_condition(contract["final_gates"]["re_evaluation_conditions"], macro_facts)
+        gate("23_failed_original_gates_reeval", reeval_res.status, reeval_res.detail, allow_na=True)
+
+        mand_res = evaluate_condition(contract["final_gates"]["mandatory_gates"], macro_facts)
+        gate("24_mandatory_gates_ast", mand_res.status, mand_res.detail, allow_na=True)
+
+        forb_res = evaluate_condition(contract["final_gates"]["forbidden_conditions"], macro_facts)
+        # Forbidden condition passing = FORBIDDEN active -> FAIL!
+        forb_status = FAIL if forb_res.is_pass() else (PASS if forb_res.status in (FAIL, NOT_APPLICABLE) else forb_res.status)
+        gate("25_no_forbidden_condition", forb_status,
+             f"FORBIDDEN condition triggered: {forb_res.detail}" if forb_res.is_pass() else f"clear ({forb_res.detail})")
+
+        # 11. Quote-dependent gates: Risk/SL/Spread/RR (Phase 13) + Execution Model (Phase 11)
+        sweep_ext = to_decimal(col_res["sweep_extreme"]) if col_res.get("sweep_extreme") is not None else None
+        if tick is not None and tick.bid > 0 and tick.ask > 0:
+            exec_price_d, quote_side = executable_quote(side, tick)
+            risk_res = evaluate_risk_and_rr(contract, tick, spec, sweep_extreme=sweep_ext)
+            model_res = compute_model_execution_zone(
+                contract,
+                executable_price=exec_price_d,
+                collection_result=col_res,
+                ifvg_result=ifvg_res,
+                bars_by_tf=bars_by_tf,
+            )
+            gate("26_spread_within_limit", PASS if risk_res["spread_ok"] else FAIL,
+                 f"spread={risk_res['spread']} (max {contract['final_gates']['maximum_spread']})")
+            gate("27_sl_and_live_rr", risk_res["status"], risk_res["reason"])
+            gate("28_execution_model_and_price", model_res["status"], model_res["reason"])
+        else:
+            exec_price_d, quote_side = None, ("ASK" if side == "LONG" else "BID")
+            risk_res = {"status": UNKNOWN, "reason": "no valid live tick", "spread_ok": False, "live_rr_formatted": "—"}
+            model_res = {"status": UNKNOWN, "execution_price_valid": False, "missed_entry": False,
+                         "model_id": contract["execution_model"]["primary_entry_model"],
+                         "model_name": "UNKNOWN", "execution_method": contract["execution_model"]["execution_method"],
+                         "reason": "no valid live tick"}
+            gate("26_spread_within_limit", UNKNOWN, "no valid live tick")
+            gate("27_sl_and_live_rr", UNKNOWN, "no valid live tick")
+            gate("28_execution_model_and_price", UNKNOWN, "no valid live tick")
+
+        # 12. Confirmation timestamp & same-timestamp invalidation race guard (Phase 14)
+        conf_ts_candidates = [
+            col_res.get("collection_ts_ms"),
+            trap_res.get("completion_ts_ms"),
+            ifvg_res.get("inversion_ts_ms") if ifvg_res["status"] == PASS else None,
+        ]
+        conf_ts_ms = max((t for t in conf_ts_candidates if t is not None), default=None)
+        same_ts_race = (
+            inv_res["invalidated"]
+            and conf_ts_ms is not None
+            and inv_res["invalidation_ts_ms"] is not None
+            and inv_res["invalidation_ts_ms"] <= conf_ts_ms
+        )
+        gate("29_no_same_ts_invalidation_race", FAIL if same_ts_race else PASS,
+             f"invalidation ({inv_res['invalidation_ts_ms']}) <= confirmation ({conf_ts_ms})"
+             if same_ts_race else "clear")
+
+        # 13. Three-part atomic separation (Phase 11 & Phase 12)
+        setup_valid = (
+            not expired
+            and not inv_res["invalidated"]
+            and ilos_res["status"] == PASS
+            and pda_res["status"] == PASS
+        )
+        pre_confirm_ok = all(
+            gates[k]["status"] in (PASS, NOT_APPLICABLE)
+            for k in (
+                "12_trap_phase_complete", "13_collection_sweep", "14_shadow_delta_non_standalone",
+                "15_collection_displacement_fvg", "16_collection_post_sweep_mss",
+                "17_collection_grade_authorized", "18_opposing_fvg_ifvg",
+                "19_no_type4_choch_trap", "20_no_type6_lure_as_disp",
+                "22_macro_conditions", "23_failed_original_gates_reeval",
+                "24_mandatory_gates_ast", "25_no_forbidden_condition",
+            )
+        )
+        confirmation_complete = setup_valid and pre_confirm_ok and (conf_ts_ms is not None)
+
+        # Record the technical confirmation strictly when it first completes (mirrors the unified
+        # state machine's technical_confirmation_ts_ms): the intended evidence that this setup was
+        # ever CONFIRMED and may later become a genuine MISSED_ENTRY.
+        if confirmation_complete and state.get("technical_confirmation_ts_ms") is None:
+            state["technical_confirmation_ts_ms"] = conf_ts_ms
+
+        live_conviction = _compute_live_conviction(
+            ident["original_conviction"],
+            col_res["grade"],
+            contract["pda_context"]["pda_rank"],
+            ilos_res["htf_aligned"],
+            confirmation_complete,
+        )
+        conv_ok = live_conviction in contract["final_gates"]["conviction_required"]
+        grade_ok = col_res["grade"] in contract["final_gates"]["collection_grade_required"]
+        gate("30_grade_and_conviction_authorized",
+             PASS if (conv_ok and grade_ok) else (PENDING if not confirmation_complete else FAIL),
+             f"Grade={col_res['grade']} (req {contract['final_gates']['collection_grade_required']}), "
+             f"Conviction={live_conviction} (req {contract['final_gates']['conviction_required']})")
+
+        execution_valid = (
+            health.reliable
+            and not inv_res["invalidated"]
+            and not same_ts_race
+            and model_res.get("execution_price_valid", False)
+            and risk_res["status"] == PASS
+            and conv_ok
+            and grade_ok
+            and kz_ok
+            and not sess.is_ny_lunch
+            and not sess.is_weekend_closed
+        )
+
+        # Atomic ZERO FLOAT decision: ALL hard gates must pass — ZERO extra delay / ZERO 0.5R!
+        all_gates_pass = (not blocking) and setup_valid and confirmation_complete and execution_valid
+
+        # Determine lifecycle engine status
+        if inv_res["invalidated"]:
+            engine_status = "INVALIDATED"
+            zf_status = "DENIED"
+            row["permanent_invalidation"] = 1
+            row["invalidation_reason"] = inv_res["reason"]
+            row["invalidation_ts_ms"] = inv_res["invalidation_ts_ms"]
+        elif expired:
+            engine_status = "EXPIRED"
+            zf_status = "DENIED"
+        elif ilos_res["needs_reanalysis"] or pda_res["needs_reanalysis"]:
+            engine_status = "NEEDS_REANALYSIS"
+            zf_status = "DENIED"
+            row["needs_reanalysis_reason"] = ilos_res["reason"] if ilos_res["needs_reanalysis"] else pda_res["reason"]
+        elif model_res.get("missed_entry") and (
+                state.get("technical_confirmation_ts_ms") or state.get("confirmed_at_ms")
+                or state.get("alerted_dedup_key")):
+            # Same evidence contract as the unified ladder: only a genuinely CONFIRMED
+            # (technical_confirmation_ts_ms) or ELIGIBLE (confirmed_at_ms / alerted_dedup_key)
+            # opportunity can become MISSED_ENTRY. A fresh unconfirmed setup whose price merely
+            # sits beyond a future entry, chase limit or TP1 stays WATCHING for later evaluations.
+            engine_status = "MISSED_ENTRY"
+            zf_status = "DENIED"
+        elif any(g["status"] == CONFLICT_UNRESOLVED for g in gates.values() if g["hard"]):
+            engine_status = "WATCHING"
+            zf_status = CONFLICT_UNRESOLVED
+        elif any(g["status"] == UNSUPPORTED for g in gates.values() if g["hard"]):
+            engine_status = "WATCHING"
+            zf_status = UNSUPPORTED
+        elif all_gates_pass:
+            engine_status = "EXECUTABLE_ALERTED"
+            zf_status = PASS
+        elif confirmation_complete:
+            engine_status = "CONFIRMED_AWAITING_ENTRY"
+            zf_status = PENDING
+        else:
+            engine_status = "WATCHING"
+            zf_status = PENDING

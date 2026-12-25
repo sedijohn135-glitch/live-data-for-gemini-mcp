@@ -1,0 +1,150 @@
+"""Universal live prices: an MCP server that gives Gemini (or any MCP client, with any trading skill or prompt)
+the exact IC Markets quotes and candles of XAUUSD and BTCUSD, read live from the user's cTrader account, with the
+liquidity levels computed exactly from those candles. It never trades. Its other jobs, for the ILOS skill: watch a
+plan's entry zone and send the user one Telegram message, HYR TANI with SL and TPs, when the entry confirms; and log
+every plan, entry and NO TRADE silently for one Telegram report on Sunday evening."""
+import asyncio
+import difflib
+import functools
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+import urllib.parse
+import urllib.request
+from collections import Counter
+from types import SimpleNamespace
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
+
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.routing import Route
+
+import confirmation
+import core
+import live
+import old
+import v11
+import v13
+import v6
+import telegram_commands
+from core import aggregate, bucket, ny_ms, server_time
+from ctrader import PERIOD_MIN, CTrader, CTraderError
+from zf_v6.config import (
+    check_unified_live_readiness as zf_check_live_readiness,
+    load_config as zf_load_config,
+)
+from zf_v6.conflicts import conflict_report as zf_conflict_report
+from zf_v6.contract import export_json_schema as zf_export_schema
+from zf_v6.db import ZFDatabase
+from zf_v6.decimal_utils import SymbolSpec, default_symbol_spec
+from zf_v6.event_stream import EventMarketCache, LatencyTracker, OrderedEventQueue
+from zf_v6.market_feed import Bar as ZFBar, Tick as ZFTick
+from zf_v6.models import list_model_registry as zf_model_registry
+from zf_v6.outbox import OutboxDispatcher
+from zf_v6.policy import export_policy_matrix as zf_policy_matrix
+from zf_v6.standard_profile import (
+    STANDARD_DISPLACEMENT_PROFILE_ID,
+    standard_displacement_profile_report,
+    verify_supported_feed_ticks,
+)
+from zf_v6.post_signal import PostSignalMonitor
+from zf_v6.registration_ack import maybe_enqueue_registration_ack
+from zf_v6.shadow import (
+    format_shadow_report as zf_format_shadow_report,
+    legacy_raw_from_v61_contract as zf_legacy_raw_from_contract,
+    record_incomplete_legacy_shadow as zf_record_incomplete_shadow,
+    record_unified_shadow_comparison as zf_record_shadow_comparison,
+)
+from zf_v6.unified_authority import UnifiedV6Pipeline
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)  # one "Terminating session" line per request
+log = logging.getLogger("prices")
+
+
+def env(key, default=None):
+    """Env var without the stray spaces, line breaks or quotes a phone copy-paste adds."""
+    return os.environ.get(key, "").strip().strip("\"'").strip() or default
+
+
+def load_env_file(path):
+    """Hosts without a variables page (panels such as Wispbyte): KEY=value lines in a .env file next to main.py.
+    Real environment variables win."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        key, sep, value = line.strip().partition("=")
+        if sep and key and not key.startswith("#"):
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+load_env_file(Path(__file__).with_name(".env"))
+
+
+NY, TIRANA = ZoneInfo("America/New_York"), ZoneInfo("Europe/Tirane")
+ZONES = {"new_york": ("New York", NY), "mt5_server": ("MT5 server time (New York + 7h)", None),
+         "utc": ("UTC", timezone.utc), "tirana": ("Tirana", TIRANA)}
+SYMBOLS = ("XAUUSD", "BTCUSD")
+DEFAULT_BARS = {"MN1": 12, "W1": 26, "D1": 40, "H4": 60, "H1": 72, "M30": 96, "M15": 96, "M5": 144, "M1": 90}
+BUILT = {"H4": 4, "D1": 24, "W1": 7 * 24, "MN1": 31 * 24}  # built from H1 -> hours in one candle (at most)
+LEVEL_TFS = ("W1", "D1", "H4", "H1", "M15", "M5")  # timeframes that get computed liquidity levels
+PLAN_HOURS = {"W1": 24, "D1": 24, "H4": 24, "H1": 24, "M15": 6, "M5": 6}  # how long a plan waits for its entry, by zone
+TRIGGER_TF = {"XAUUSD": "M1", "BTCUSD": "M5"}  # entry trigger timeframe; BTC's M1 is too noisy (deep research)
+WICK_SHARE = 0.4  # a rejection candle's wick against the trade, as a share of its range (the user's 20:22 had 0.45)
+ORIGIN_BARS = 1000  # M5 candles (~3.5 days) searched for the fresh supply / demand that refines a zone
+QM_BARS = 60  # trigger candles after an entry's wick in which its Quasimodo must break structure
+QM_LIMIT_HOURS = 2  # an unfilled QM limit is cancelled after this long
+SESSIONS = (("Asia 20:00–00:00", 3, 7), ("London 02:00–05:00", 9, 12), ("NY AM 07:00–10:00", 14, 17))  # h after 17:00 NY
+LEVELS_HEADER = """## LEVELS — computed exactly from the candles above: use these prices as they are
+Swing = a candle whose high (low) is beyond the 2 candles before and after it. Untouched = no later candle traded
+beyond it: resting liquidity, BSL above and SSL below the price. EQ×n = untouched swings within 0.1 ATR of each other
+(equal highs / lows). FVG = the gap between candle 1 and candle 3, labelled with the middle candle; open = not fully
+filled since. Liquidity event = the first candle that traded beyond a swing: SWEEP = its wick went beyond and it closed
+back inside; BREAK = it closed beyond (BOS / MSS). Order block = the last opposite candle (last up-close before a down
+leg, last down-close before an up leg) up to the extreme of a leg that made a BREAK, as its full low–high with its
+open; untouched / tapped = whether price has come back into it since the break. Breaker = an order block a later
+candle closed through: it now works the other way (a broken bearish OB is bullish support, a broken bullish OB is
+bearish resistance)."""
+DATA = Path(env("DATA_DIR", "data"))
+STATE_FILE = DATA / "state.json"
+
+
+def load_state():
+    try:
+        loaded = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, OSError) as e:
+        log.warning("state.json unreadable (%s): backing up and starting clean", type(e).__name__)
+        try:
+            STATE_FILE.replace(STATE_FILE.with_suffix(".corrupt.json"))
+        except OSError:
+            pass
+        return {}
+
+
+STATE_KEYS = ("ctrader_tokens", "setups", "telegram_checked", "journal", "last_report", "hybrid", "spreads",
+              "hybrid_report", "v11_alarms", "v6", "v13", "confirm", "telegram_archive", "telegram_update_offset")  # an old "old" (Old Sniper) box is dropped
+state = {k: v for k, v in load_state().items() if k in STATE_KEYS}
+state.setdefault("setups", {})  # symbol -> ILOS plan waiting for its entry confirmation
+state.setdefault("journal", [])  # every ILOS plan, entry and NO TRADE, for the Sunday-evening report
+v6.ensure_state(state)
+old.ensure_state(state, "v13")
+confirmation.ensure_state(state)  # the multi-agent confirmation of v6 setups (off unless enabled)
+

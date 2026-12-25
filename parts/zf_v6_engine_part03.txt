@@ -1,0 +1,150 @@
+    def __init__(self, db: ZFDatabase, config: ZFConfig):
+        self.db = db
+        self.config = config
+        self.db.migrate()
+
+    def register_contract(self, execution_json: str | dict, spec: SymbolSpec, now_ms: int) -> dict:
+        """Validate & persist a versioned v6.0 execution contract."""
+        contract = parse_and_validate_contract(execution_json, spec)
+        ident = contract["identity"]
+        setup_id = ident["setup_id"]
+        setup_ver = ident["setup_version"]
+
+        existing = self.db.get_setup(setup_id, setup_ver)
+        if existing is not None:
+            # Idempotent re-registration check: do NOT wipe permanent invalidation!
+            if existing["contract_json"] == json.dumps(contract, ensure_ascii=False, sort_keys=True):
+                return contract
+            raise ValueError(
+                f"Setup {setup_id} v{setup_ver} already exists with different contract contents; "
+                "increment setup_version instead of overwriting history."
+            )
+
+        state = {
+            "symbol": ident["symbol"],
+            "permanent_invalidation": False,
+            "invalidation_ts_ms": None,
+            "invalidation_reason": None,
+            "confirmed_at_ms": None,
+            "alerted_dedup_key": None,
+            "gate_matrix": {},
+            "blocking_reasons": [],
+            "last_trap_phase": contract["trap_context"]["trap_phase"],
+            # Task 21: contracts registered by notification-aware code may generate Unified
+            # lifecycle notifications on their first genuinely observed transitions (old
+            # contracts never replay current states as historical notifications).
+            "lifecycle_notify_new_contract": True,
+        }
+        self.db.upsert_setup({
+            "setup_id": setup_id,
+            "setup_version": setup_ver,
+            "strategy_version": STRATEGY_VERSION,
+            "contract_version": CONTRACT_VERSION,
+            "symbol": ident["symbol"],
+            "side": ident["side"],
+            "scenario_priority": ident["scenario_priority"],
+            "scenario_status": ident["scenario_status"],
+            "engine_status": "WATCHING",
+            "setup_valid": 0,
+            "confirmation_complete": 0,
+            "execution_valid": 0,
+            "zero_float_status": "PENDING",
+            "permanent_invalidation": 0,
+            "invalidation_reason": None,
+            "invalidation_ts_ms": None,
+            "needs_reanalysis_reason": None,
+            "objective_status": contract["ilos_context"]["objective_lock_status"],
+            "created_at_ms": ident["created_at_ms"],
+            "valid_until_ms": ident["valid_until_ms"],
+            "last_tick_ms": None,
+            "last_tick_seq": None,
+            "last_closed_bar_ms_json": "{}",
+            "contract_json": json.dumps(contract, ensure_ascii=False, sort_keys=True),
+            "state_json": json.dumps(state, ensure_ascii=False, sort_keys=True),
+            "updated_at_ms": now_ms,
+        })
+        self.db.record_event(
+            f"{setup_id}:v{setup_ver}:REGISTERED",
+            setup_id, setup_ver, "SETUP_REGISTERED", now_ms,
+            {"symbol": ident["symbol"], "side": ident["side"], "model_id": contract["execution_model"]["primary_entry_model"]},
+            now_ms,
+        )
+        return contract
+
+    def evaluate_setup(
+        self,
+        setup_id: str,
+        setup_version: int,
+        *,
+        tick: Tick | None,
+        raw_bars_by_tf: dict[str, list[Bar]],
+        connected: bool,
+        now_ms: int,
+        external_facts: dict | None = None,
+        persist: bool = True,
+    ) -> EvaluationOutcome:
+        """Atomically evaluate ALL Zero Float gates against a single synchronized market snapshot."""
+        row = self.db.get_setup(setup_id, setup_version)
+        if row is None:
+            raise KeyError(f"Setup not found: {setup_id} v{setup_version}")
+
+        contract = json.loads(row["contract_json"])
+        state = json.loads(row["state_json"])
+        ident = contract["identity"]
+        spec = SymbolSpec.from_dict(contract["symbol_spec"])
+        side = ident["side"]
+        symbol = ident["symbol"]
+
+        # Reject legacy contract unconditionally
+        if is_legacy_contract(contract):
+            return self._deny(setup_id, setup_version, symbol, side, "LEGACY_NON_EXECUTABLE",
+                              {"legacy": {"status": UNSUPPORTED, "detail": "legacy_v0 cannot emit ENTER NOW"}},
+                              ["legacy_v0 contract cannot emit REAL CONFIRMATION — ENTER NOW"])
+
+        # Terminal permanent states: NEVER revive!
+        if row["permanent_invalidation"] or row["engine_status"] == "INVALIDATED":
+            return self._deny(
+                setup_id, setup_version, symbol, side, "INVALIDATED",
+                state.get("gate_matrix", {}),
+                [row["invalidation_reason"] or "permanently invalidated"],
+            )
+        if row["engine_status"] == "CANCELLED":
+            return self._deny(setup_id, setup_version, symbol, side, "CANCELLED",
+                              state.get("gate_matrix", {}), ["setup cancelled"])
+        if row["engine_status"] == "EXECUTABLE_ALERTED":
+            # Check post-confirmation invalidation separately (Phase 14)
+            closed_bars = {tf: closed_only(bs, now_ms) for tf, bs in raw_bars_by_tf.items()}
+            inv_post = _evaluate_invalidation(contract, closed_bars, ident["created_at_ms"])
+            if inv_post["invalidated"]:
+                new_status = "POST_CONFIRM_INVALIDATED"
+                if persist:
+                    row["engine_status"] = new_status
+                    row["invalidation_reason"] = f"POST_CONFIRM: {inv_post['reason']}"
+                    row["invalidation_ts_ms"] = inv_post["invalidation_ts_ms"]
+                    row["updated_at_ms"] = now_ms
+                    self.db.upsert_setup(row)
+                    self.db.record_event(
+                        f"{setup_id}:v{setup_version}:POST_CONFIRM_INVALIDATED:{inv_post['invalidation_ts_ms']}",
+                        setup_id, setup_version, "POST_CONFIRM_INVALIDATED",
+                        inv_post["invalidation_ts_ms"] or now_ms, inv_post, now_ms,
+                    )
+                return self._deny(setup_id, setup_version, symbol, side, new_status,
+                                  state.get("gate_matrix", {}), [inv_post["reason"]])
+            return self._already_alerted(setup_id, setup_version, symbol, side, state)
+
+        # Strictly strip forming bars BEFORE any structural/trap/collection/FVG/invalidation check
+        bars_by_tf = {tf: closed_only(bs, now_ms) for tf, bs in raw_bars_by_tf.items()}
+
+        # Scenario expiry check (follows contract `valid_until`, NOT an arbitrary silent 3h override!)
+        valid_until_ms = ident.get("valid_until_ms")
+        expired = valid_until_ms is not None and now_ms > valid_until_ms
+
+        # Build complete 30-gate atomic dictionary
+        gates: dict[str, dict] = {}
+        blocking: list[str] = []
+
+        def gate(name: str, status: str, detail: str, *, hard: bool = True, allow_na: bool = False) -> None:
+            gates[name] = {"status": status, "detail": detail, "hard": hard}
+            ok = (status in (PASS, NOT_APPLICABLE)) if allow_na else (status == PASS)
+            if hard and not ok:
+                blocking.append(f"{name}={status}: {detail}")

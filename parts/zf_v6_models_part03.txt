@@ -1,0 +1,150 @@
+}
+
+IMPLEMENTED_MODELS = tuple(k for k, v in ENTRY_MODEL_REGISTRY.items() if v.support_status == "IMPLEMENTED")
+FILTER_ONLY_MODELS = tuple(k for k, v in ENTRY_MODEL_REGISTRY.items() if v.support_status == "FILTER_ONLY")
+NEEDS_CLARIFICATION_MODELS = tuple(k for k, v in ENTRY_MODEL_REGISTRY.items() if v.support_status == "NEEDS_CLARIFICATION")
+
+SILVER_BULLET_WINDOWS = {
+    6: ("LONDON_OPEN_SB", "LONDON_SB"),
+    7: ("AM_SB",),
+    8: ("PM_SB",),
+}
+
+
+def evaluate_model_filters(
+    *,
+    side: str,
+    collection_result: dict,
+    ifvg_result: dict,
+    bars_m5: list[Bar],
+) -> dict:
+    """Evaluate canonical general filter models #15 (LRLR) and #16 (High Resistance Conditions).
+
+    Neither #15 nor #16 can trigger an entry standalone.
+    """
+    # Model #15: Low Resistance Liquidity Run — bearish requires BSL swept; bullish requires SSL swept.
+    sweep_ok = bool(collection_result.get("sweep", {}).get("confirmed", False))
+    want_pool = "BSL" if side.upper() == "SHORT" else "SSL"
+    lrlr = {
+        "model_id": 15,
+        "name": ENTRY_MODEL_REGISTRY[15].name,
+        "role": "FILTER_ONLY",
+        "status": "PASS" if sweep_ok else "PENDING",
+        "opposing_pool": want_pool,
+        "detail": (
+            f"LRLR filter satisfied: opposing {want_pool} swept"
+            if sweep_ok else f"LRLR filter waiting: opposing {want_pool} not yet swept (Iron Rule #20)"
+        ),
+    }
+
+    # Model #16: High Resistance Conditions — check failed opposing FVG inversion or excessive M5 chop.
+    opp_fvgs = ifvg_result.get("opposing_fvgs") or []
+    failed_invs = [f for f in opp_fvgs if f.get("status") in ("FAILED_INVERSION", "RECLAIMED")]
+    recent_m5 = bars_m5[-6:]
+    flips = 0
+    if len(recent_m5) >= 3:
+        dirs = [1 if b.is_bullish else (-1 if b.is_bearish else 0) for b in recent_m5]
+        dirs = [d for d in dirs if d != 0]
+        flips = sum(1 for a, b in zip(dirs, dirs[1:]) if a != b)
+    high_res = bool(failed_invs) or (len(recent_m5) >= 6 and flips >= 5)
+    hrc = {
+        "model_id": 16,
+        "name": ENTRY_MODEL_REGISTRY[16].name,
+        "role": "FILTER_ONLY",
+        "status": "FAIL" if high_res else "PASS",
+        "threshold_status": "PAPER_ONLY_HEURISTIC_UNAPPROVED",
+        "high_resistance_detected": high_res,
+        "failed_inversions": len(failed_invs),
+        "recent_m5_direction_flips": flips,
+        "detail": (
+            f"High resistance detected (failed_inversions={len(failed_invs)}, m5_flips={flips}): do not force trade"
+            if high_res else f"Path conditions acceptable (failed_inversions={len(failed_invs)}, m5_flips={flips})"
+        ),
+    }
+    return {"model_15_lrlr": lrlr, "model_16_high_resistance": hrc}
+
+
+def _intersect_zones(a_lo: Decimal, a_hi: Decimal, b_lo: Decimal, b_hi: Decimal) -> tuple[Decimal, Decimal] | None:
+    lo = max(a_lo, b_lo)
+    hi = min(a_hi, b_hi)
+    return (lo, hi) if lo <= hi else None
+
+
+def _detect_failed_ob_breaker(bars: list[Bar], side: str, after_ms: int, pivot_k: int = 1) -> dict | None:
+    """Detect canonical Breaker Block Failed-OB pattern strictly using confirmed non-repainting pivots:
+    - SHORT (Bearish BB): Pivot High (H) -> Pivot Low (L) -> Higher Pivot High (HH), then closed break below L.
+    - LONG  (Bullish BB): Pivot Low (L) -> Pivot High (H) -> Lower Pivot Low (LL), then closed break above H.
+    Returns breaker zone & anchor, or None.
+    """
+    relevant = [b for b in bars if b.close_ms >= after_ms]
+    pivots = confirmed_swings(relevant, k=pivot_k)
+    if len(pivots) < 3:
+        return None
+    want_bull = side.upper() == "LONG"
+    for idx in range(2, len(pivots)):
+        p1, p2, p3 = pivots[idx - 2], pivots[idx - 1], pivots[idx]
+        if not want_bull:
+            if p1.kind == "HIGH" and p2.kind == "LOW" and p3.kind == "HIGH" and p3.level > p1.level:
+                ob_bar = relevant[p2.candle_index]
+                # Break strictly AFTER p3 pivot confirmation (zero look-ahead!)
+                for brk in relevant[p3.confirmed_at_index + 1:]:
+                    if brk.close < p2.level:
+                        lo = min(ob_bar.open, ob_bar.close)
+                        hi = max(ob_bar.open, ob_bar.close)
+                        if hi == lo:
+                            lo, hi = ob_bar.low, ob_bar.high
+                        return {
+                            "side": "BEARISH_BREAKER",
+                            "lower": lo, "upper": hi,
+                            "cisd_open": ob_bar.open,
+                            "break_candle_id": brk.bar_id,
+                            "confirmation_ts_ms": brk.close_ms,
+                            "failed_ob_candle_id": ob_bar.bar_id,
+                            "pivots": [p1.swing_id, p2.swing_id, p3.swing_id],
+                            "pivot_confirmed_at_ms": p3.confirmed_at_ms,
+                        }
+        else:
+            if p1.kind == "LOW" and p2.kind == "HIGH" and p3.kind == "LOW" and p3.level < p1.level:
+                ob_bar = relevant[p2.candle_index]
+                for brk in relevant[p3.confirmed_at_index + 1:]:
+                    if brk.close > p2.level:
+                        lo = min(ob_bar.open, ob_bar.close)
+                        hi = max(ob_bar.open, ob_bar.close)
+                        if hi == lo:
+                            lo, hi = ob_bar.low, ob_bar.high
+                        return {
+                            "side": "BULLISH_BREAKER",
+                            "lower": lo, "upper": hi,
+                            "cisd_open": ob_bar.open,
+                            "break_candle_id": brk.bar_id,
+                            "confirmation_ts_ms": brk.close_ms,
+                            "failed_ob_candle_id": ob_bar.bar_id,
+                            "pivots": [p1.swing_id, p2.swing_id, p3.swing_id],
+                            "pivot_confirmed_at_ms": p3.confirmed_at_ms,
+                        }
+    return None
+
+
+def compute_model_execution_zone(
+    contract: dict,
+    *,
+    executable_price: Decimal,
+    collection_result: dict,
+    ifvg_result: dict,
+    bars_by_tf: dict[str, list[Bar]],
+    session: SessionState | None = None,
+    quote_ts_ms: int | None = None,
+    confirmation_ts_ms: int | None = None,
+) -> dict:
+    """Evaluate the SINGLE canonical primary entry model with dedicated per-model logic.
+
+    Enforces:
+    - Model support gate (NEEDS_CLARIFICATION and FILTER_ONLY fail closed).
+    - ZERO generic fallback to `authorized_execution_boundaries` for missing model evidence!
+    - Retracement vs immediate-entry semantics respected strictly.
+    - OTE corrected to 0.618-0.790 (preferred deep 0.705-0.790).
+    - Model #19 wired directly to structure.detect_cisd().
+    - Models #6, #7, #8 strictly require their exact NY Silver Bullet window + FVG formed inside window.
+    - No retroactive tick accepted before `confirmation_ts_ms`!
+    """
+    em = contract["execution_model"]

@@ -1,0 +1,69 @@
+                continue
+            used_swings.add(ref_id)
+            disp_ev = None
+            if disp_def and b.bar_id not in lure_ids:
+                disp_ev = check_displacement_candle(bars, j, direction, disp_def)
+            if disp_ev is None and j > 0 and disp_def:
+                prev_b = bars[j - 1]
+                if prev_b.bar_id not in lure_ids:
+                    disp_ev = check_displacement_candle(bars, j - 1, direction, disp_def)
+
+            post_col = collection_ts_ms is not None and b.close_ms > collection_ts_ms
+            is_explicit_ref = (explicit_reference_id is not None and ref_id == explicit_reference_id)
+            if is_explicit_ref and post_col and ((want_bull and is_bull) or (not want_bull and not is_bull)):
+                btype = "MSS" if (disp_ev is not None or not require_displacement) else "CHOCH"
+            elif trend is None:
+                btype = "BOS"
+            elif trend != direction:
+                btype = "MSS" if (disp_ev is not None or not require_displacement) else "CHOCH"
+            else:
+                btype = "BOS"
+
+            if not post_col:
+                validity = "MANIPULATION_ARTIFACT"
+            elif require_displacement and disp_ev is None:
+                validity = "INVALID"
+            elif (want_bull and is_bull) or (not want_bull and not is_bull):
+                validity = "VALID"
+            else:
+                validity = "INVALID"
+
+            if is_bull:
+                if last_low is not None and disp_ev is not None:
+                    protected_low = last_low
+            else:
+                if last_high is not None and disp_ev is not None:
+                    protected_high = last_high
+
+            trend = direction
+            events.append(StructureBreak(
+                break_type=btype,
+                direction=direction,
+                reference_swing_id=ref_id,
+                reference_swing_level=level,
+                reference_timeframe=ref_tf,
+                break_candle_id=b.bar_id,
+                break_candle_close=b.close,
+                displacement_evidence=disp_ev,
+                confirmation_timestamp=b.close_ms,
+                post_collection=post_col,
+                validity=validity,
+            ))
+
+    want_dir = "BULLISH" if want_bull else "BEARISH"
+    valid_mss = [
+        e for e in events
+        if e.break_type in ("MSS", "CHOCH")
+        and e.direction == want_dir
+        and e.post_collection
+        and e.validity == "VALID"
+        and (not require_displacement or e.displacement_evidence is not None)
+    ]
+    return {
+        "swings": pivots,
+        "protected_high": protected_high,
+        "protected_low": protected_low,
+        "events": events,
+        "valid_mss": valid_mss,
+        "trend": trend,
+    }

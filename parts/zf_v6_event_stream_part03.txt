@@ -1,0 +1,105 @@
+        # Remove matching forming bar if it just closed
+        f = self._forming.get(sym, {}).get(bar.tf)
+        if f is not None and f.open_ms <= bar.open_ms:
+            self._forming[sym].pop(bar.tf, None)
+        if len(tf_map) > self.max_bars:
+            for old_k in sorted(tf_map.keys())[:-self.max_bars]:
+                del tf_map[old_k]
+
+    def ingest_forming_bar(self, symbol: str, bar: Bar) -> None:
+        self._forming.setdefault(symbol.upper(), {})[bar.tf] = bar
+
+    def ingest_tick(self, tick: Tick) -> None:
+        sym = tick.symbol.upper()
+        prev = self._latest_tick.get(sym)
+        # Never regress latest_market_state backwards to an older historical replay tick!
+        if prev is None or (tick.received_ms >= prev.received_ms):
+            self._latest_tick[sym] = tick
+        if tick.bid > 0 and tick.ask >= tick.bid:
+            self._spreads.setdefault(sym, deque(maxlen=self.spread_window)).append(float(tick.spread))
+
+    def set_partner_bars(self, partner_symbol: str, bars: list[Bar]) -> None:
+        self._partner_bars[partner_symbol.upper()] = [b for b in bars if b.closed]
+
+    def get_partner_bars(self, partner_symbols: tuple[str, ...] | list[str] = ()) -> dict[str, list[Bar]]:
+        if not partner_symbols:
+            return dict(self._partner_bars)
+        return {p.upper(): self._partner_bars[p.upper()] for p in partner_symbols if p.upper() in self._partner_bars}
+
+    def set_news(self, events: list[dict] | None, now_ms: int) -> None:
+        self._news = list(events) if events is not None else None
+        self._news_updated_ms = now_ms
+
+    def get_news(self) -> list[dict] | None:
+        return self._news
+
+    def get_spread_baseline(self, symbol: str) -> float | None:
+        """Returns median spread ONLY once >=30 samples collected; else None (BASELINE_PENDING)."""
+        samples = self._spreads.get(symbol.upper())
+        if not samples or len(samples) < 30:
+            return None
+        s = sorted(samples)
+        mid = len(s) // 2
+        return (s[mid - 1] + s[mid]) / 2.0 if len(s) % 2 == 0 else s[mid]
+
+    def latest_tick(self, symbol: str) -> Tick | None:
+        return self._latest_tick.get(symbol.upper())
+
+    def is_warmed(self, symbol: str) -> bool:
+        return symbol.upper() in self._warmed_symbols
+
+    def bars_by_tf(self, symbol: str, now_ms: int) -> dict[str, list[Bar]]:
+        """Strictly closed bars only, sorted chronologically. Forming bars NEVER included!"""
+        sym = symbol.upper()
+        slot = self._closed.get(sym, {})
+        out: dict[str, list[Bar]] = {}
+        for tf in ALL_TFS:
+            tf_map = slot.get(tf)
+            if not tf_map:
+                out[tf] = []
+                continue
+            out[tf] = [b for _, b in sorted(tf_map.items()) if b.closed and b.close_ms <= now_ms]
+        return out
+
+    def cache_stats(self, symbol: str) -> dict:
+        sym = symbol.upper()
+        slot = self._closed.get(sym, {})
+        return {
+            "warmed": self.is_warmed(sym),
+            "counts": {tf: len(slot.get(tf, {})) for tf in ALL_TFS if slot.get(tf)},
+            "spread_samples": len(self._spreads.get(sym, ())),
+            "has_spread_baseline": self.get_spread_baseline(sym) is not None,
+            "has_news_calendar": self._news is not None,
+        }
+
+
+@dataclass
+class LatencyTracker:
+    """Measures actual technical feed, processing, and dispatch latency (NO reaction-time prediction)."""
+    feed_lag_ms: deque[float] = field(default_factory=lambda: deque(maxlen=2000))
+    process_ms: deque[float] = field(default_factory=lambda: deque(maxlen=2000))
+    dispatch_ms: deque[float] = field(default_factory=lambda: deque(maxlen=2000))
+
+    def record(self, *, broker_ts_ms: int | None, receive_ts_ms: int, process_done_ms: float,
+               process_start_ms: float, dispatch_ts_ms: int | None = None) -> None:
+        if broker_ts_ms is not None:
+            self.feed_lag_ms.append(max(0.0, float(receive_ts_ms - broker_ts_ms)))
+        self.process_ms.append(max(0.0, process_done_ms - process_start_ms))
+        if dispatch_ts_ms is not None and broker_ts_ms is not None:
+            self.dispatch_ms.append(max(0.0, float(dispatch_ts_ms - broker_ts_ms)))
+
+    @staticmethod
+    def _stats(vals: deque[float]) -> dict:
+        if not vals:
+            return {"count": 0, "p50": None, "p95": None, "p99": None, "max": None}
+        s = sorted(vals)
+        n = len(s)
+        pct = lambda p: round(s[min(n - 1, int(p * (n - 1)))], 3)  # noqa: E731
+        return {"count": n, "p50": pct(0.50), "p95": pct(0.95), "p99": pct(0.99), "max": round(s[-1], 3)}
+
+    def summary(self) -> dict:
+        return {
+            "feed_lag_ms": self._stats(self.feed_lag_ms),
+            "process_ms": self._stats(self.process_ms),
+            "broker_to_dispatch_ms": self._stats(self.dispatch_ms),
+        }

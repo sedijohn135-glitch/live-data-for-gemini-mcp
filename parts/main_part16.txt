@@ -1,0 +1,150 @@
+                    leg_rec, leg_rep = confirmation.register(box, raw_corr, now, c_cfg)
+                    if leg_rec is not None:
+                        leg_rec["setup"]["shadowCorrelationId"] = corr_id
+                        leg_rec["shadowCorrelationId"] = corr_id
+                        save()
+                        shadow_note = (
+                            f" [UNIFIED_SHADOW] Correlated legacy record {corr_id} registered "
+                            f"({leg_rec['state']}); comparison/evaluation continues, legacy Telegram "
+                            f"notifications for it are suppressed (Unified v6.1 is sole authority)."
+                        )
+                    else:
+                        shadow_note = (
+                            f" [UNIFIED_SHADOW] Correlated legacy intake rejected ({leg_rep.get('summary')}); "
+                            "shadow runs paper-only without live authority."
+                        )
+                else:
+                    shadow_note = " [UNIFIED_SHADOW] Legacy confirmation disabled; shadow runs paper-only."
+            return (
+                f"{name}: Unified v6.1 contract registered — {ident['setup_id']} v{ident['setup_version']} "
+                f"({ident['side']}, model #{contract['execution_model']['primary_entry_model']} "
+                f"{contract['execution_model'].get('primary_entry_model_name', '')}, "
+                f"operating_mode={engine.config.operating_mode}, mode={engine.config.mode}, "
+                f"live_enter_now={engine.config.live_enter_now_enabled}). "
+                "Monitoring with unified 32-agent + Supervisor + Zero Float pipeline (no order code)."
+                + ack_note
+                + shadow_note
+            )
+        except ToolError:
+            raise
+        except Exception as exc:
+            log.exception("watch_v6 post-registration step failed for %s v%s",
+                          contract["identity"]["setup_id"], contract["identity"]["setup_version"])
+            raise ToolError(_watch_v6_rejection_text(execution_json, exc, db=db, stage="post_registration")) from exc
+    if not (a_side and a_zone_low > 0 and a_zone_high > 0 and a_entry > 0 and a_sl > 0 and a_tp1 > 0):
+        raise ValueError("Provide either `execution_json` (preferred v6.0 contract) or full legacy Scenario A levels.")
+    if a_invalidation is None:
+        raise ValueError("Scenario A: `a_invalidation` must be explicitly supplied; pass 0 to use the SL.")
+    if b_side and b_invalidation is None:
+        raise ValueError("Scenario B: `b_invalidation` must be explicitly supplied; pass 0 to use the SL.")
+    raw_sc = [("A", dict(side=a_side, zone_low=a_zone_low, zone_high=a_zone_high, entry=a_entry, sl=a_sl,
+                         tps=[a_tp1, a_tp2, a_tp3], invalidation=a_invalidation, name=a_name,
+                         not_before=a_not_before, not_after=a_not_after, require_mss=a_require_mss,
+                         required_sweep=a_required_sweep, required_ifvg_level=a_required_ifvg_level))]
+    if b_side:
+        raw_sc.append(("B", dict(side=b_side, zone_low=b_zone_low, zone_high=b_zone_high, entry=b_entry, sl=b_sl,
+                                 tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name,
+                                 not_before=b_not_before, not_after=b_not_after, require_mss=b_require_mss,
+                                 required_sweep=b_required_sweep, required_ifvg_level=b_required_ifvg_level)))
+    zf_db, zf_engine, zf_err = _get_zf_safe()
+    out = v6.register(state, name, digits, bid, raw_sc, now)
+    watch_rec = v6.ensure_state(state)["watches"][name]
+    for slot, raw in raw_sc:
+        stored = next(sc for sc in watch_rec["scenarios"] if sc["slot"] == slot)
+        log.info(
+            "watch_v6 legacy registration setup=%s slot=%s invalidation_input=%s invalidation_stored=%s source=%s",
+            watch_rec["id"], slot, raw["invalidation"], stored["inv"], stored["invalidation_source"],
+        )
+    out += confirmation.on_register(state, name, watch_rec, now)
+    if zf_db is not None and zf_engine is not None:
+        for slot, d in raw_sc:
+            zf_db.record_legacy_watch(name, slot, d["side"], d, now)
+        if zf_engine.config.operating_mode == "UNIFIED_SHADOW":
+            for slot, d in raw_sc:
+                zf_record_incomplete_shadow(zf_db, name, slot, d, watch_rec.get("id"), now)
+            out += "\n[UNIFIED_SHADOW] Incomplete legacy flat watch logged as SHADOW_CONTRACT_INCOMPLETE (zero fabricated rules)."
+    elif zf_err:
+        log.warning("Legacy watch saved to state.json; zf_v6 SQLite unavailable (%s)", zf_err)
+        out += f"\n[UNIFIED_DB_DEGRADED] Legacy watch preserved in state.json; zf_v6 SQLite unavailable."
+    save()
+    return out + telegram_note()
+
+
+async def _run_clear_v6(symbol: RAW_SYMBOL) -> str:
+    """Only for MULTISNIPER07 v6.0: stop following the symbol's scenarios (after a TRADE, or a new analysis)."""
+    name = await resolve_symbol(symbol)
+    gone = v6.ensure_state(state)["watches"].pop(name, None)
+    db, _ = _get_zf()
+    zf_cleared = db.clear_symbol(name, now_ms())
+    note = confirmation.on_clear(state, name, now_ms())
+    save()
+    return ((f"{name}: v6 scenarios cleared (zf_v6={zf_cleared})." if (gone or zf_cleared)
+             else f"{name}: no v6 scenarios were watched.") + note)
+
+
+async def _run_v6_status() -> str:
+    """Read-only: the MULTISNIPER07 v6.0 Zero Float & legacy_v0 scenarios currently tracked."""
+    _, engine = _get_zf()
+    zf_summary = engine.status_summary()
+    box = v6.ensure_state(state)
+    legacy = "\n".join(v6.summary(s, w) for s, w in box["watches"].items()) or "No legacy_v0 scenarios watched."
+    extra = confirmation.status_text(state)
+    return (
+        f"MULTISNIPER07 v6.0 Zero Float Engine (mode={zf_summary['mode']}, "
+        f"live_enter_now={zf_summary['live_enter_now_enabled']}, schema_v={zf_summary['db_schema_version']}):\n"
+        + json.dumps(zf_summary["setups"], ensure_ascii=False, indent=2)
+        + f"\n\nLegacy watches:\n{legacy}"
+        + ("\n\n" + extra if extra else "")
+    )
+
+
+async def _run_v6_contract_schema() -> str:
+    """Read-only: returns the canonical JSON Schema for `watch_v6(execution_json=...)`,
+    the 22-model entry registry (SUPPORTED / NEEDS_CLARIFICATION / UNSUPPORTED),
+    the C01-C14 strategy conflict report (default fail-closed), and the versioned standard
+    executor displacement profile (Task 22C) whose values must be copied UNCHANGED."""
+    return json.dumps({
+        "schema": zf_export_schema(),
+        "models": zf_model_registry(),
+        "conflicts": zf_conflict_report(),
+        "policy_matrix": zf_policy_matrix(),
+        "standard_displacement_profile": standard_displacement_profile_report(),
+        "standard_displacement_profile_id": STANDARD_DISPLACEMENT_PROFILE_ID,
+        "standard_displacement_profile_tick_verification": verify_supported_feed_ticks(),
+    }, ensure_ascii=False, indent=2)
+
+
+async def _run_confirmation_status() -> str:
+    """Read-only diagnostics: whether live confirmations can run, their Telegram readiness and tracked setup count."""
+    cfg = confirmation.settings()
+    box = confirmation.ensure_state(state)
+    active = sum(r["state"] not in confirmation.state.TERMINAL for r in box["records"].values())
+    feed_ready = ct.ready.is_set()
+    telegram_ready = bool(env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID"))
+    if not cfg.enabled:
+        next_step = "enable CONFIRMATION_SYSTEM_ENABLED=true and CONFIRMATION_MODE=live, then redeploy"
+    elif cfg.mode != "live":
+        next_step = "set CONFIRMATION_MODE=live to deliver messages to Telegram"
+    elif not telegram_ready:
+        next_step = "configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+    elif not feed_ready:
+        next_step = "restore the cTrader connection; confirmations require live market data"
+    elif not active:
+        next_step = "ask Gemini to call watch_v6 or watch_v13 with a valid setup"
+    else:
+        next_step = "setups are being evaluated; check the status tool for verdicts"
+    return "\n".join([
+        f"Confirmation enabled: {cfg.enabled}",
+        f"Mode: {cfg.mode} (live sends Telegram; simulation only logs)",
+        f"cTrader market feed connected: {feed_ready}",
+        f"Telegram credentials configured: {telegram_ready}",
+        f"Active setups registered: {active}",
+        f"Next step: {next_step}",
+        confirmation.status_text(state),
+    ])
+
+
+for _server in (raw, mcp):
+    tool(_run_watch_v6, annotations=ALARM, on=_server, name="watch_v6")
+    tool(_run_clear_v6, annotations=ALARM, on=_server, name="clear_v6")
+    tool(_run_v6_status, annotations=READ, on=_server, name="get_v6_status")

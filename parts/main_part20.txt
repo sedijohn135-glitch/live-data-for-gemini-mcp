@@ -1,0 +1,28 @@
+    log.info("cTrader client id %s…%s, %d chars, %s", cid[:6], cid[-3:], len(cid),
+             "format ok" if re.fullmatch(r"\d+_[A-Za-z0-9]+", cid) else "UNEXPECTED format (expected 12345_abc…)")
+    _, _, zf_boot_err = _get_zf_safe()  # initialize SQLite migrations & log readiness immediately (fail-safe for LEGACY_COMPATIBILITY!)
+    if zf_boot_err:
+        boot_cfg = _ZF_RUNTIME.get("config") or zf_load_config(DATA)
+        if boot_cfg.operating_mode in ("UNIFIED_PAPER", "UNIFIED_LIVE"):
+            log.critical("Aborting startup in %s because SQLite initialization failed: %s", boot_cfg.operating_mode, zf_boot_err)
+            raise SystemExit(f"zf_v6 SQLite initialization failed in {boot_cfg.operating_mode}: {zf_boot_err}")
+        log.warning("Continuing in %s with unified engine degraded (state.json untouched): %s", boot_cfg.operating_mode, zf_boot_err)
+    app = build_app(secret)
+    # access_log off: every request line would print the secret URL into the logs
+    port = int(env("PORT") or env("SERVER_PORT") or "8080")   # SERVER_PORT: the port a panel such as Wispbyte assigns
+    server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, access_log=False))
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), zf_v6_event_loop(), zf_v6_dispatch_worker(), telegram_check(), live.run(HYBRID),
+                                              confirmation.run(CONFIRM), tunnel(port),
+                                              telegram_commands.poll(state, lambda: env("TELEGRAM_BOT_TOKEN"),
+                                                                     lambda: env("TELEGRAM_CHAT_ID"), save,
+                                                                     _run_clear_v6, _run_clear_v13, telegram_reply,
+                                                                     v6_diag=_build_v6_telegram_diagnostics()))]
+    try:
+        await server.serve()
+    finally:
+        for t in tasks:
+            t.cancel()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

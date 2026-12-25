@@ -1,0 +1,150 @@
+            "active_silver_bullet_any": {"value": bool(sess.active_silver_bullets), "timestamp_ms": now_ms},
+            "active_kill_zone_any": {"value": bool(sess.active_kill_zones), "timestamp_ms": now_ms},
+            "is_late_ny": {"value": sess.is_late_ny, "timestamp_ms": now_ms},
+            "collection_grade": {"value": col_res["grade"], "timestamp_ms": col_res["collection_ts_ms"]},
+            "collection_authorized": {"value": col_res["authorized"], "timestamp_ms": col_res["collection_ts_ms"]},
+            "trap_complete": {"value": trap_res["phase"] == "COMPLETE", "timestamp_ms": trap_res["completion_ts_ms"]},
+            "opposing_fvg_cleared": {"value": ifvg_res["status"] in (PASS, NOT_APPLICABLE), "timestamp_ms": ifvg_res["inversion_ts_ms"]},
+            "zone_touched": {"value": shared["zone_touched"], "timestamp_ms": pda_res["first_touch_ms"]},
+            "setup_valid_facts_ready": {"value": pda_res["status"] == PASS and ilos_res["status"] == PASS, "timestamp_ms": now_ms},
+            **shared["external_facts"],
+        }
+        fg = shared["effective_contract"]["final_gates"]
+        m_ast = evaluate_condition(fg["macro_conditions"], macro_facts)
+        r_ast = evaluate_condition(fg["re_evaluation_conditions"], macro_facts)
+        md_ast = evaluate_condition(fg["mandatory_gates"], macro_facts)
+        fb_ast = evaluate_condition(fg["forbidden_conditions"], macro_facts)
+        fb_st = FAIL if fb_ast.is_pass() else (PASS if fb_ast.status in (FAIL, NOT_APPLICABLE) else fb_ast.status)
+        ast_statuses = (m_ast.status, r_ast.status, md_ast.status, fb_st)
+        ast_ok = all(s in (PASS, NOT_APPLICABLE) for s in ast_statuses)
+        gate("U22_CONTRACT_AST_GATES",
+             CONFLICT_UNRESOLVED if CONFLICT_UNRESOLVED in ast_statuses else (PASS if ast_ok else (FAIL if FAIL in ast_statuses else PENDING)),
+             f"macro={m_ast.status}, reeval={r_ast.status}, mand={md_ast.status}, forb={fb_st}")
+
+        gate("U23_MODEL_TRIGGER_AND_PRICE", model_res["status"], model_res["reason"])
+
+        # Advisory & model-conditional context (NEVER block unless explicitly required!)
+        for gkey, akey in (
+            ("U24_MODEL_LTF_CONTEXT", "ltf"),
+            ("U25_MOMENTUM_CONTEXT", "momentum"),
+            ("U26_INSTITUTION_FOOTPRINT", "institution"),
+            ("U27_MAGNETS_HYBRID_CONTEXT", "magnets"),
+            ("U28_HTF_LIVE_CONTEXT", "htf"),
+            ("U29_ADVISORY_HISTORIAN", "historian"),
+        ):
+            rec_a = agent_res["reconciled"][akey]
+            is_hard = rec_a["effective_status"] == "FAIL"
+            gate(gkey, rec_a["effective_status"], rec_a["note"], hard=is_hard)
+        gate("U30_ADVISORY_CONSENSUS_SCORE", "ADVISORY",
+             f"diagnostic score={agent_res['advisory_score']} (cannot bypass or delay mandatory gates)", hard=False)
+
+        # U31: Daily loss cooldown (separate server-configurable risk-policy decision!)
+        cd_hit = self.config.daily_loss_cooldown_enabled and daily_losses_today >= self.config.daily_loss_cooldown_after
+        gate("U31_DAILY_LOSS_COOLDOWN_POLICY", FAIL if cd_hit else PASS,
+             f"daily_losses={daily_losses_today}/{self.config.daily_loss_cooldown_after} "
+             f"(enabled={self.config.daily_loss_cooldown_enabled})")
+
+        # Model #15 LRLR check as hard confirmation note (sweep already gated in U11)
+        gate("U31B_LRLR_FILTER_MODEL_15", filt["model_15_lrlr"]["status"], filt["model_15_lrlr"]["detail"])
+
+        # Separate setup_valid / confirmation_complete / execution_valid
+        setup_valid = (
+            not expired
+            and not inv_res["invalidated"]
+            and ilos_res["status"] == PASS
+            and pda_res["status"] == PASS
+        )
+        confirm_keys = (
+            "U10_TRAP_CYCLE_COMPLETE", "U11_COLLECTION_SWEEP", "U12_SHADOW_DELTA_CHECK",
+            "U13_COLLECTION_DISPLACEMENT_FVG", "U14_COLLECTION_MSS", "U15_COLLECTION_GRADE",
+            "U16_OPPOSING_FVG_IFVG", "U17_MANIPULATION_TRAPS", "U22_CONTRACT_AST_GATES",
+        )
+        pre_confirm_ok = all(gates[k]["status"] in (PASS, NOT_APPLICABLE) for k in confirm_keys)
+        confirmation_complete = setup_valid and pre_confirm_ok and (conf_ts_ms is not None) and bool(model_res.get("model_trigger_verified"))
+
+        live_conviction = _compute_live_conviction(
+            ident["original_conviction"], col_res["grade"], contract["pda_context"]["pda_rank"],
+            shared["live_htf"]["live_htf_aligned"], confirmation_complete,
+        )
+        conv_ok = live_conviction in fg["conviction_required"]
+        grade_ok = col_res["grade"] in fg["collection_grade_required"]
+        gate("U31C_CONVICTION_AUTHORIZED",
+             PASS if (conv_ok and grade_ok) else (PENDING if not confirmation_complete else FAIL),
+             f"Grade={col_res['grade']} (req {fg['collection_grade_required']}), "
+             f"Conviction={live_conviction} (req {fg['conviction_required']})")
+
+        # Record technical_confirmation_ts_ms strictly when confirmation first completes
+        if confirmation_complete and state.get("technical_confirmation_ts_ms") is None:
+            state["technical_confirmation_ts_ms"] = conf_ts_ms
+        eff_conf_ts = state.get("technical_confirmation_ts_ms") or conf_ts_ms
+
+        # Freshness & dedup check (re-armed aborted candidates use distinct :aN attempt suffix so they do NOT collide with genuinely delivered alerts!)
+        wb = col_res["structure_shift"].get("winning_break")
+        exec_event_key = wb["break_candle_id"] if wb else f"CONF:{eff_conf_ts}"
+        rearm_n = len(state.get("aborted_dispatches") or [])
+        base_dedup_key = f"{setup_id}:v{setup_version}:{exec_event_key}"
+        dedup_key = base_dedup_key if rearm_n == 0 else f"{base_dedup_key}:a{rearm_n}"
+        is_dup = (not for_dispatch_revalidation) and bool(state.get("alerted_dedup_key") in (base_dedup_key, dedup_key) and state.get("alerted_dedup_key") is not None)
+        gate("U32_OUTBOX_DEDUP_FRESHNESS", FAIL if is_dup else PASS,
+             "duplicate signal suppressed" if is_dup else f"fresh dedup_key={dedup_key}")
+
+        execution_valid = (
+            shared["feed_reliable"]
+            and not inv_res["invalidated"]
+            and not same_ts_race
+            and model_res.get("execution_price_valid", False)
+            and risk_res["status"] == PASS
+            and conv_ok
+            and grade_ok
+            and not hard_safety_issues
+            and not cd_hit
+            and not is_dup
+            and (eff_conf_ts is not None and shared["quote_ts_ms"] is not None and shared["quote_ts_ms"] >= eff_conf_ts)
+        )
+
+        # Preliminary decision before FinalInspector veto
+        candidate_enter = (not blocking) and setup_valid and confirmation_complete and execution_valid
+        tg_text: str | None = None
+        first_eligible_ts: int | None = None
+        if candidate_enter and tick is not None:
+            first_eligible_ts = state.get("first_eligible_event_ts_ms") or shared["quote_ts_ms"]
+            tg_text = format_unified_telegram_ticket(
+                contract=contract, shared=shared, conviction=live_conviction,
+                confirmation_ts_ms=eff_conf_ts, quote_ts_ms=shared["quote_ts_ms"],
+            )
+
+        # 4. Single FinalInspector veto
+        inspector_res = unified_inspector(
+            contract=contract, shared=shared, agent_res=agent_res,
+            decision="ENTER NOW" if candidate_enter else "WAIT",
+            telegram_text=tg_text,
+            confirmation_ts_ms=eff_conf_ts,
+            quote_ts_ms=shared["quote_ts_ms"],
+            is_duplicate=is_dup,
+            config=self.config,
+        )
+        gate("U33_FINAL_INSPECTOR", PASS if inspector_res["approved"] else FAIL,
+             "approved" if inspector_res["approved"] else "; ".join(inspector_res["defects"]))
+
+        # Final authoritative decision
+        enter_now = candidate_enter and inspector_res["approved"]
+        if inv_res["invalidated"]:
+            decision, eng_status, zf_st = "INVALIDATED", "INVALIDATED", "DENIED"
+            row["permanent_invalidation"] = 1
+            row["invalidation_reason"] = inv_res["reason"]
+            row["invalidation_ts_ms"] = inv_res["invalidation_ts_ms"]
+        elif expired:
+            decision, eng_status, zf_st = "EXPIRED", "EXPIRED", "DENIED"
+        elif ilos_res["needs_reanalysis"] or pda_res["needs_reanalysis"]:
+            decision, eng_status, zf_st = "NEEDS_NEW_ANALYSIS", "NEEDS_REANALYSIS", "DENIED"
+            row["needs_reanalysis_reason"] = ilos_res["reason"] if ilos_res["needs_reanalysis"] else pda_res["reason"]
+        elif (model_res.get("missed_entry")
+              and (state.get("technical_confirmation_ts_ms") or state.get("first_eligible_event_ts_ms"))):
+            # MISSED_ENTRY requires genuine state-machine evidence that the opportunity was once
+            # CONFIRMED (technical_confirmation_ts_ms) or ELIGIBLE (first_eligible_event_ts_ms).
+            # Price merely sitting beyond a future LONG/SHORT entry, the chase limit or TP1 while
+            # collection/ILOS/trap are pending or feed/news/session block execution is the normal
+            # pre-entry state: the setup must stay WATCHING for subsequent evaluations (every gate
+            # stays fail-closed and no ENTER NOW is fabricated).
+            decision, eng_status, zf_st = "MISSED_ENTRY", "MISSED_ENTRY", "DENIED"
+        elif any(g["status"] == CONFLICT_UNRESOLVED for g in gates.values() if g["hard"]):

@@ -1,0 +1,150 @@
+
+def save():
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    payload = json.dumps(state, indent=1, ensure_ascii=False)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    tmp.replace(STATE_FILE)
+
+
+def ctrader_tokens():
+    saved = state.get("ctrader_tokens", {})
+    if saved.get("env_refresh") == env("CTRADER_REFRESH_TOKEN"):  # we refreshed since these env vars were set
+        return saved
+    return {"access": env("CTRADER_ACCESS_TOKEN"), "refresh": env("CTRADER_REFRESH_TOKEN")}
+
+
+def store_tokens(tokens):  # cTrader invalidates the old refresh token, so the new pair must survive restarts
+    state["ctrader_tokens"] = {**tokens, "env_refresh": env("CTRADER_REFRESH_TOKEN")}
+    save()
+
+
+ct = CTrader(env("CTRADER_CLIENT_ID"), env("CTRADER_CLIENT_SECRET"), ctrader_tokens(),
+             env("CTRADER_ACCOUNT_ID") or env("CTRADER_ACCOUNT"), store_tokens)
+
+
+async def _telegram_send(text, archive=True):
+    """Send text; archive only delivered, setup-identified messages, never command responses."""
+    log.info("telegram: %s", text.splitlines()[0][:200])
+    token, chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
+    if not (token and chat):
+        log.warning("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set: message not sent")
+        return False
+    body = json.dumps({"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True}).encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", body,
+                                 {"Content-Type": "application/json"})
+    for attempt in range(3):  # an entry alert must not be lost to one network hiccup
+        try:
+            await asyncio.to_thread(lambda: urllib.request.urlopen(req, timeout=20).close())
+            if archive:
+                try:
+                    if telegram_commands.archive_sent(state, text[:4000], now_ms()):
+                        save()
+                except Exception:
+                    log.exception("Could not archive delivered Telegram message")
+            return True
+        except Exception as e:
+            safe_msg = str(e).replace(token, "[REDACTED]")
+            log.error("telegram attempt %d failed: %s", attempt + 1, safe_msg)
+            await asyncio.sleep(5)
+    return False
+
+
+async def telegram(text):
+    return await _telegram_send(text)
+
+
+async def telegram_reply(text):
+    return await _telegram_send(text, archive=False)
+
+
+async def telegram_once(text):
+    """One delivery attempt for the Unified outbox (send_fn=telegram_once).
+
+    The OutboxDispatcher contract marks an ambiguous transport failure
+    AMBIGUOUS_MANUAL_CHECK and NEVER blind-retries, because a resend could
+    duplicate a delivered ENTER NOW. Transport errors therefore propagate to
+    the dispatcher instead of being retried or swallowed here.
+    """
+    token, chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
+    if not (token and chat):
+        log.warning("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing")
+        return False
+    body = json.dumps({"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True}).encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", body,
+                                 {"Content-Type": "application/json"})
+    await asyncio.to_thread(lambda: urllib.request.urlopen(req, timeout=20).close())
+    try:
+        if telegram_commands.archive_sent(state, text[:4000], now_ms()):
+            save()
+    except Exception:
+        log.exception("Could not archive delivered Telegram message")
+    return True
+
+
+def telegram_note():
+    """The last line of a watch tool's answer when the server cannot send Telegram messages."""
+    return "" if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") else \
+        "\nTelegram is OFF (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set): nothing will be sent."
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def at(ms, tz=TIRANA, fmt="%H:%M"):
+    return datetime.fromtimestamp(ms / 1000, tz).strftime(fmt)
+
+
+def stamp(ms, zone):
+    """Candle open time as MM-DD HH:MM in the chosen zone."""
+    tz = ZONES[zone][1]
+    return (server_time(ms) if tz is None else datetime.fromtimestamp(ms / 1000, tz)).strftime("%m-%d %H:%M")
+
+
+def clock(ms):
+    return (f"{at(ms, timezone.utc, '%Y-%m-%d %H:%M')} UTC · {at(ms)} Tirana · {at(ms, NY)} New York "
+            f"({at(ms, NY, '%a')}) · {server_time(ms):%H:%M} MT5 server")
+
+
+def label(start, tf, zone):
+    if tf == "D1":
+        return start.strftime("%m-%d %a")  # the trading day
+    if tf == "W1":
+        return start.strftime("week %Y-%m-%d")  # its Monday
+    if tf == "MN1":
+        return start.strftime("%Y-%m")
+    return stamp(ny_ms(start), zone)  # H4: open time in the chosen zone
+
+
+def live_close(rows, minutes, bid, now):
+    """The newest bar may still be open: its close is the current bid (bars are Bid prices)."""
+    if rows and bid and rows[-1][0] + minutes * 60_000 > now:
+        t, o, h, l, _, v = rows[-1]
+        rows = rows[:-1] + [(t, o, max(h, bid), min(l, bid), bid, v)]
+    return rows
+
+
+def day_levels(h1, now, num):
+    """Today's open/high/low, PDH/PDL, PWH/PWL, the New York midnight open and today's sessions, from H1."""
+    days, weeks = aggregate(h1, "D1"), aggregate(h1, "W1")
+    if not days:
+        return []
+    key, o, h, l = days[-1][:4]
+    line = f"Day {key:%m-%d} (opens 17:00 New York): open {num(o)} · high {num(h)} · low {num(l)}"
+    if len(days) > 1:
+        line += f" | PDH {num(days[-2][2])} · PDL {num(days[-2][3])}"
+    if len(weeks) > 1:
+        line += f" | PWH {num(weeks[-2][2])} · PWL {num(weeks[-2][3])}"
+    out, bars = [line], {t: (op, hi, lo) for t, op, hi, lo, *_ in h1}
+    if midnight := bars.get(ny_ms(key, 7)):
+        out.append(f"New York midnight open (00:00): {num(midnight[0])}")
+    ranges = []
+    for name, a, b in SESSIONS:
+        if inside := [v for t, v in bars.items() if ny_ms(key, a) <= t < ny_ms(key, b)]:
+            ranges.append(f"{name} H {num(max(v[1] for v in inside))} L {num(min(v[2] for v in inside))}"
+                          + (" (in progress)" if now < ny_ms(key, b) else ""))
+    if ranges:

@@ -1,0 +1,150 @@
+    _chk(not is_duplicate, "duplicate signal blocked by dedup guard")
+    if config.mode == "live":
+        _chk(not shared["paper_assumptions"], "PAPER_ONLY conflict assumptions cannot execute in live mode")
+
+    if tick is not None:
+        exec_p = tick.ask if side == "LONG" else tick.bid
+        sl = to_decimal(lv["structural_sl"])
+        tp1 = to_decimal(lv["tp1"])
+        _chk((exec_p > sl) if side == "LONG" else (exec_p < sl), "live price already at/beyond SL")
+        _chk((exec_p < tp1) if side == "LONG" else (exec_p > tp1), "live price already reached TP1")
+        vr = model.get("valid_entry_range")
+        _chk(bool(vr) and to_decimal(vr["low"]) <= exec_p <= to_decimal(vr["high"]),
+             "live executable price outside model valid_entry_range")
+
+    required_tokens = (
+        "REAL CONFIRMATION — ENTER NOW",
+        contract["identity"]["symbol"],
+        "LIVE ENTRY ASK:" if side == "LONG" else "LIVE ENTRY BID:",
+        "VALID ENTRY:",
+        "SL:",
+        "TP1:",
+        f"MODEL: #{model['model_id']} {model['model_name']}",
+        "COLLECTION:",
+        "CONVICTION:",
+        "TRAP:",
+        "Spread:",
+        "Confirmed:",
+        "Quote time:",
+        "MANUAL EXECUTION ONLY",
+        "DO NOT CHASE OUTSIDE VALID ENTRY",
+    )
+    txt = telegram_text or ""
+    for tok in required_tokens:
+        _chk(tok in txt, f"Telegram ticket missing '{tok}'")
+
+    # Ensure projected entry is NOT falsely shown as live entry when they differ
+    proj = lv["projected_entry"]
+    live_px = risk.get("executable_price")
+    if proj != live_px:
+        label = "LIVE ENTRY ASK:" if side == "LONG" else "LIVE ENTRY BID:"
+        _chk(f"{label} {live_px}" in txt and f"{label} {proj}" not in txt,
+             "ticket confused projected entry with live executable entry")
+
+    return {"approved": not defects, "defects": defects, "checked": checked}
+
+
+def _compute_live_conviction(orig: str, col_grade: str, pda_rank: int, htf_aligned: bool, confirmed: bool) -> str:
+    """Module 07.E conviction evaluation (NEVER auto-upgrades on zone touch alone!)."""
+    if not confirmed:
+        return orig
+    if col_grade == "A" and pda_rank == 1 and htf_aligned:
+        return "A"
+    if col_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned:
+        return "B"
+    return "C"
+
+
+# ----------------------------------------------------------------------------------------
+# Task 23: bounded agent-report snapshot producer (measured unbounded storage cause)
+# ----------------------------------------------------------------------------------------
+# `zf_agent_reports` was written UNCONDITIONALLY on every persisted evaluation. Production's
+# ordered event queue deliberately does NOT coalesce quotes (`_on_spot_event` enqueues EVERY
+# tick), and every tick evaluates EVERY active setup with persist=True -> one ~17 KB
+# `reports_json` INSERT per setup per tick, with no dedup key, no retention and no reader
+# anywhere in the codebase. Measured locally with 12 setups (see docs/TASK23_STORAGE_REPORT.md):
+# 350 ticks -> 4,200 rows -> 71.1 MiB = 95.6% of the whole database, growth continues across a
+# process restart. That is what fills a 500 MB Railway volume with only ~12 setups.
+#
+# The snapshot is audit/diagnostic evidence of the 32-agent + Supervisor evaluation, so it must
+# still capture every REAL transition. It must NOT be re-written once per tick when nothing
+# decision-relevant changed (measured: consecutive snapshots differ only in volatile
+# tick-time/price evidence strings, so a raw content hash would not deduplicate them).
+#
+# Policy (engineering choice, NOT a strategy-supplied trading parameter; no gate is changed):
+#   * always write the FIRST snapshot for a setup (so a record always exists);
+#   * write IMMEDIATELY whenever the decision signature below changes (never miss a transition);
+#   * otherwise write a bounded heartbeat snapshot at most once per AGENT_REPORT_HEARTBEAT_MS.
+# Nothing is ever deleted here; existing rows are preserved untouched.
+AGENT_REPORT_HEARTBEAT_MS = 15 * 60 * 1000        # engineering choice: <= 4 snapshots/hour/setup
+AGENT_REPORT_STATE_KEY_SIG = "agent_report_sig"
+AGENT_REPORT_STATE_KEY_TS = "agent_report_ts_ms"
+
+
+_VOLATILE_DIGITS_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def normalize_reason_for_signature(reason: str) -> str:
+    """Strip continuously-changing NUMBERS from a human-readable blocking reason.
+
+    Measured need: reasons such as
+    ``U05_FEED_AND_DATA_HEALTH=FAIL: STALE_M1_CANDLES(1200200ms>180000ms)`` re-render their
+    elapsed-millisecond counter on EVERY tick, so a raw signature never stabilised and the
+    dedup was ineffective. Digit normalisation keeps WHICH gate blocks and WHY (the reason
+    category text is preserved verbatim) while removing only the incrementing measurement.
+
+    This affects the DEDUP SIGNATURE ONLY. The unmodified reason text is always what gets
+    persisted in state_json and stored inside every written agent-report snapshot.
+    """
+    return _VOLATILE_DIGITS_RE.sub("#", str(reason))
+
+
+def agent_report_decision_signature(state: dict, engine_status: str, setup_valid: bool,
+                                    confirmation_complete: bool, execution_valid: bool,
+                                    zero_float_status: str) -> str:
+    """Deterministic signature of everything decision-relevant about an evaluation.
+
+    Built ONLY from already-authoritative, already-computed Unified state: gate matrix
+    statuses, engine status, validity flags, trap phase and the normalised blocking reasons.
+    Volatile tick timestamps and free-text evidence are excluded, so an unchanged market
+    picture yields an unchanged signature while any genuine gate/status/reason-category
+    transition changes it.
+    """
+    gates = state.get("gate_matrix") or {}
+    payload = {
+        "engine_status": engine_status,
+        "setup_valid": bool(setup_valid),
+        "confirmation_complete": bool(confirmation_complete),
+        "execution_valid": bool(execution_valid),
+        "zero_float_status": zero_float_status,
+        "trap_phase": state.get("last_trap_phase"),
+        "blocking_reasons": [normalize_reason_for_signature(r)
+                             for r in (state.get("blocking_reasons") or [])],
+        "gates": {k: (v or {}).get("status") for k, v in sorted(gates.items())
+                  if isinstance(v, dict)},
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def should_record_agent_report(state: dict, signature: str, now_ms: int,
+                               heartbeat_ms: int = AGENT_REPORT_HEARTBEAT_MS) -> bool:
+    """True when a new agent-report snapshot must be written for this evaluation."""
+    if not isinstance(state.get(AGENT_REPORT_STATE_KEY_SIG), str):
+        return True                                   # first snapshot for this setup
+    if state.get(AGENT_REPORT_STATE_KEY_SIG) != signature:
+        return True                                   # a real decision-relevant transition
+    last_ts = state.get(AGENT_REPORT_STATE_KEY_TS)
+    if not isinstance(last_ts, int):
+        return True                                   # no timestamp recorded -> write once
+    return (now_ms - last_ts) >= heartbeat_ms        # bounded heartbeat only
+
+
+@dataclass
+class UnifiedOutcome:
+    setup_id: str
+    setup_version: int
+    symbol: str
+    side: str
+    final_decision: str         # ENTER NOW | WAIT | AVOID | INVALIDATED | POST_CONFIRM_INVALIDATED | NEEDS_NEW_ANALYSIS | MISSED_ENTRY | EXPIRED | CANCELLED

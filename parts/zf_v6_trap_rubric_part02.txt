@@ -1,0 +1,28 @@
+        "meets_7_of_9": score >= 7,
+        "data_sufficient": bool(data_sufficient),
+        "original_gemini_trap_score": initial_reported_score,
+        "original_gemini_trap_phase": original_gemini_trap_phase,
+        "live_trap_score": score,
+        "live_trap_phase": live_trap_phase,
+        "live_trap_rubric_version": RUBRIC_VERSION,
+        "initial_reported_score": initial_reported_score,
+        "equivalence_to_gemini_original_established": False,
+        "components": flags,
+        "component_evidence": ev,
+        "component_reset_evidence": rst,
+        "definitions": [
+            {
+                "index": c.index,
+                "key": c.key,
+                "title": c.title,
+                "passed": flags[c.key],
+                "evidence": ev.get(c.key),
+                "reset_evidence": rst.get(c.key),
+                "timing": c.timing,
+                "reset_rule": c.reset_rule,
+                "directional_rule": c.directional_rule,
+                "anti_double_count_note": c.anti_double_count_note,
+            }
+            for c in TRAP_COMPONENTS
+        ],
+    }

@@ -1,0 +1,32 @@
+        rows = self.db.list_setups(symbol=symbol)
+        out = []
+        for r in rows:
+            st = json.loads(r["state_json"])
+            out.append({
+                "setup_id": r["setup_id"],
+                "setup_version": r["setup_version"],
+                "symbol": r["symbol"],
+                "side": r["side"],
+                "engine_status": r["engine_status"],
+                "setup_valid": bool(r["setup_valid"]),
+                "confirmation_complete": bool(r["confirmation_complete"]),
+                "execution_valid": bool(r["execution_valid"]),
+                "zero_float_status": r["zero_float_status"],
+                "permanent_invalidation": bool(r["permanent_invalidation"]),
+                "invalidation_reason": r["invalidation_reason"],
+                "needs_reanalysis_reason": r["needs_reanalysis_reason"],
+                "trap_phase": st.get("last_trap_phase"),
+                "blocking_reasons": st.get("blocking_reasons", [])[:10],
+                # Read-only conflict diagnostic: FULL entries incl. conflict IDs, never
+                # hidden by the [:10] truncation above (see conflicts.unresolved_conflict_entries).
+                "unresolved_conflicts": unresolved_conflict_entries(st),
+                "alerted_dedup_key": st.get("alerted_dedup_key"),
+            })
+        return {
+            "strategy_version": STRATEGY_VERSION,
+            "contract_version": CONTRACT_VERSION,
+            "mode": self.config.mode,
+            "live_enter_now_enabled": self.config.live_enter_now_enabled,
+            "db_schema_version": self.db.schema_version(),
+            "setups": out,
+        }

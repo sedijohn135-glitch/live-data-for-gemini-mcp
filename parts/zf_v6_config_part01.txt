@@ -1,0 +1,150 @@
+"""Runtime settings for the MULTISNIPER07 v6.0 Zero Float Live Execution Engine.
+
+Operating Modes (server-controlled via OPERATING_MODE):
+- LEGACY_COMPATIBILITY (default when OPERATING_MODE and ZF_V6_MODE are both unset):
+    Preserves existing PR #35 production watch_v6 -> confirmation pipeline behavior on merge.
+    Unified zf_v6 stays in paper mode with live_enter_now_enabled=False.
+- UNIFIED_SHADOW:
+    Preserves the existing configured production confirmation route AND runs the unified Zero Float
+    engine in parallel strictly in paper/shadow mode on the shared cTrader connection (zero duplicate
+    broker subscriptions, zero duplicate ENTER NOW, zero live delivery from shadow engine).
+    Incomplete legacy flat watch_v6 calls log SHADOW_CONTRACT_INCOMPLETE without fabricating rules.
+- UNIFIED_PAPER:
+    Disables legacy V6 entry delivery; unified Zero Float engine runs in paper mode only.
+- UNIFIED_LIVE:
+    Unified Zero Float engine becomes the sole V6 entry & Telegram delivery authority; legacy V6
+    entry delivery is strictly disabled. Requires ALL approved live policies (C01-C14),
+    ZF_V6_MODE=live, ZF_V6_LIVE_ENTER_NOW=true, and verified broker metadata — else fails closed.
+"""
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from .conflicts import APPROVED_LIVE_POLICIES, STRATEGY_CONFLICTS
+
+OPERATING_MODES = (
+    "LEGACY_COMPATIBILITY",
+    "UNIFIED_SHADOW",
+    "UNIFIED_PAPER",
+    "UNIFIED_LIVE",
+)
+
+
+def _env(key: str, default: str = "") -> str:
+    return os.environ.get(key, "").strip().strip("\"'").strip() or default
+
+
+def _bool(key: str, default: bool = False) -> bool:
+    raw = _env(key).lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def _int(key: str, default: int, lo: int, hi: int) -> int:
+    raw = _env(key)
+    try:
+        val = int(raw) if raw else default
+    except ValueError:
+        return default
+    return min(hi, max(lo, val))
+
+
+def effective_operating_mode() -> str:
+    """Resolve explicit server-controlled OPERATING_MODE safely.
+
+    If neither OPERATING_MODE nor ZF_V6_MODE is set (existing Railway env vars on PR #35 merge),
+    defaults to LEGACY_COMPATIBILITY so existing live confirmation alerts are NOT silently broken.
+    """
+    raw = _env("OPERATING_MODE", "").upper()
+    if raw in OPERATING_MODES:
+        return raw
+    zf_mode = _env("ZF_V6_MODE", "").lower()
+    if zf_mode == "live":
+        return "UNIFIED_LIVE"
+    if zf_mode == "paper":
+        return "UNIFIED_PAPER"
+    return "LEGACY_COMPATIBILITY"
+
+
+@dataclass(frozen=True)
+class ZFConfig:
+    mode: str = "paper"                  # "paper" | "live"
+    live_enter_now_enabled: bool = False # double guard: BOTH mode=="live" AND this True required to emit Telegram
+    operating_mode: str = "UNIFIED_PAPER" # LEGACY_COMPATIBILITY | UNIFIED_SHADOW | UNIFIED_PAPER | UNIFIED_LIVE
+    db_path: str = "data/zf_v6.db"
+    db_path_source: str = "DATA_DIR"     # "ZF_V6_DB_PATH" | "DATA_DIR" | "default"
+    max_tick_age_ms: int = 30_000        # 30s max tick staleness before blocking entry
+    max_candle_lag_ms: int = 180_000     # 3m max lag since last expected M1 close
+    max_clock_skew_ms: int = 5_000       # 5s allowed future timestamp tolerance
+    shadow_compare_legacy_05r: bool = True  # record shadow comparison in DB only; NEVER triggers alerts
+    allow_legacy_watch_enter_now: bool = False  # ALWAYS False in unified engine; legacy handled only by compat mode
+    daily_loss_cooldown_enabled: bool = True    # Server-controlled risk policy (separate from strategy logic)
+    daily_loss_cooldown_after: int = 2          # Existing policy default preserved unless operator changes
+    paper_dev_profile: str = ""                 # Optional provisional PAPER-only profile (e.g. "paper_c01_c14"); IGNORED in live!
+    require_news_calendar: bool = True          # Missing/stale news calendar != PASS
+    require_spread_baseline: bool = False       # Optional strict gate when baseline <30 samples (still logs BASELINE_PENDING)
+    spread_anomaly_multiple: float = 4.0        # Relative spread spike veto (>=4x median)
+    event_queue_maxsize: int = 1024             # OrderedEventQueue capacity (overflow fails closed!)
+
+
+def check_unified_live_readiness(
+    cfg: ZFConfig,
+    broker_specs: dict[str, dict] | None = None,
+    critical_symbols: tuple[str, ...] = ("XAUUSD", "BTCUSD"),
+) -> dict:
+    """Validate EVERY prerequisite for UNIFIED_LIVE cutover. Fails closed on ANY missing item."""
+    blockers: list[str] = []
+    if cfg.operating_mode != "UNIFIED_LIVE":
+        blockers.append(f"OPERATING_MODE={cfg.operating_mode} (must be UNIFIED_LIVE)")
+    if cfg.mode != "live":
+        blockers.append(f"ZF_V6_MODE={cfg.mode} (must be live)")
+    if not cfg.live_enter_now_enabled:
+        blockers.append("ZF_V6_LIVE_ENTER_NOW=false (must be true)")
+    missing_policies = sorted(cid for cid in STRATEGY_CONFLICTS if not APPROVED_LIVE_POLICIES.get(cid))
+    if missing_policies:
+        blockers.append(f"APPROVED_LIVE_POLICIES missing {len(missing_policies)}/14 conflict approvals: {','.join(missing_policies[:5])}{'...' if len(missing_policies) > 5 else ''}")
+    specs = broker_specs or {}
+    unverified_syms = [s for s in critical_symbols if not (specs.get(s) or {}).get("tick_size_verified")]
+    if unverified_syms:
+        blockers.append(f"broker tick_size_verified=False for: {','.join(unverified_syms)}")
+    return {"ready": not blockers, "blockers": blockers}
+
+
+def load_config(data_dir: Path | None = None) -> ZFConfig:
+    op_mode = effective_operating_mode()
+    raw_zf_mode = _env("ZF_V6_MODE", "paper").lower()
+    if raw_zf_mode not in ("paper", "live"):
+        raw_zf_mode = "paper"
+    raw_live_flag = _bool("ZF_V6_LIVE_ENTER_NOW", False)
+
+    # In LEGACY_COMPATIBILITY, UNIFIED_SHADOW, and UNIFIED_PAPER the unified zf_v6 engine
+    # MUST NEVER emit live Telegram alerts (only UNIFIED_LIVE can ever enable unified live mode).
+    if op_mode == "UNIFIED_LIVE":
+        mode = "live" if raw_zf_mode == "live" else "paper"
+        live_enabled = raw_live_flag and mode == "live"
+    else:
+        mode = "paper"
+        live_enabled = False
+
+    env_data_dir = _env("DATA_DIR", "")
+    override_db = _env("ZF_V6_DB_PATH", "")
+    if override_db:
+        db_path = override_db
+        db_source = "ZF_V6_DB_PATH"
+    elif data_dir is not None:
+        db_path = str(data_dir / "zf_v6.db")
+        db_source = "DATA_DIR" if env_data_dir else "default"
+    elif env_data_dir:
+        db_path = str(Path(env_data_dir) / "zf_v6.db")
+        db_source = "DATA_DIR"
+    else:
+        db_path = "data/zf_v6.db"
+        db_source = "default"
+
+    cfg = ZFConfig(
+        mode=mode,
+        live_enter_now_enabled=live_enabled,
+        operating_mode=op_mode,
+        db_path=db_path,
+        db_path_source=db_source,

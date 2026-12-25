@@ -1,0 +1,150 @@
+            }
+            continue
+        if key == "supervisor":
+            eff = "FAIL" if stuck_now else "PASS"
+            if stuck_now:
+                safety_blocks.append(f"SUPERVISOR_CRITICAL_FAULT: {stuck_now}")
+            reconciled[key] = {
+                "policy_status": owner.policy_status, "ownership": owner.ownership,
+                "raw_status": eff, "raw_score": 0 if stuck_now else 100,
+                "raw_flags": ["SUPERVISOR_STUCK"] if stuck_now else [],
+                "raw_evidence": [str(stuck_now)] if stuck_now else ["no AGENT_ERROR across line workers"],
+                "canonical_status": eff, "canonical_evidence": [f"line_alert={bool(line_alert)}", f"spot_defects={spot_defects}"],
+                "effective_status": eff, "policy_classification": "DIRECT_RUNTIME_EXECUTION",
+                "override_reason": None, "blocking_effect": "HARD_BLOCK" if stuck_now else "NONE",
+                "stuck": stuck_now, "line_alert": line_alert, "spot_defects": spot_defects,
+                "note": "Supervisor executed stuck(), line() and spot_check diagnostics.",
+            }
+            continue
+
+        rep = raw_reports.get(key) or {}
+        raw_st = rep.get("status", "UNKNOWN")
+        raw_score = rep.get("score")
+        flags = list(rep.get("riskFlags") or [])
+        raw_ev = list(rep.get("evidenceFor") or []) + list(rep.get("evidenceAgainst") or [])
+        canon_st = raw_st
+        canon_ev: list[str] = []
+        eff_st = raw_st
+        pol_cls = "DIRECT_RUNTIME_EXECUTION"
+        override_reason: str | None = None
+        blocking_effect = "NONE"
+        note = rep.get("summary", "")
+
+        # Surface EVERY forensic flag explicitly so NO critical raw risk disappears silently!
+        for fl in flags:
+            if fl in FLAG_POLICY:
+                disp, rationale = FLAG_POLICY[fl]
+                flagged_audit.append({"agent": key, "flag": fl, "disposition": disp, "rationale": rationale, "raw_status": raw_st})
+                if fl == "LIQUIDITY_TRAP_CONFIRMED":
+                    safety_blocks.append(f"LIQUIDITY_TRAP_CONFIRMED({key}): {rep.get('summary')}")
+                    critical_flags.append(fl)
+                    blocking_effect = "HARD_BLOCK"
+
+        if key == "intake":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            override_reason = "Replaced by zf_v6/contract.py::parse_and_validate_contract()."
+            canon_st = "PASS"
+            canon_ev = ["v6.1 contract schema & cross-field checks passed"]
+        elif key == "zoneTouch":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            canon_st = "PASS" if shared["zone_touched"] else "PENDING"
+            eff_st = canon_st
+            canon_ev = [f"zone_touched={shared['zone_touched']}"]
+            override_reason = "SharedFacts boolean touch avoids outer-edge false invalidation."
+            note = f"SharedFacts zone_touched={shared['zone_touched']}; raw={raw_st}."
+        elif key == "priceAction":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            canon_st = shared["collection"]["displacement"]["status"]
+            eff_st = canon_st
+            canon_ev = [f"disp={canon_st}", f"ifvg={shared['ifvg']['status']}"]
+            override_reason = "Canonical collection.py displacement + fvg.py IFVG authoritative."
+            blocking_effect = "HARD_GATE_VIA_U13_U16"
+        elif key == "marketStructure":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            canon_st = shared["collection"]["structure_shift"]["status"]
+            eff_st = canon_st
+            canon_ev = [f"post_sweep_mss={canon_st}"]
+            override_reason = "Canonical collection.py non-repainting post-sweep MSS authoritative; raw flags retained."
+            blocking_effect = "HARD_GATE_VIA_U14"
+        elif key == "liquidity":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            canon_st = shared["collection"]["sweep"]["status"]
+            eff_st = canon_st
+            canon_ev = [f"sweep={canon_st}", f"shadow_delta={shared['collection']['sweep']['shadow_delta']['status']}"]
+            override_reason = "Canonical collection.py sweep + Shadow Delta authoritative; raw flags retained."
+            blocking_effect = "HARD_GATE_VIA_U11_U12"
+        elif key == "riskReward":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            canon_st = shared["risk"]["status"]
+            eff_st = canon_st
+            canon_ev = [shared["risk"]["reason"]]
+            override_reason = "Canonical exact Decimal zf_v6/risk.py authoritative; raw flags retained."
+            blocking_effect = "HARD_GATE_VIA_U21"
+        elif key == "invalidation":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            canon_st = shared["invalidation"]["status"]
+            eff_st = canon_st
+            canon_ev = [shared["invalidation"]["reason"]]
+            override_reason = "Canonical evaluate_invalidation_v2 (invalidation_level, not zone outer edge)."
+            blocking_effect = "HARD_GATE_VIA_U07"
+        elif key == "session":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            canon_st = "PASS" if shared["kz_ok"] and not shared["session"].is_ny_lunch and not shared["session"].is_weekend_closed else "FAIL"
+            eff_st = canon_st
+            canon_ev = [f"NY={shared['session'].ny_time}", f"lunch={shared['session'].is_ny_lunch}"]
+            override_reason = "Canonical DST-aware America/New_York session_state()."
+            blocking_effect = "HARD_GATE_VIA_U08"
+        elif key == "news":
+            if "HIGH_IMPACT_NEWS" in flags:
+                eff_st = "BLOCK"
+                blocking_effect = "HARD_BLOCK"
+                safety_blocks.append("HIGH_IMPACT_NEWS: high-impact USD news within ±30m")
+                critical_flags.append("HIGH_IMPACT_NEWS")
+            elif "NEWS_DATA_UNAVAILABLE" in flags:
+                eff_st = "UNAVAILABLE"
+                blocking_effect = "FAIL_IF_REQUIRED"
+                missing_required.append("NEWS_CALENDAR_UNAVAILABLE")
+                note = "News calendar unavailable (NOT treated as PASS)."
+            elif "NEWS_SOON" in flags:
+                eff_st = "CAUTION"
+                advisory_notes.append("High-impact USD news in 30-90m.")
+        elif key == "spread":
+            if "ABNORMAL_SPREAD" in flags:
+                eff_st = "BLOCK"
+                blocking_effect = "HARD_BLOCK"
+                safety_blocks.append(f"ABNORMAL_SPREAD: {rep.get('summary')}")
+                critical_flags.append("ABNORMAL_SPREAD")
+            elif "SPREAD_NOT_JUDGED" in flags:
+                eff_st = "BASELINE_PENDING"
+                blocking_effect = "FAIL_IF_STRICT_BASELINE"
+                missing_required.append("SPREAD_BASELINE_PENDING")
+                note = "Spread baseline <30 samples (NOT treated as NORMAL)."
+            elif "WIDE_SPREAD" in flags:
+                eff_st = "CAUTION"
+                advisory_notes.append(f"Wide spread warning: {rep.get('summary')}")
+        elif key == "feed":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            canon_st = "PASS" if shared["feed_reliable"] else "BLOCK"
+            eff_st = canon_st
+            canon_ev = list(shared["feed_issues"]) or ["feed healthy"]
+            if not shared["feed_reliable"]:
+                blocking_effect = "HARD_BLOCK"
+                safety_blocks.append("FEED_UNRELIABLE: " + ", ".join(shared["feed_issues"]))
+                critical_flags.append("MARKET_STALE")
+            override_reason = "Canonical check_data_health + queue/reconnect/per-side quote checks."
+        elif key == "htf":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            if not shared["live_htf"]["htf_available"]:
+                eff_st = "UNAVAILABLE"
+                canon_st = "UNAVAILABLE"
+                missing_required.append("HTF_BARS_UNAVAILABLE")
+                blocking_effect = "TEMP_WAIT_OR_CONVICTION_CAP"
+                note = "Live D1/H4 HTF bars unavailable (NOT treated as ALIGNED!)."
+            else:
+                canon_st = "PASS" if shared["live_htf"]["live_htf_aligned"] else "CAUTION"
+                eff_st = canon_st
+                canon_ev = [f"D1={shared['live_htf']['d1']['bias']} H4={shared['live_htf']['h4']['bias']} H1={shared['live_htf']['h1']['bias']}"]
+                override_reason = "Live broker HTF structure authoritative; raw NO_HTF_CONFLUENCE retained in raw_flags."
+        elif key == "manipulation":
+            pol_cls = "CANONICAL_SHARED_REPLACEMENT"
+            if shared["ifvg"]["type4_trap_detected"]:

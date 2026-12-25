@@ -1,0 +1,147 @@
+@dataclass(frozen=True)
+class GateMapping:
+    source: str       # "ORIGINAL_32" | "ZF_V6_30" | "RUNTIME"
+    old_key: str
+    unified_key: str
+    migration: str    # RETAINED | MERGED | MODEL_CONDITIONAL | ADVISORY | REPLACED | REMOVED_WITH_JUSTIFICATION
+    policy_status: str
+    note: str
+
+
+# ALL 32 original confirmation/agents/final.py GATE_KEYS
+ORIGINAL_32_GATE_MAPPINGS: tuple[GateMapping, ...] = (
+    GateMapping("ORIGINAL_32", "quality", "U05_FEED_AND_DATA_HEALTH", MERGED, HARD_REQUIRED, "Merged with qc + zf_v6 feed health."),
+    GateMapping("ORIGINAL_32", "hardBlock", "U06_HARD_SAFETY_BLOCKS", MERGED, HARD_REQUIRED, "Aggregates feed/news/spread/invalidation/supervisor hard blocks."),
+    GateMapping("ORIGINAL_32", "zoneTouch", "U18_PDA_AND_ZONE_VALID", MERGED, HARD_REQUIRED, "Consumes shared_facts zone touch; does NOT kill setup at outer zone edge."),
+    GateMapping("ORIGINAL_32", "entryWindow", "U03_SETUP_NOT_EXPIRED", MERGED, HARD_REQUIRED, "Contract valid_until replaces silent 3h window."),
+    GateMapping("ORIGINAL_32", "requiredSweep", "U11_COLLECTION_SWEEP", MERGED, HARD_REQUIRED, "SELL-side bug fixed; unified Decimal sweep check."),
+    GateMapping("ORIGINAL_32", "requiredMss", "U14_COLLECTION_MSS", MERGED, HARD_REQUIRED, "Explicit C03/C06/C14 non-repainting shift."),
+    GateMapping("ORIGINAL_32", "requiredIfvg", "U16_OPPOSING_FVG_IFVG", MERGED, HARD_REQUIRED, "SELL-side bug fixed; dynamic approach opposing FVG body-close."),
+    GateMapping("ORIGINAL_32", "priceAction", "U13_COLLECTION_DISPLACEMENT_FVG", MERGED, HARD_REQUIRED, "Unified displacement/FVG/rejection."),
+    GateMapping("ORIGINAL_32", "ltf", "U24_MODEL_LTF_CONTEXT", MODEL_CONDITIONAL, MODEL_REQUIRED, "Only blocks when model requires LTF alignment; no extra closed M1 wait."),
+    GateMapping("ORIGINAL_32", "structure", "U14_COLLECTION_MSS", MERGED, HARD_REQUIRED, "Single non-repainting structure owner."),
+    GateMapping("ORIGINAL_32", "liquidity", "U11_COLLECTION_SWEEP", MERGED, HARD_REQUIRED, "Single BSL/SSL sweep + Shadow Delta owner."),
+    GateMapping("ORIGINAL_32", "momentum", "U25_MOMENTUM_CONTEXT", MODEL_CONDITIONAL, MODEL_REQUIRED, "No 3-5 bar lag, no 0.5R bonus, no arbitrary chop block."),
+    GateMapping("ORIGINAL_32", "reaction", "U25_MOMENTUM_CONTEXT", MODEL_CONDITIONAL, MODEL_REQUIRED, "Folded into model-aware reaction check."),
+    GateMapping("ORIGINAL_32", "institution", "U26_INSTITUTION_FOOTPRINT", MODEL_CONDITIONAL, MODEL_REQUIRED, "Model-conditional footprint check."),
+    GateMapping("ORIGINAL_32", "magnets", "U27_MAGNETS_HYBRID_CONTEXT", MODEL_CONDITIONAL, MODEL_REQUIRED, "Model-conditional magnet obstacle check."),
+    GateMapping("ORIGINAL_32", "resumption", "U27_MAGNETS_HYBRID_CONTEXT", MODEL_CONDITIONAL, MODEL_REQUIRED, "Only when hybrid resumption mode explicitly authorized."),
+    GateMapping("ORIGINAL_32", "riskReward", "U21_SL_AND_LIVE_RR", MERGED, HARD_REQUIRED, "Exact Decimal BUY ASK / SELL BID SL/TP/RR."),
+    GateMapping("ORIGINAL_32", "liveRR", "U21_SL_AND_LIVE_RR", MERGED, HARD_REQUIRED, "Unified live RR with C01 dual-target support."),
+    GateMapping("ORIGINAL_32", "falseProof", "U19_FALSE_CONFIRM_PROOF", RETAINED, HARD_REQUIRED, "Critical devil's advocate veto retained (retracement-aware)."),
+    GateMapping("ORIGINAL_32", "htfObstacle", "U28_HTF_LIVE_CONTEXT", MODEL_CONDITIONAL, MODEL_REQUIRED, "Live H1/H4/D1 obstacle check from broker cache."),
+    GateMapping("ORIGINAL_32", "histEdge", "U29_ADVISORY_HISTORIAN", "ADVISORY", ADVISORY, "Insufficient analogs never block valid execution."),
+    GateMapping("ORIGINAL_32", "coreSupporters", "U30_ADVISORY_CONSENSUS_SCORE", "ADVISORY", ADVISORY, "Replaced by model-specific mandatory gates; no board-vote waiting."),
+    GateMapping("ORIGINAL_32", "conflict", "U20_QC_AND_SUPERVISOR_OK", MERGED, HARD_REQUIRED, "Contradictions checked by QC without generic board scoring."),
+    GateMapping("ORIGINAL_32", "confidence", "U30_ADVISORY_CONSENSUS_SCORE", "ADVISORY", ADVISORY, "Diagnostic metric only; never overrides mandatory gates."),
+    GateMapping("ORIGINAL_32", "majorRisks", "U06_HARD_SAFETY_BLOCKS", MERGED, HARD_REQUIRED, "News/spread/feed/manipulation/falseProof safety flags retained."),
+    GateMapping("ORIGINAL_32", "adverseHTF", "U09_ILOS_THESIS_AND_OBJECTIVE", MERGED, HARD_REQUIRED, "Unified live HTF + locked objective + scenario transition check."),
+    GateMapping("ORIGINAL_32", "h4Trend", "U28_HTF_LIVE_CONTEXT", REPLACED, MODEL_REQUIRED, "Replaced H4-only rule with full D1/H4/H1 live context."),
+    GateMapping("ORIGINAL_32", "score", "U30_ADVISORY_CONSENSUS_SCORE", "ADVISORY", ADVISORY, "Score 100 cannot bypass mandatory gates; score cannot delay valid entry."),
+    GateMapping("ORIGINAL_32", "weakEvidence", "U20_QC_AND_SUPERVISOR_OK", MERGED, HARD_REQUIRED, "Required inputs missing -> explicit WAIT/UNAVAILABLE, never PASS."),
+    GateMapping("ORIGINAL_32", "board", "U30_ADVISORY_CONSENSUS_SCORE", "ADVISORY", ADVISORY, "No waiting for additional board votes after technical completion."),
+    GateMapping("ORIGINAL_32", "coolDown", "U31_DAILY_LOSS_COOLDOWN_POLICY", RETAINED, MODEL_REQUIRED, "Preserved as separately configurable server risk-policy toggle."),
+    GateMapping("ORIGINAL_32", "alreadySent", "U32_OUTBOX_DEDUP_FRESHNESS", MERGED, HARD_REQUIRED, "Transactional SQLite zf_outbox + dedup_key."),
+)
+
+# ALL 30 current zf_v6/engine.py gates
+ZF_V6_30_GATE_MAPPINGS: tuple[GateMapping, ...] = (
+    GateMapping("ZF_V6_30", "01_contract_version_valid", "U01_CONTRACT_AND_REGISTRY_VALID", RETAINED, HARD_REQUIRED, "Bumped to v6.1; rejects deprecated 6.0 IDs."),
+    GateMapping("ZF_V6_30", "02_single_primary_model", "U02_SINGLE_PRIMARY_MODEL", RETAINED, HARD_REQUIRED, "Enforces strictly 1 model 1..22; rejects 15/16 standalone."),
+    GateMapping("ZF_V6_30", "03_setup_not_expired", "U03_SETUP_NOT_EXPIRED", RETAINED, HARD_REQUIRED, "Contract valid_until check."),
+    GateMapping("ZF_V6_30", "04_broker_connected", "U04_BROKER_CONNECTED", RETAINED, HARD_REQUIRED, "cTrader live connectivity."),
+    GateMapping("ZF_V6_30", "05_feed_data_reliable", "U05_FEED_AND_DATA_HEALTH", MERGED, HARD_REQUIRED, "Adds queue overflow & reconnect uncertainty checks."),
+    GateMapping("ZF_V6_30", "06_not_invalidated", "U07_PERMANENT_INVALIDATION", RETAINED, HARD_REQUIRED, "Explicit invalidation_level M5/M15 body close (C04)."),
+    GateMapping("ZF_V6_30", "07_session_kill_zone", "U08_SESSION_KILL_ZONE", RETAINED, HARD_REQUIRED, "DST-aware NY Kill Zone + model window check."),
+    GateMapping("ZF_V6_30", "08_not_ny_lunch_deadzone", "U08_SESSION_KILL_ZONE", MERGED, HARD_REQUIRED, "Absolute NY Lunch 12:00-13:00 NY block (post-lunch >=13:00 allowed)."),
+    GateMapping("ZF_V6_30", "09_market_open", "U08_SESSION_KILL_ZONE", MERGED, HARD_REQUIRED, "Weekend/rollover market-open check."),
+    GateMapping("ZF_V6_30", "10_ilos_objective_locked_unhit", "U09_ILOS_THESIS_AND_OBJECTIVE", RETAINED, HARD_REQUIRED, "Supports original locked obj + scenario obj + authorized transition."),
+    GateMapping("ZF_V6_30", "11_ilos_htf_context_valid", "U28_HTF_LIVE_CONTEXT", MERGED, MODEL_REQUIRED, "Merged with live htf agent D1/H4/H1 context."),
+    GateMapping("ZF_V6_30", "12_trap_phase_complete", "U10_TRAP_CYCLE_COMPLETE", RETAINED, HARD_REQUIRED, "Observable trap cycle + C10 proposed rubric guard."),
+    GateMapping("ZF_V6_30", "13_collection_sweep", "U11_COLLECTION_SWEEP", RETAINED, HARD_REQUIRED, "Canonical sweep check."),
+    GateMapping("ZF_V6_30", "14_shadow_delta_non_standalone", "U12_SHADOW_DELTA_CHECK", RETAINED, HARD_REQUIRED, "Directional >=3x body + explicit doji handling (C08)."),
+    GateMapping("ZF_V6_30", "15_collection_displacement_fvg", "U13_COLLECTION_DISPLACEMENT_FVG", RETAINED, HARD_REQUIRED, "Explicit C05 displacement + FVG check."),
+    GateMapping("ZF_V6_30", "16_collection_post_sweep_mss", "U14_COLLECTION_MSS", RETAINED, HARD_REQUIRED, "Explicit C03/C06/C14 non-repainting shift."),
+    GateMapping("ZF_V6_30", "17_collection_grade_authorized", "U15_COLLECTION_GRADE", RETAINED, HARD_REQUIRED, "Separated from Conviction (C09)."),
+    GateMapping("ZF_V6_30", "18_opposing_fvg_ifvg", "U16_OPPOSING_FVG_IFVG", RETAINED, HARD_REQUIRED, "Approach-created opposing FVG body-close inversion (C07)."),
+    GateMapping("ZF_V6_30", "19_no_type4_choch_trap", "U17_MANIPULATION_TRAPS", MERGED, HARD_REQUIRED, "Merged with manipulation agent critical trap proofs."),
+    GateMapping("ZF_V6_30", "20_no_type6_lure_as_disp", "U17_MANIPULATION_TRAPS", MERGED, HARD_REQUIRED, "Excludes lure bars from displacement evidence."),
+    GateMapping("ZF_V6_30", "21_pda_valid", "U18_PDA_AND_ZONE_VALID", RETAINED, HARD_REQUIRED, "Single PDA validity + nested subzone cross-check + live breaker."),
+    GateMapping("ZF_V6_30", "22_macro_conditions", "U22_CONTRACT_AST_GATES", MERGED, HARD_REQUIRED, "Structured macro AST."),
+    GateMapping("ZF_V6_30", "23_failed_original_gates_reeval", "U22_CONTRACT_AST_GATES", MERGED, HARD_REQUIRED, "Re-evaluates NO TRADE initial failed gates dynamically."),
+    GateMapping("ZF_V6_30", "24_mandatory_gates_ast", "U22_CONTRACT_AST_GATES", MERGED, HARD_REQUIRED, "Mandatory AST conditions."),
+    GateMapping("ZF_V6_30", "25_no_forbidden_condition", "U22_CONTRACT_AST_GATES", MERGED, HARD_REQUIRED, "Forbidden AST conditions."),
+    GateMapping("ZF_V6_30", "26_spread_within_limit", "U06_HARD_SAFETY_BLOCKS", MERGED, HARD_REQUIRED, "Static max_spread + relative >=4x baseline anomaly."),
+    GateMapping("ZF_V6_30", "27_sl_and_live_rr", "U21_SL_AND_LIVE_RR", RETAINED, HARD_REQUIRED, "Structural SL + live RR (C01 dual-target + C11 + C13)."),
+    GateMapping("ZF_V6_30", "28_execution_model_and_price", "U23_MODEL_TRIGGER_AND_PRICE", RETAINED, HARD_REQUIRED, "Per-model trigger + zero generic fallback + immediate vs retracement."),
+    GateMapping("ZF_V6_30", "29_no_same_ts_invalidation_race", "U07_PERMANENT_INVALIDATION", MERGED, HARD_REQUIRED, "Same-timestamp invalidation beats confirmation."),
+    GateMapping("ZF_V6_30", "30_grade_and_conviction_authorized", "U15_COLLECTION_GRADE", MERGED, HARD_REQUIRED, "Grade & Conviction evaluated separately (C09)."),
+)
+
+# Additional runtime checks mapped explicitly
+ADDITIONAL_RUNTIME_MAPPINGS: tuple[GateMapping, ...] = (
+    GateMapping("RUNTIME", "hold_ms_60s", "NONE", REMOVED_WITH_JUSTIFICATION, NOT_APPLICABLE,
+                "Removed for unified V6 Zero Float profile (artificial delay, not in SKILL.md)."),
+    GateMapping("RUNTIME", "min_hold_clamp_2s", "NONE", REMOVED_WITH_JUSTIFICATION, NOT_APPLICABLE,
+                "Removed for unified V6 Zero Float profile (artificial delay)."),
+    GateMapping("RUNTIME", "require_new_m1", "NONE", REMOVED_WITH_JUSTIFICATION, NOT_APPLICABLE,
+                "Removed for unified V6 Zero Float profile (extra closed M1 after full confirmation)."),
+    GateMapping("RUNTIME", "legacy_0.5R_trigger", "NONE", REMOVED_WITH_JUSTIFICATION, NOT_APPLICABLE,
+                "Removed (not in Zero Float strategy modules; already removed in v6.py/momentum.py)."),
+    GateMapping("RUNTIME", "liveAcceptance_0.5ATR", "NONE", REMOVED_WITH_JUSTIFICATION, NOT_APPLICABLE,
+                "Removed for unified V6 Zero Float profile (artificial 0.5 ATR post-entry move)."),
+    GateMapping("RUNTIME", "momentum_3_5_bar_lag", "NONE", REMOVED_WITH_JUSTIFICATION, NOT_APPLICABLE,
+                "Removed for unified V6 Zero Float profile (score-accumulation lag)."),
+    GateMapping("RUNTIME", "news_usd_30m", "U06_HARD_SAFETY_BLOCKS", RETAINED, HARD_REQUIRED,
+                "High-impact USD news ±30m veto; unavailable calendar != PASS."),
+    GateMapping("RUNTIME", "spread_4x_anomaly", "U06_HARD_SAFETY_BLOCKS", RETAINED, HARD_REQUIRED,
+                "Relative >=4x median spread anomaly; missing baseline != NORMAL."),
+    GateMapping("RUNTIME", "queue_overflow_reconnect", "U05_FEED_AND_DATA_HEALTH", RETAINED, HARD_REQUIRED,
+                "Queue overflow & reconnect uncertainty fail closed until resync."),
+    GateMapping("RUNTIME", "event_chronology_guard", "U23_MODEL_TRIGGER_AND_PRICE", RETAINED, HARD_REQUIRED,
+                "Prevents retroactive pre-confirmation tick fill and out-of-order entries."),
+    GateMapping("RUNTIME", "unified_final_inspector", "U33_FINAL_INSPECTOR", RETAINED, HARD_REQUIRED,
+                "Single final veto checking raw quote, Decimal math, model, message & freshness."),
+    GateMapping("RUNTIME", "supervisor_health_veto", "U20_QC_AND_SUPERVISOR_OK", RETAINED, HARD_REQUIRED,
+                "Supervisor spot checks, stuck-line, probation & critical errors."),
+    GateMapping("RUNTIME", "transactional_outbox_revalidate", "U32_OUTBOX_DEDUP_FRESHNESS", RETAINED, HARD_REQUIRED,
+                "Pre-dispatch quote/safety revalidation; SENT only after ACK; no blind duplicate retry."),
+)
+
+
+def export_policy_matrix() -> dict:
+    return {
+        "policy_version": POLICY_VERSION,
+        "server_controlled": True,
+        "gemini_can_relax_hard_rules": False,
+        "agent_count_registered": 32,
+        "supervisor_included": True,
+        "total_modules": len(AGENT_OWNERSHIP_MATRIX),
+        "agents": [
+            {
+                "index": a.index,
+                "key": a.key,
+                "module": a.module,
+                "agent_name": a.agent_name,
+                "stage": a.stage,
+                "policy_status": a.policy_status,
+                "ownership": a.ownership,
+                "replaces_or_consumes": a.replaces_or_consumes,
+                "missing_data_behavior": a.missing_data_behavior,
+                "can_block_enter_now": a.can_block_enter_now,
+                "critical_safety_override": a.critical_safety_override,
+            }
+            for a in AGENT_OWNERSHIP_MATRIX
+        ],
+        "gate_mappings": [
+            {
+                "source": g.source,
+                "old_key": g.old_key,
+                "unified_key": g.unified_key,
+                "migration": g.migration,
+                "policy_status": g.policy_status,
+                "note": g.note,
+            }
+            for g in (*ORIGINAL_32_GATE_MAPPINGS, *ZF_V6_30_GATE_MAPPINGS, *ADDITIONAL_RUNTIME_MAPPINGS)
+        ],
+    }

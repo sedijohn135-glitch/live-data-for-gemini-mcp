@@ -1,0 +1,150 @@
+        sym = symbol.upper()
+        key = f"B:{sym}:{bar.tf}:{bar.open_ms}:{bar.close_ms}"
+        if key in self._seen_set:
+            self.duplicate_count += 1
+            return False, "DUPLICATE"
+        if len(self._buf) >= self.maxsize:
+            self.overflow_fault = True
+            self.overflow_count += 1
+            return False, "QUEUE_OVERFLOW"
+        if len(self._seen_keys) == self._seen_keys.maxlen:
+            old = self._seen_keys.popleft()
+            self._seen_set.discard(old)
+        self._seen_keys.append(key)
+        self._seen_set.add(key)
+        ev = MarketEvent(
+            event_id=key, symbol=sym, kind="BAR_CLOSE",
+            broker_ts_ms=bar.close_ms, receive_ts_ms=receive_ts_ms,
+            bar=bar, tf=bar.tf,
+        )
+        self._buf.append(ev)
+        self._notify()
+        return True, "OK"
+
+    def mark_disconnected(self, symbols: list[str] | set[str], now_ms: int) -> None:
+        for s in symbols:
+            sym = s.upper()
+            self.reconnect_uncertain_symbols.add(sym)
+            if len(self._buf) < self.maxsize:
+                self._buf.append(MarketEvent(
+                    event_id=f"DISC:{sym}:{now_ms}", symbol=sym, kind="DISCONNECT",
+                    broker_ts_ms=now_ms, receive_ts_ms=now_ms,
+                ))
+        self._notify()
+
+    def mark_resynced(self, symbol: str) -> None:
+        """Clear only evidence covered by a successful authoritative resync."""
+        sym = symbol.upper()
+        self.reconnect_uncertain_symbols.discard(sym)
+        self.out_of_order_symbols.discard(sym)
+        self.overflow_symbols.discard(sym)
+        if not (
+            self.overflow_symbols
+            or self.reconnect_uncertain_symbols
+            or self.out_of_order_symbols
+        ):
+            self.overflow_fault = False
+
+    def clear_overflow_after_resync(self) -> None:
+        self.overflow_fault = False
+        self.out_of_order_symbols.clear()
+        self.reconnect_uncertain_symbols.clear()
+
+    def pop_nowait(self) -> MarketEvent | None:
+        return self._buf.popleft() if self._buf else None
+
+    def drain_all(self) -> list[MarketEvent]:
+        out = list(self._buf)
+        self._buf.clear()
+        return out
+
+    def fault_for(self, symbol: str) -> str | None:
+        sym = symbol.upper()
+        if self.overflow_fault and (
+            sym in self.overflow_symbols or not self.overflow_symbols
+        ):
+            return "QUEUE_OVERFLOW"
+        if sym in self.out_of_order_symbols:
+            return "CHRONOLOGY_UNCERTAIN"
+        return None
+
+    def resync_required(self, symbol: str) -> bool:
+        sym = symbol.upper()
+        return (
+            sym in self.overflow_symbols
+            or sym in self.out_of_order_symbols
+            or sym in self.reconnect_uncertain_symbols
+        )
+
+    def is_reconnect_uncertain(self, symbol: str) -> bool:
+        return symbol.upper() in self.reconnect_uncertain_symbols
+
+    def __len__(self) -> int:
+        return len(self._buf)
+
+    def metrics(self) -> dict:
+        return {
+            "depth": len(self._buf),
+            "maxsize": self.maxsize,
+            "overflow_fault": self.overflow_fault,
+            "overflow_count": self.overflow_count,
+            "overflow_symbols": sorted(self.overflow_symbols),
+            "duplicate_count": self.duplicate_count,
+            "out_of_order_symbols": sorted(self.out_of_order_symbols),
+            "reconnect_uncertain_symbols": sorted(self.reconnect_uncertain_symbols),
+        }
+
+
+class EventMarketCache:
+    """In-memory closed-bar cache across all required TFs + latest quote + spread baseline deque.
+
+    - Zero network history() calls inside the tick evaluation hot path!
+    - Forming bars are stored strictly separate from closed bars and never returned by `bars_by_tf()`.
+    """
+
+    def __init__(self, max_bars_per_tf: int = 2000, spread_window: int = 720):
+        self.max_bars = max_bars_per_tf
+        self.spread_window = spread_window
+        self._closed: dict[str, dict[str, dict[int, Bar]]] = {}
+        self._forming: dict[str, dict[str, Bar]] = {}
+        self._latest_tick: dict[str, Tick] = {}
+        self._spreads: dict[str, deque[float]] = {}
+        self._warmed_symbols: set[str] = set()
+        self._news: list[dict] | None = None
+        self._news_updated_ms: int = 0
+        self._partner_bars: dict[str, list[Bar]] = {}
+
+    def warm_from_bars(self, symbol: str, bars_by_tf: dict[str, list[Bar]], now_ms: int) -> None:
+        sym = symbol.upper()
+        slot = self._closed.setdefault(sym, {})
+        form_slot = self._forming.setdefault(sym, {})
+        requested: set[str] = set()
+        for tf, bars in bars_by_tf.items():
+            if tf not in TF_MS:
+                continue
+            requested.add(tf)
+            tf_map = slot.setdefault(tf, {})
+            for b in bars:
+                if b.closed and b.close_ms <= now_ms:
+                    tf_map[b.open_ms] = b
+                else:
+                    form_slot[tf] = b
+            # Trim oldest
+            if len(tf_map) > self.max_bars:
+                for old_k in sorted(tf_map.keys())[:-self.max_bars]:
+                    del tf_map[old_k]
+        # Partial/empty history is NOT ready: only mark warmed when every requested timeframe
+        # actually holds closed bars (fail-closed readiness bookkeeping — an unwarmed symbol
+        # triggers on-demand re-sync instead of silently evaluating on empty history).
+        if requested and all(slot.get(tf) for tf in requested):
+            self._warmed_symbols.add(sym)
+        else:
+            self._warmed_symbols.discard(sym)
+
+    def ingest_closed_bar(self, symbol: str, bar: Bar) -> None:
+        if not bar.closed:
+            self._forming.setdefault(symbol.upper(), {})[bar.tf] = bar
+            return
+        sym = symbol.upper()
+        tf_map = self._closed.setdefault(sym, {}).setdefault(bar.tf, {})
+        tf_map[bar.open_ms] = bar

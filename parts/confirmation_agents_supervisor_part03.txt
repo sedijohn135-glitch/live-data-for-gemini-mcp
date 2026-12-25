@@ -1,0 +1,14 @@
+                f["cases"] - note["at"] >= CASES or f.get("warnings", 0) - note.get("warns", 0) >= 3):
+            note["proposed"] = True
+            more_cases = f["cases"] - note["at"] >= CASES
+            why = (f"Edhe pas {f['cases'] - note['at']} rastesh të tjera saktësia është {f['accuracy']}%."
+                   if more_cases else f"Edhe {f['warnings'] - note.get('warns', 0)} paralajmërime të tjera në provë "
+                                      f"({f['recentWarnings']} në 7 ditë).")
+            out.append(f"🗳 PËRGJEGJËSI · propozim: hiqe {k}\n{why} Për ta hequr nga vota vendos "
+                       f"CONFIRMATION_BENCH={k} në Railway. Vendimi është yti.")
+        elif f["status"] == "ACTIVE" and note is not None:
+            del seen[k]
+            tail = (f"saktësia {f['accuracy']}% pas {f['cases']} rastesh." if f["accuracy"] is not None
+                    else "pa paralajmërime të reja në 7 ditët e fundit.")
+            out.append(f"✅ PËRGJEGJËSI · {k} doli nga prova: {tail}")
+    return out

@@ -1,0 +1,13 @@
+                  profile=profile,
+                  min_retest_pct=min(_float("CONFIRMATION_MIN_RETEST_PCT", 0.6), 1.0),
+                  min_resumption_vol=min(_float("CONFIRMATION_MIN_RESUMPTION_VOL", 1.5), 10.0),
+                  cool_down_after=_int("CONFIRMATION_COOL_DOWN_AFTER", 2, 0, 10),
+                  cool_down_score=_int("CONFIRMATION_COOL_DOWN_SCORE", 10, 0, 30),
+                  allow_legacy_v6=allow_legacy_v6,
+                  unified_single_authority=op_mode in ("UNIFIED_PAPER", "UNIFIED_LIVE"),
+                  hold_ms=_int("CONFIRMATION_HOLD_MS", 60_000, 2_000, 600_000),
+                  max_conflict=conflict, interval_ms=_int("CONFIRMATION_AGENT_INTERVAL_MS", 1000, 250, 60_000),
+                  max_age_min=_int("CONFIRMATION_MAX_SETUP_AGE_MINUTES", 240, 5, 1440),
+                  money_per_r=_float("CONFIRMATION_MONEY_PER_R"), monthly_costs=_float("CONFIRMATION_MONTHLY_COSTS"),
+                  smt_pairs=_pairs("CONFIRMATION_SMT_PAIRS"),
+                  bench=tuple(x.strip() for x in _get("CONFIRMATION_BENCH").split(",") if x.strip()))

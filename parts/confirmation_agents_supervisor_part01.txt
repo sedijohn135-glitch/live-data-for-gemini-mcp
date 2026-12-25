@@ -1,0 +1,150 @@
+"""Përgjegjësi (the supervisor): he knows every process and produces nothing. He checks the work from time to time
+(spot checks every ~5 min per active setup, one worker in rotation, recording any defect as a silent warning in that
+worker's file), stops the line when a worker is stuck (a crash for 30 s or more: one Telegram message, and one more
+when it runs again), and when the market answers against a decision he explains why it went wrong: who said yes and
+who said no, in their own words, and the cause (MAKINË, RRETHANË)."""
+import re
+
+from ..contract import MIN, source_tag, validate
+
+STUCK_MS = 30_000
+SPOT_MS = 5 * MIN
+WEEK_MS = 7 * 24 * 60 * MIN
+MAX_WARNINGS = 50
+CIRCUMSTANCES = {"HIGH_IMPACT_NEWS", "NEWS_SOON", "ABNORMAL_SPREAD", "WIDE_SPREAD", "EXTREME_VOLATILITY", "ROLLOVER",
+                 "FRIDAY_CLOSE", "WEEKLY_OPEN"}
+AGREE = {"PASS": {"SUPPORT_ENTRY", "NO_OPINION", "NO_INVALIDATION"},
+         "CAUTION": {"WAIT", "NO_OPINION"},
+         "FAIL": {"AVOID", "WAIT", "INVALIDATE"},
+         "BLOCK": {"AVOID", "WAIT", "INVALIDATE"},
+         "NOT_APPLICABLE": {"NO_OPINION", "NO_INVALIDATION", "WAIT", "AVOID"}}
+PRICE_FIELDS = ("touchPrice", "chochLevel", "sweptLevel", "entryPrice")
+
+
+def stuck(ev):
+    """The workers that crashed in this evaluation (AGENT_ERROR) -> {worker: what its report says}."""
+    reps = [*ev["reports"].items(), ("quality", ev["qc"]), ("consensus", ev["consensus"]), ("final", ev["final"])]
+    return {k: (r.get("summary") or "crashed")[:120] for k, r in reps if "AGENT_ERROR" in (r.get("riskFlags") or [])}
+
+
+def line(box, stuck_now, now):
+    """Stuck for STUCK_MS -> '⛔ LINJA U NDAL' once; running again -> '✅ LINJA RINISI'. -> text or None."""
+    ln = box.setdefault("line", {"since": None, "sent": False})
+    if not stuck_now:
+        was = ln["sent"]
+        ln.update(since=None, sent=False)
+        return "✅ LINJA RINISI\nPunëtorët punojnë sërish normalisht." if was else None
+    if ln["since"] is None:
+        ln["since"] = now
+    if ln["sent"] or now - ln["since"] < STUCK_MS:
+        return None
+    ln["sent"] = True
+    return "\n".join(["⛔ LINJA U NDAL", *[f"• {k}: {why}" for k, why in sorted(stuck_now.items())],
+                      "Asnjë ENTER NOW nuk del derisa të rregullohet: kontrolli i cilësisë e mban vendimin te WAIT."])
+
+
+def warn(box, worker, now, setup_id, defect, rec=None):
+    """Write a silent warning into the worker's file (no Telegram)."""
+    entry = box.setdefault("files", {}).setdefault(worker, {})
+    ws = entry.setdefault("warnings", [])
+    ws.append([now, setup_id, str(defect)[:160]])
+    del ws[:-MAX_WARNINGS]
+    if rec is not None:
+        rec.setdefault("defects", {})[worker] = str(defect)[:160]
+
+
+def _price_range(snap):
+    bars = (snap.get("m1") or []) + (snap.get("m5") or []) + (snap.get("h1") or [])
+    pts = [b[3] for b in bars] + [b[2] for b in bars]
+    for q in (snap.get("bid"), snap.get("ask")):
+        if q is not None:
+            pts.append(q)
+    return (min(pts), max(pts)) if pts else None
+
+
+def _check_prices(rep, st, snap):
+    bounds = _price_range(snap)
+    if bounds is None:
+        return None
+    lo_px, hi_px = bounds
+    d = int(st.get("digits") or 2)
+    eps = max(10 ** (-d) * 1.5, 1e-6)
+    for fld in PRICE_FIELDS:
+        val = rep.get(fld)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and not (lo_px - eps <= val <= hi_px + eps):
+            return f"{fld} {val} outside candle range {lo_px:.{d}f}-{hi_px:.{d}f}"
+    facts = rep.get("facts") if isinstance(rep.get("facts"), dict) else {}
+    fact_px = [facts.get(k) for k in ("sweptLevel", "sweepExtreme", "chochLevel", "higherLow")]
+    fact_px += [p.get("price") for p in (facts.get("pools") or ()) if isinstance(p, dict)]
+    fact_px += [x.get("price") for x in (facts.get("levels") or ()) if isinstance(x, dict)]
+    fact_px += list(facts.get("sweptLevels") or ())
+    for val in fact_px:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and not (lo_px - eps <= val <= hi_px + eps):
+            return f"fact price {val} outside candle range {lo_px:.{d}f}-{hi_px:.{d}f}"
+    if d <= 0:
+        return None
+    plan = [st["zoneLow"], st["zoneHigh"], st["entry"], st["stopLoss"], st["invalidation"], *st.get("takeProfits", ())]
+    for opt in (st.get("momentumTrigger"), rep.get("chaseLimit"), rep.get("expectedMove"), rep.get("adr"),
+                rep.get("atrM1"), rep.get("atrM5")):
+        if isinstance(opt, (int, float)) and not isinstance(opt, bool):
+            plan.append(opt)
+    span = max(hi_px, *plan) - min(lo_px, *plan)
+    floor = max(0.5 * lo_px, span + eps)
+    pat = re.compile(r"(?<![A-Za-z0-9.+:-])\d+\.\d{" + str(d) + r"}(?![0-9%xR])")
+    texts = [rep.get("summary") or "", *(rep.get("evidenceFor") or ()), *(rep.get("evidenceAgainst") or ())]
+    for txt in texts:
+        for m in pat.findall(str(txt)):
+            val = float(m)
+            if floor <= val <= 2.0 * hi_px and not any(abs(val - p) <= eps for p in plan):
+                if not (lo_px - eps <= val <= hi_px + eps):
+                    return f"quoted price {m} outside candle range {lo_px:.{d}f}-{hi_px:.{d}f}"
+    return None
+
+
+def check_zone_touch(zt, st, snap):
+    """Independently re-measure the zone touch on raw candles and live Bid."""
+    buy = st["direction"] == "BUY"
+    d = int(st.get("digits") or 2)
+    eps = max(10 ** (-d) * 1.5, 1e-6)
+    m1 = [b for b in (snap.get("m1") or ()) if b[0] >= st["timestamp"]]
+    bid = snap.get("bid")
+    hit = any((b[3] <= st["zoneHigh"] if buy else b[2] >= st["zoneLow"]) for b in m1)
+    live = bid is not None and (bid <= st["zoneHigh"] if buy else bid >= st["zoneLow"])
+    raw_touched = hit or live
+    if bool(zt.get("touched")) != raw_touched:
+        return f"touched={zt.get('touched')} disagrees with raw candles ({raw_touched})"
+    tpx = zt.get("touchPrice")
+    if raw_touched and isinstance(tpx, (int, float)):
+        if (buy and tpx > st["zoneHigh"] + eps) or (not buy and tpx < st["zoneLow"] - eps):
+            return f"touchPrice {tpx} did not reach the zone"
+    return None
+
+
+def check_liquidity_sweep(lq, zt, st, snap):
+    """Independently re-measure the liquidity sweep and reclaim on raw M1 candles."""
+    if lq.get("status") == "NOT_APPLICABLE":
+        return None
+    lvl = lq.get("sweptLevel")
+    if bool(lq.get("liquidityEventDetected")) != (lvl is not None):
+        return "liquidityEventDetected disagrees with sweptLevel"
+    if lvl is None:
+        return None
+    buy = st["direction"] == "BUY"
+    v0 = (zt.get("visitStart") or st["timestamp"]) - 15 * MIN
+    bars = [b for b in (snap.get("m1") or ()) if b[0] >= v0]
+    swept = any((b[3] < lvl + 1e-9 if buy else b[2] > lvl - 1e-9) for b in bars)
+    if not swept:
+        return f"claimed sweep of {lvl} never happened on raw M1 candles"
+    if lq.get("reclaimConfirmed"):
+        held = bool(bars) and (bars[-1][4] > lvl - 1e-9 if buy else bars[-1][4] < lvl + 1e-9)
+        if not held:
+            return f"claimed reclaim of {lvl} not held on last closed M1"
+    return None
+
+
+def inspect_worker(mod, rep, again, rec, snap, ev):
+    """Spot-check one worker's report -> defect string or None."""
+    if "AGENT_ERROR" in (rep.get("riskFlags") or ()) or "AGENT_ERROR" in (again.get("riskFlags") or ()):
+        return "worker crashed during evaluation"
+    if again != rep:
+        return "re-run gave a different answer"

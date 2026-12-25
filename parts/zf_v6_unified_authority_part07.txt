@@ -1,0 +1,150 @@
+            "blocking_reasons": blocking[:8],
+            "paper_only_assumptions": shared["paper_assumptions"],
+        }
+
+        state["gate_matrix"] = gates
+        state["blocking_reasons"] = blocking
+        state["last_trap_phase"] = trap_res["phase"]
+
+        if persist:
+            row["engine_status"] = eng_status
+            row["setup_valid"] = int(setup_valid)
+            row["confirmation_complete"] = int(confirmation_complete)
+            row["execution_valid"] = int(execution_valid)
+            row["zero_float_status"] = zf_st
+            row["objective_status"] = ilos_res["objective_status"]
+            row["last_tick_ms"] = tick.timestamp_ms if (tick and tick.timestamp_ms is not None and shared["feed_reliable"]) else row["last_tick_ms"]
+            row["last_tick_seq"] = tick.sequence if (tick and tick.sequence and shared["feed_reliable"]) else row["last_tick_seq"]
+            row["last_closed_bar_ms_json"] = json.dumps({tf: bs[-1].close_ms for tf, bs in shared["bars_by_tf"].items() if bs}, sort_keys=True)
+            # Task 23: bound the agent-report snapshot producer (the measured unbounded storage
+            # cause). The bookkeeping below lives in the EXISTING state_json - no schema change.
+            report_sig = agent_report_decision_signature(state, eng_status, setup_valid,
+                                                        confirmation_complete, execution_valid, zf_st)
+            if should_record_agent_report(state, report_sig, now_ms):
+                self.db.record_agent_reports(setup_id, setup_version, now_ms, POLICY_VERSION,
+                                             agent_res["reconciled"], now_ms)
+                state["agent_report_sig"] = report_sig
+                state["agent_report_ts_ms"] = now_ms
+                state["agent_report_count"] = int(state.get("agent_report_count") or 0) + 1
+            row["state_json"] = json.dumps(state, ensure_ascii=False, sort_keys=True)
+            row["updated_at_ms"] = now_ms
+            self.db.upsert_setup(row)
+
+        evidence = {
+            "policy_version": POLICY_VERSION,
+            "paper_only_assumptions": shared["paper_assumptions"],
+            "live_htf": shared["live_htf"],
+            "ilos": ilos_res,
+            "trap": trap_res,
+            "collection": col_res,
+            "ifvg": ifvg_res,
+            "pda": pda_res,
+            "model": model_res,
+            "model_filters": filt,
+            "risk": risk_res,
+            "invalidation": inv_res,
+            "inspector": inspector_res,
+            "advisory_score_diagnostic": agent_res["advisory_score"],
+            "total_modules_accounted": agent_res["total_modules_accounted"],
+        }
+
+        return UnifiedOutcome(
+            setup_id=setup_id,
+            setup_version=setup_version,
+            symbol=symbol,
+            side=side,
+            final_decision=decision,
+            engine_status=eng_status,
+            setup_valid=setup_valid,
+            confirmation_complete=confirmation_complete,
+            execution_valid=execution_valid,
+            zero_float_status=zf_st,
+            should_enqueue_outbox=should_enqueue,
+            should_emit_live=should_emit_live,
+            telegram_text=tg_text,
+            outbox_item=outbox_item,
+            gate_matrix=gates,
+            blocking_reasons=blocking,
+            inspector_result=inspector_res,
+            agent_summary={
+                "total_modules_accounted": agent_res["total_modules_accounted"],
+                "reconciled": agent_res["reconciled"],
+                "advisory_score": agent_res["advisory_score"],
+                "safety_blocks": agent_res["safety_blocks"],
+                "missing_required": agent_res["missing_required"],
+                "advisory_notes": agent_res["advisory_notes"],
+                "supervisor_stuck": agent_res["supervisor_stuck"],
+            },
+            technical_confirmation_ts_ms=eff_conf_ts,
+            first_eligible_event_ts_ms=first_eligible_ts,
+            alert_dispatch_ts_ms=state.get("alert_dispatch_ts_ms"),
+            paper_only_assumptions=shared["paper_assumptions"],
+            evidence=evidence,
+            trace_event=trace_event,
+        )
+
+    def _terminal(self, setup_id: str, setup_version: int, symbol: str, side: str,
+                  decision: str, status: str, reasons: list[str], state: dict) -> UnifiedOutcome:
+        return UnifiedOutcome(
+            setup_id=setup_id, setup_version=setup_version, symbol=symbol, side=side,
+            final_decision=decision, engine_status=status,
+            setup_valid=False, confirmation_complete=False, execution_valid=False,
+            zero_float_status="DENIED", should_enqueue_outbox=False, should_emit_live=False,
+            telegram_text=None, outbox_item=None, gate_matrix=state.get("gate_matrix", {}),
+            blocking_reasons=reasons, inspector_result={"approved": False, "defects": reasons, "checked": 0},
+            agent_summary={"total_modules_accounted": 33, "terminal": True},
+            technical_confirmation_ts_ms=state.get("technical_confirmation_ts_ms"),
+            first_eligible_event_ts_ms=state.get("first_eligible_event_ts_ms"),
+            alert_dispatch_ts_ms=state.get("alert_dispatch_ts_ms"),
+            paper_only_assumptions=[], evidence={}, trace_event={"decision": decision, "reasons": reasons},
+        )
+
+    def rearm_after_aborted_dispatch(self, setup_id: str, setup_version: int, reason: str, now_ms: int) -> dict:
+        """When a tentative outbox candidate is aborted before delivery:
+        - If the setup supports retracement re-arming (allow_retracement_rearm != False),
+          transition back to CONFIRMED_AWAITING_ENTRY (NEVER permanently consuming the setup!).
+        - If the setup is strictly immediate-entry-only, transition to explicit MISSED_ENTRY
+          (NEVER silently converting an immediate-entry model into a retracement setup!).
+        Always preserves original first_eligible_* audit fields.
+        """
+        row = self.db.get_setup(setup_id, setup_version)
+        if row is None or row["permanent_invalidation"] or row["engine_status"] in ("INVALIDATED", "CANCELLED", "EXPIRED"):
+            return {"action": "NOOP_TERMINAL"}
+        contract = json.loads(row["contract_json"])
+        state = json.loads(row["state_json"])
+        em = contract.get("execution_model", {})
+        allow_rearm = bool(em["allow_retracement_rearm"]) if "allow_retracement_rearm" in em else bool(em.get("retracement_required", False))
+        state.setdefault("aborted_dispatches", []).append({"ts_ms": now_ms, "reason": reason})
+        if allow_rearm:
+            row["engine_status"] = "CONFIRMED_AWAITING_ENTRY"
+            row["execution_valid"] = 0
+            state["alerted_dedup_key"] = None
+            action = "REARMED_CONFIRMED_AWAITING_ENTRY"
+        else:
+            row["engine_status"] = "MISSED_ENTRY"
+            row["execution_valid"] = 0
+            action = "MARKED_MISSED_ENTRY"
+            # Task 21: a genuine MISSED_ENTRY transition (aborted dispatch on a strictly
+            # immediate-entry model) notifies exactly once per setup+version, same as the
+            # ladder's missed-entry transition. Informational only - never blocks the rearm.
+            try:
+                ln.maybe_enqueue_lifecycle_notification(
+                    self.db, contract, ln.KIND_MISSED_ENTRY, now_ms,
+                    reason=f"MISSED_ENTRY: dispatch aborted before delivery ({reason}) (never chase)",
+                    mode=getattr(self.config, "mode", "paper"),
+                )
+            except Exception:
+                pass
+        row["state_json"] = json.dumps(state, ensure_ascii=False, sort_keys=True)
+        row["updated_at_ms"] = now_ms
+        self.db.upsert_setup(row)
+        return {"action": action, "reason": reason}
+
+    def status_summary(self, symbol: str | None = None) -> dict:
+        rows = self.db.list_setups(symbol=symbol)
+        items = []
+        for r in rows:
+            st = json.loads(r["state_json"])
+            items.append({
+                "setup_id": r["setup_id"],
+                "setup_version": r["setup_version"],

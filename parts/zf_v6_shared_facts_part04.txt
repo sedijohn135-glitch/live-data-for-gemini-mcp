@@ -1,0 +1,150 @@
+        "needs_reanalysis": False,
+        "reason": (
+            f"Scenario B transition VERIFIED (original {orig_obj['side']} @ {orig_obj['level']} -> "
+            f"scenario {scen_obj['side']} @ {scen_obj['level']})"
+            if opposite_thesis else
+            f"ILOS objective locked ({orig_obj['side']} @ {orig_obj['level']}); thesis {ilos['thesis_direction']} intact"
+        ),
+        "transition_audit": transition_audit,
+        "htf_ast": rel_res.to_dict(),
+        "thesis_inv_ast": thesis_inv_res.to_dict(),
+    }
+
+
+def build_shared_facts(
+    *,
+    contract: dict,
+    spec: SymbolSpec,
+    tick: Tick | None,
+    raw_bars_by_tf: dict[str, list[Bar]],
+    connected: bool,
+    now_ms: int,
+    mode: str,
+    paper_dev_profile: str = "",
+    last_tick_ms: int | None = None,
+    last_tick_seq: int | None = None,
+    max_tick_age_ms: int = 30_000,
+    max_candle_lag_ms: int = 180_000,
+    max_clock_skew_ms: int = 5_000,
+    queue_fault: str | None = None,
+    reconnect_uncertain: bool = False,
+    news_events: list[dict] | None = None,
+    spread_baseline: float | None = None,
+    partner_bars: dict[str, list[Bar]] | None = None,
+    external_facts: dict | None = None,
+) -> dict:
+    """Build ONE authoritative SharedMarketFacts dictionary for the entire pipeline."""
+    ident = contract["identity"]
+    side = ident["side"]
+    symbol = ident["symbol"]
+    eff_resolutions, paper_assumptions = _effective_resolutions(contract, mode, paper_dev_profile)
+    eff_contract = {**contract, "conflict_resolutions": eff_resolutions}
+
+    # Strictly strip forming bars BEFORE any structural/trap/collection/FVG/invalidation check
+    bars_by_tf = {tf: closed_only(bs, now_ms) for tf, bs in raw_bars_by_tf.items()}
+
+    # Feed integrity + chronology/overflow/reconnect checks
+    req_tfs = tuple(dict.fromkeys([
+        "M1", "M5",
+        contract["collection_requirements"]["sweep_timeframe"],
+        contract["collection_requirements"]["displacement_timeframe"],
+        *contract["original_levels"]["invalidation_timeframes"],
+    ]))
+    health: DataHealthReport = check_data_health(
+        symbol, connected, tick, raw_bars_by_tf, now_ms,
+        last_tick_ms=last_tick_ms,
+        last_tick_seq=last_tick_seq,
+        max_tick_age_ms=max_tick_age_ms,
+        max_candle_lag_ms=max_candle_lag_ms,
+        max_clock_skew_ms=max_clock_skew_ms,
+        required_tfs=req_tfs,
+        spec=spec,
+    )
+    extra_health_issues: list[str] = []
+    if queue_fault:
+        extra_health_issues.append(f"QUEUE_FAULT({queue_fault})")
+    if reconnect_uncertain:
+        extra_health_issues.append("RECONNECT_UNCERTAIN")
+    all_health_issues = tuple(dict.fromkeys((*health.issues, *extra_health_issues)))
+    feed_reliable = health.reliable and not extra_health_issues
+
+    # Session (DST-aware NY ET)
+    sess: SessionState = session_state(now_ms, symbol)
+
+    # Permanent invalidation vs zone degradation
+    inv_res = evaluate_invalidation_v2(eff_contract, bars_by_tf, ident["created_at_ms"], eff_resolutions)
+
+    # Live HTF context (D1/H4/H1/M15 from broker cache — missing HTF != ALIGNED!)
+    live_htf = compute_live_htf_context(bars_by_tf, side, spec.digits)
+
+    # Opposing FVG preliminary scan
+    approach_start = ident["created_at_ms"]
+    ifvg_pre = evaluate_opposing_fvg_gate(
+        setup_side=side, bars_by_tf=bars_by_tf, contract=eff_contract,
+        approach_start_ms=approach_start, approach_end_ms=None,
+    )
+
+    # Zone touch check (finalized bars >= created_at_ms)
+    z_lo = to_decimal(contract["original_levels"]["real_zone_low"])
+    z_hi = to_decimal(contract["original_levels"]["real_zone_high"])
+    m5_or_m1 = bars_by_tf.get("M5") or bars_by_tf.get("M1") or []
+    zone_touched = any(b.high >= z_lo and b.low <= z_hi for b in m5_or_m1 if b.close_ms >= ident["created_at_ms"])
+
+    # Trap preliminary scan (identifies Type 6 lures)
+    trap_pre = evaluate_trap_cycle(
+        eff_contract, bars_by_tf,
+        zone_touched=zone_touched,
+        type4_opposing_fvg_trap=ifvg_pre["type4_trap_detected"],
+        extra_facts=external_facts,
+    )
+    lure_bar_ids = set(trap_pre["lure_bar_ids"])
+
+    # Collection Gate (3/3 ordered sequence)
+    col_res = evaluate_collection(
+        eff_contract, bars_by_tf,
+        htf_aligned=live_htf["live_htf_aligned"],
+        lure_bar_ids=lure_bar_ids,
+        type4_trap_active=ifvg_pre["type4_trap_detected"],
+    )
+
+    # Opposing FVG / IFVG final check with winning MSS close
+    wb = col_res["structure_shift"].get("winning_break")
+    cand_mss_close = Decimal(wb["break_candle_close"]) if wb else None
+    ifvg_res = evaluate_opposing_fvg_gate(
+        setup_side=side, bars_by_tf=bars_by_tf, contract=eff_contract,
+        approach_start_ms=approach_start,
+        approach_end_ms=col_res["sweep"].get("sweep_ts_ms"),
+        candidate_mss_close=cand_mss_close,
+    )
+
+    # Final Trap Cycle
+    trap_res = evaluate_trap_cycle(
+        eff_contract, bars_by_tf,
+        zone_touched=zone_touched,
+        type4_opposing_fvg_trap=ifvg_res["type4_trap_detected"],
+        collection_sweep_confirmed=col_res["sweep"]["confirmed"],
+        collection_rejection_confirmed=col_res["sweep"]["confirmed"],
+        collection_displacement_confirmed=col_res["displacement"]["confirmed"],
+        collection_shift_confirmed=col_res["structure_shift"]["confirmed"],
+        extra_facts=external_facts,
+    )
+
+    # Proposed 9-component dynamic Trap Score (PROPOSED_UNAPPROVED_FOR_PROD — audited side by side)
+    sd_status = col_res["sweep"]["shadow_delta"]["status"]
+    kz_allowed = contract["final_gates"]["allowed_kill_zones"]
+    kz_ok = (not sess.is_ny_lunch and not sess.is_weekend_closed) if "ANY_NON_LUNCH" in kz_allowed else (
+        not sess.is_weekend_closed and any(k in sess.active_kill_zones for k in kz_allowed)
+    )
+    # Decoupled C10 Trap Score evidence (Phase 5B.10): wick penetration != close-back rejection != shadow delta!
+    # Missing closed bars means data_sufficient=False -> no_active_trap_disqualifier is NEVER scored 1!
+    sweep_info = col_res["sweep"]
+    data_sufficient = bool((bars_by_tf.get("M1") or []) and (bars_by_tf.get("M5") or []) and feed_reliable)
+    no_disq: bool | None = None if not data_sufficient else (
+        (not ifvg_res["type4_trap_detected"]) and (not trap_res["lure_bar_ids"] or col_res["structure_shift"]["confirmed"])
+    )
+    comp_ev = {
+        "liquidity_pool_defined": f"pools={contract['collection_requirements']['required_sweep_levels']}",
+        "trap_location_engaged": f"zone_touched={zone_touched}, phase={trap_res['phase']}",
+        "sweep_executed": f"wick_bar={sweep_info.get('wick_penetration_bar_id')}",
+        "rejection_close_back": f"rejection_bar={sweep_info.get('rejection_bar_id')}",
+        "shadow_delta_3x": str(sweep_info["shadow_delta"].get("detail")),

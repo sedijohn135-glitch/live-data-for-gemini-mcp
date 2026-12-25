@@ -1,0 +1,150 @@
+HYBRID = SimpleNamespace(  # the hybrid mode shares this process's cTrader connection, candle cache and core/
+    ready=lambda: ct.ready.is_set(), quote=quote, news=hybrid_news, env=env, state=state, save=save,
+    log_path=HYBRID_LOG, telegram=lambda text: telegram(text),
+    candles=lambda symbol, tf, count: history(symbol, tf, count, None, now_ms()),
+    snapshot=lambda symbol: sniper_json(symbol))
+CONFIRM = SimpleNamespace(  # the multi-agent confirmation reads the same read-only helpers; it has no order code
+    state=state, save=save, quote=quote, history=history, trend=v6_trend, news=hybrid_news,
+    telegram=lambda text: telegram(text), ready=lambda: ct.ready.is_set(), now=now_ms,
+    log_path=DATA / "confirmation.jsonl")
+
+
+async def history_csv(request):
+    """GET /raw/<secret>/history?symbol=XAUUSD&tf=M1&from=2025-01-01&to=2025-02-01 (UTC dates, at most 32 days):
+    closed Bid candles as CSV (open time in UTC ms), for the offline backtest. Read-only."""
+    q = request.query_params
+    try:
+        name, tf = account_symbol(q.get("symbol", "XAUUSD")), q.get("tf", "M1")
+        if tf not in PERIOD_MIN:
+            raise ValueError(f"tf must be one of {', '.join(PERIOD_MIN)}")
+        start, end = (int(datetime.fromisoformat(q[k]).replace(tzinfo=timezone.utc).timestamp() * 1000) for k in ("from", "to"))
+        if not 0 < end - start <= 32 * 86_400_000:
+            raise ValueError("from < to, at most 32 days apart")
+        rows = await ct.range_bars(name, tf, start, end)
+    except (KeyError, ValueError, CTraderError) as e:
+        return PlainTextResponse(f"error: {e}", status_code=400)
+    return PlainTextResponse("t,open,high,low,close,volume\n" + "".join(f"{t},{o},{h},{l},{c},{v}\n" for t, o, h, l, c, v in rows))
+
+
+async def spreads_json(request):
+    """GET /raw/<secret>/spreads: the live XAUUSD spread by MT5 hour (mean, samples), recorded every M5 close."""
+    return JSONResponse({h: {"mean": round(s / n, 3), "n": n} for h, (s, n) in sorted(state.get("spreads", {}).items(), key=lambda x: int(x[0]))})
+
+
+def build_app(secret):
+    """The HTTP app: the ILOS connector at /mcp/<secret>, the raw one at /raw/<secret>, and /health."""
+    apps = [server.streamable_http_app(streamable_http_path=f"/{prefix}/{secret}", stateless_http=True,
+                                       json_response=True, host="0.0.0.0") for server, prefix in ((mcp, "mcp"), (raw, "raw"))]
+
+    @asynccontextmanager
+    async def lifespan(_):
+        async with apps[0].router.lifespan_context(apps[0]), apps[1].router.lifespan_context(apps[1]):
+            yield
+
+    downloads = [Route(f"/raw/{secret}/history", history_csv), Route(f"/raw/{secret}/spreads", spreads_json)]
+    return Starlette(routes=downloads + [r for a in apps for r in a.routes], lifespan=lifespan)
+
+
+def _build_v6_telegram_diagnostics() -> dict:
+    """Owner-only read-only Telegram diagnostic callbacks.
+    NEVER exposes secrets, NEVER invents simulated metrics as real broker values,
+    and NEVER provides live activation commands.
+    """
+    def _diag_status() -> str:
+        db, eng = _get_zf()
+        db_info = db.readiness_info()
+        c_cfg = confirmation.settings()
+        live_chk = zf_check_live_readiness(eng.config, _zf_broker_specs())
+        s = eng.status_summary()
+        active_cnt = sum(1 for x in s["setups"] if x["engine_status"] in ("WATCHING", "CONFIRMED_AWAITING_ENTRY"))
+        return "\n".join([
+            "ZERO FLOAT v6.1 STATUS (read-only)",
+            f"Operating mode: {eng.config.operating_mode}",
+            f"ZF mode: {s['mode']} | live_enter_now: {s['live_enter_now_enabled']}",
+            f"Legacy confirmation: enabled={c_cfg.enabled} mode={c_cfg.mode} profile={c_cfg.profile} allow_legacy_v6={c_cfg.allow_legacy_v6}",
+            f"Policy: {s['policy_version']} | Contract: {s['contract_version']}",
+            f"DB: {db_info['path']} (source={eng.config.db_path_source}, journal={db_info['journal_mode']}, schema_v={db_info['schema_version']})",
+            f"Active v6.1 setups: {active_cnt} / total={len(s['setups'])}",
+            f"UNIFIED_LIVE ready: {live_chk['ready']}" + (f" | blockers: {'; '.join(live_chk['blockers'])}" if live_chk["blockers"] else ""),
+            "Trading: OFF (manual MT5 execution only; no order code).",
+        ])
+
+    def _diag_agents() -> str:
+        db, eng = _get_zf()
+        mat = zf_policy_matrix()
+        agents = mat.get("agents") or []
+        ps = _ZF_RUNTIME.get("post_signal")
+        lines = [f"AGENTS MATRIX ({len(agents)} modules accounted, policy={eng.config.operating_mode}):"]
+        for a in agents:
+            lines.append(f"• {a['key']}: {a['policy_status']} ({a['ownership']})")
+        if ps is not None:
+            lines.append("Post-signal invocations: " + json.dumps(ps.invocations, sort_keys=True))
+        return "\n".join(lines)
+
+    def _diag_models() -> str:
+        reg = zf_model_registry()
+        lines = [f"22-MODEL REGISTRY (SKILL.md §07.B, total={len(reg)}):"]
+        for m in reg:
+            lines.append(f"• #{m['model_id']} {m['name']}: {m['support_status']}")
+        return "\n".join(lines)
+
+    def _diag_watch() -> str:
+        db, eng = _get_zf()
+        rows = db.list_setups(active_only=True)
+        lines = [f"UNIFIED WATCHES (mode={eng.config.operating_mode}, active={len(rows)}):"]
+        if not rows:
+            lines.append("No active v6.1 contracts registered.")
+        for r in rows[:20]:
+            lines.append(f"• {r['setup_id']} v{r['setup_version']} · {r['symbol']} {r['side']} · {r['engine_status']} · zf={r['zero_float_status']}")
+        leg = v6.ensure_state(state)["watches"]
+        if leg:
+            lines.append("")
+            lines.append("Legacy watches:")
+            for sym, w in leg.items():
+                lines.append(v6.summary(sym, w))
+        return "\n".join(lines)
+
+    def _diag_why(symbol: str) -> str:
+        db, eng = _get_zf()
+        sym = symbol.upper()
+        rows = db.list_setups(symbol=sym)
+        if not rows:
+            leg_recs = [
+                r for r in ((state.get("confirm") or {}).get("records") or {}).values()
+                if str((r.get("setup") or {}).get("symbol", "")).upper() == sym
+            ]
+            if not leg_recs:
+                return f"WHY {sym}: no unified v6.1 setups or legacy confirmation records found."
+            lr = leg_recs[-1]
+            return f"WHY {sym}: no unified v6.1 setup. Legacy record {lr.get('id')} state={lr.get('state')} decision={lr.get('decision') or 'PENDING'}."
+        row = rows[-1]
+        st = json.loads(row.get("state_json") or "{}")
+        blocks = st.get("blocking_reasons") or []
+        lines = [
+            f"WHY {sym} · {row['setup_id']} v{row['setup_version']} ({row['side']})",
+            f"Status: {row['engine_status']} | zf={row['zero_float_status']} | perm_inv={bool(row['permanent_invalidation'])}",
+            f"Trap phase: {st.get('last_trap_phase') or 'n/a'}",
+            f"First conf TS: {st.get('technical_confirmation_available_at_ms') or 'n/a'} | First eligible px: {st.get('first_eligible_quote') or 'n/a'}",
+            f"Blocking reasons ({len(blocks)}): " + ("; ".join(blocks[:8]) if blocks else "none"),
+        ]
+        if row.get("invalidation_reason"):
+            lines.append(f"Invalidation reason: {row['invalidation_reason']}")
+        return "\n".join(lines)
+
+    def _diag_latency() -> str:
+        _get_zf()
+        lat: LatencyTracker = _ZF_RUNTIME["latency"]
+        q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+        summary = lat.summary()
+        return "\n".join([
+            "LATENCY METRICS (real runtime measurements only; null = no events observed yet):",
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            "Queue metrics: " + json.dumps(q.metrics(), ensure_ascii=False),
+        ])
+
+    def _diag_feed() -> str:
+        _get_zf()
+        q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+        lines = [
+            "FEED DIAGNOSTICS (real cTrader runtime state):",
+            f"Connected: {ct.ready.is_set()} | epoch={ct.connection_epoch} | "

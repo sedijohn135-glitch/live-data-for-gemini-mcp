@@ -1,0 +1,150 @@
+"""Server-controlled, versioned Unified Policy, Agent Ownership Matrix & Gate Mapping.
+
+Covers:
+- ALL 32 registered agents in confirmation/agents/__init__.py:ALL
+- Plus Supervisor (confirmation/agents/supervisor.py) = 33 modules total
+- ALL 32 original confirmation/agents/final.py GATE_KEYS
+- ALL 30 zf_v6/engine.py gates
+- Additional runtime safety gates (liveAcceptance, inspector, outbox, chronology, manual boundary)
+
+Gemini CANNOT override any server-controlled HARD_REQUIRED rule!
+Daily loss cooldown is preserved as a separate server-configurable risk-policy decision.
+"""
+from dataclasses import dataclass
+
+from . import POLICY_VERSION
+
+# Allowed policy statuses
+HARD_REQUIRED = "HARD_REQUIRED"
+MODEL_REQUIRED = "MODEL_REQUIRED"
+ADVISORY = "ADVISORY"
+NOT_APPLICABLE = "NOT_APPLICABLE"
+UNRESOLVED = "UNRESOLVED"
+
+# Allowed gate migration statuses
+RETAINED = "RETAINED"
+MERGED = "MERGED"
+MODEL_CONDITIONAL = "MODEL_CONDITIONAL"
+REPLACED = "REPLACED"
+REMOVED_WITH_JUSTIFICATION = "REMOVED_WITH_JUSTIFICATION"
+
+
+@dataclass(frozen=True)
+class AgentOwnership:
+    index: int
+    key: str
+    module: str
+    agent_name: str
+    stage: str               # INTAKE | LINE | OVERSIGHT | OUTPUT | POST_SIGNAL | SUPERVISOR
+    policy_status: str       # HARD_REQUIRED | MODEL_REQUIRED | ADVISORY | NOT_APPLICABLE | UNRESOLVED
+    ownership: str           # SHARED_FACT_CONSUMER | SAFETY_GATE | LIVE_CONTEXT | ADVISORY_CONTEXT | OVERSIGHT | POST_SIGNAL | REPLACED_BY_UNIFIED_FINAL
+    replaces_or_consumes: str
+    missing_data_behavior: str
+    can_block_enter_now: bool
+    critical_safety_override: bool
+
+
+# Complete 33-module inventory (32 in confirmation.agents.ALL + supervisor.py)
+AGENT_OWNERSHIP_MATRIX: tuple[AgentOwnership, ...] = (
+    AgentOwnership(1, "intake", "confirmation/agents/intake.py", "SetupIntakeAgent", "INTAKE",
+                   HARD_REQUIRED, "SAFETY_GATE", "Consumes v6.1 contract validation (rejects mixed flat+JSON, mismatched real_zone vs pda, deprecated 6.0 IDs).",
+                   "FAIL_CLOSED_REJECT", True, True),
+    AgentOwnership(2, "zoneTouch", "confirmation/agents/zone_touch.py", "ZoneTouchAgent", "LINE",
+                   HARD_REQUIRED, "SHARED_FACT_CONSUMER", "Consumes shared_facts zone touch + explicit invalidation_level (NEVER kills setup at outer zone edge while inside invalidation_level).",
+                   "WAIT_MISSING_BARS", True, False),
+    AgentOwnership(3, "metrics", "confirmation/agents/metrics.py", "MetricsAgent", "LINE",
+                   ADVISORY, "SHARED_FACT_CONSUMER", "Consumes closed Bid candle cache for diagnostic stats only (no artificial min-candle delay).",
+                   "ADVISORY_NO_DATA", False, False),
+    AgentOwnership(4, "priceAction", "confirmation/agents/price_action.py", "PriceActionAgent", "LINE",
+                   HARD_REQUIRED, "SHARED_FACT_CONSUMER", "Consumes canonical shared_facts displacement/FVG/IFVG/rejection (SELL comparison bug fixed + mirrored tests).",
+                   "WAIT_MISSING_BARS", True, False),
+    AgentOwnership(5, "marketStructure", "confirmation/agents/structure.py", "MarketStructureAgent", "LINE",
+                   HARD_REQUIRED, "SHARED_FACT_CONSUMER", "Consumes canonical non-repainting structure/MSS/BOS/CISD from shared_facts (single definition; respects C03/C06/C14).",
+                   "WAIT_MISSING_BARS", True, False),
+    AgentOwnership(6, "liquidity", "confirmation/agents/liquidity.py", "LiquidityAgent", "LINE",
+                   HARD_REQUIRED, "SHARED_FACT_CONSUMER", "Consumes canonical BSL/SSL sweep + Shadow Delta from shared_facts (SELL sweep bug fixed + mirrored tests).",
+                   "WAIT_MISSING_BARS", True, False),
+    AgentOwnership(7, "momentum", "confirmation/agents/momentum.py", "MomentumAgent", "LINE",
+                   MODEL_REQUIRED, "SHARED_FACT_CONSUMER", "Directional/pullback check when model requires; NO 3-5 bar lag, NO 0.5R bonus, NO generic chop block for valid retracement.",
+                   "MODEL_DEPENDENT_WAIT", False, False),
+    AgentOwnership(8, "riskReward", "confirmation/agents/risk.py", "RiskRewardAgent", "LINE",
+                   HARD_REQUIRED, "SHARED_FACT_CONSUMER", "Consumes exact Decimal BUY ASK / SELL BID SL, TP1-3, spread buffer, C01 dual-target RR from zf_v6/risk.py.",
+                   "FAIL_CLOSED_NO_QUOTE", True, True),
+    AgentOwnership(9, "invalidation", "confirmation/agents/invalidation.py", "InvalidationAgent", "LINE",
+                   HARD_REQUIRED, "SHARED_FACT_CONSUMER", "Consumes canonical explicit invalidation_level M5/M15 body-close operator (C04); distinguishes zone degradation vs permanent invalidation.",
+                   "WAIT_MISSING_BARS", True, True),
+    AgentOwnership(10, "session", "confirmation/agents/session.py", "SessionTimingAgent", "LINE",
+                   HARD_REQUIRED, "SHARED_FACT_CONSUMER", "Consumes DST-aware America/New_York Kill Zones, Silver Bullets, Macros, NY Lunch deadzone (C12).",
+                   "FAIL_CLOSED_UNKNOWN_TIME", True, True),
+    AgentOwnership(11, "news", "confirmation/agents/news.py", "NewsRiskAgent", "LINE",
+                   HARD_REQUIRED, "SAFETY_GATE", "High-impact USD news window (±30m) protection; missing/stale calendar is explicit UNAVAILABLE (never PASS).",
+                   "WAIT_NEWS_UNAVAILABLE", True, True),
+    AgentOwnership(12, "spread", "confirmation/agents/spread.py", "SpreadRiskAgent", "LINE",
+                   HARD_REQUIRED, "SAFETY_GATE", "Static max_spread + relative >=4x median anomaly check; missing baseline is BASELINE_PENDING (never proof spread is normal).",
+                   "WAIT_BASELINE_PENDING_OR_POLICY", True, True),
+    AgentOwnership(13, "feed", "confirmation/agents/feed.py", "FeedIntegrityAgent", "LINE",
+                   HARD_REQUIRED, "SAFETY_GATE", "Consumes EventMarketCache + OrderedEventQueue health (freshness, gaps, out-of-order, clock skew, overflow, reconnect uncertainty).",
+                   "FAIL_CLOSED_UNRELIABLE_FEED", True, True),
+    AgentOwnership(14, "patterns", "confirmation/agents/patterns.py", "CandlestickPatternAgent", "LINE",
+                   MODEL_REQUIRED, "ADVISORY_CONTEXT", "19 classic patterns are ADVISORY by default; STRONG_OPPOSITE_PATTERN retained as safety signal/context when model-relevant.",
+                   "ADVISORY_NO_DATA", False, True),
+    AgentOwnership(15, "htf", "confirmation/agents/htf.py", "HTFContextAgent", "LINE",
+                   MODEL_REQUIRED, "LIVE_CONTEXT", "Live D1/H4/H1 structure, PDH/PDL, FVG/OB & obstacle R from broker cache (missing HTF != ALIGNED!).",
+                   "WAIT_MISSING_HTF_WHEN_REQUIRED", False, True),
+    AgentOwnership(16, "ltf", "confirmation/agents/ltf.py", "LTFAlignmentAgent", "LINE",
+                   MODEL_REQUIRED, "SHARED_FACT_CONSUMER", "Model-relevant M1/M5 alignment without arbitrary extra closed M1 lag after confirmation.",
+                   "ADVISORY_IF_NOT_REQUIRED", False, False),
+    AgentOwnership(17, "volatility", "confirmation/agents/volatility.py", "VolatilityAgent", "LINE",
+                   ADVISORY, "LIVE_CONTEXT", "ADR/compression/expansion context; extreme-volatility safety flag preserved.",
+                   "ADVISORY_NO_DATA", False, True),
+    AgentOwnership(18, "intermarket", "confirmation/agents/intermarket.py", "IntermarketSMTAgent", "LINE",
+                   MODEL_REQUIRED, "ADVISORY_CONTEXT", "SMT twin divergence ADVISORY unless explicitly required by model/contract; never blocks when twin feed unused.",
+                   "ADVISORY_NO_DATA", False, False),
+    AgentOwnership(19, "manipulation", "confirmation/agents/manipulation.py", "ManipulationAgent", "LINE",
+                   HARD_REQUIRED, "SAFETY_GATE", "Critical stop-run/Type 4/Type 6 manipulation proof merged with zf_v6/trap.py observable proxy checks.",
+                   "WAIT_MISSING_BARS", True, True),
+    AgentOwnership(20, "falseConfirm", "confirmation/agents/false_confirm.py", "FalseConfirmationAgent", "LINE",
+                   HARD_REQUIRED, "SAFETY_GATE", "Devil's advocate major false-confirmation proof (erased push, opposite engulfing, close back inside) except valid model retracements.",
+                   "ADVISORY_IF_NO_PROOF", True, True),
+    AgentOwnership(21, "historian", "confirmation/agents/historian.py", "HistorianAgent", "LINE",
+                   ADVISORY, "ADVISORY_CONTEXT", "Analog base rate & NY hour stats are strictly ADVISORY; insufficient analogs NEVER block a valid setup.",
+                   "ADVISORY_NO_DATA", False, False),
+    AgentOwnership(22, "institution", "confirmation/agents/institution.py", "InstitutionalFootprintAgent", "LINE",
+                   MODEL_REQUIRED, "LIVE_CONTEXT", "Absorption/distribution/tick volume footprint context; required only when model/policy explicitly specifies.",
+                   "ADVISORY_IF_NOT_REQUIRED", False, False),
+    AgentOwnership(23, "magnets", "confirmation/agents/magnets.py", "MagnetsAgent", "LINE",
+                   MODEL_REQUIRED, "LIVE_CONTEXT", "Forward M5+ obstacle/return magnets context; hybrid resumption waits only when explicitly authorized.",
+                   "ADVISORY_IF_NOT_REQUIRED", False, False),
+    AgentOwnership(24, "qc", "confirmation/agents/quality.py", "QualityControllerAgent", "OVERSIGHT",
+                   HARD_REQUIRED, "SAFETY_GATE", "Audits agent contradictions, missing required inputs, unsupported claims, stale/corrupt snapshots.",
+                   "FAIL_CLOSED_POOR_QUALITY", True, True),
+    AgentOwnership(25, "consensus", "confirmation/agents/consensus.py", "ConsensusAgent", "OVERSIGHT",
+                   ADVISORY, "ADVISORY_CONTEXT", "Legacy weighted 0-100 score kept strictly diagnostic/advisory; score=100 CANNOT bypass any mandatory gate!",
+                   "ADVISORY_NO_DATA", False, False),
+    AgentOwnership(26, "final", "confirmation/agents/final.py", "FinalDecisionAgent", "OVERSIGHT",
+                   NOT_APPLICABLE, "REPLACED_BY_UNIFIED_FINAL", "Superseded for unified V6 by single zf_v6/unified_authority.py (preserved unchanged for V13/legacy).",
+                   "DELEGATED_TO_UNIFIED", False, False),
+    AgentOwnership(27, "inspector", "confirmation/agents/inspector.py", "FinalInspectorAgent", "OUTPUT",
+                   HARD_REQUIRED, "SAFETY_GATE", "Unified FinalInspector checks raw live Bid/Ask, Decimal SL/TP/RR, canonical model, fresh non-dup alert & Telegram fields.",
+                   "FAIL_CLOSED_PRODUCT_DEFECT", True, True),
+    AgentOwnership(28, "reporter", "confirmation/agents/reporter.py", "TelegramReporterAgent", "OUTPUT",
+                   HARD_REQUIRED, "POST_SIGNAL", "Unified concise §14 Telegram ticket formatter dispatched strictly via transactional zf_outbox.",
+                   "SUPPRESS_NO_SEND", False, False),
+    AgentOwnership(29, "manager", "confirmation/agents/manager.py", "TradeHealthManagerAgent", "POST_SIGNAL",
+                   NOT_APPLICABLE, "POST_SIGNAL", "Preserved for post-signal monitoring (clearly labeled USER_CONFIRMED_ENTRY vs HYPOTHETICAL_OUTCOME).",
+                   "NO_OP_PRE_SIGNAL", False, False),
+    AgentOwnership(30, "first30", "confirmation/agents/first30.py", "First30MinAgent", "POST_SIGNAL",
+                   NOT_APPLICABLE, "POST_SIGNAL", "Preserved for first-30m post-signal false-confirmation alert on hypothetical/confirmed entries.",
+                   "NO_OP_PRE_SIGNAL", False, False),
+    AgentOwnership(31, "hunter", "confirmation/agents/hunter.py", "StopHuntAgent", "POST_SIGNAL",
+                   NOT_APPLICABLE, "POST_SIGNAL", "Preserved post-SL/invalidation; derived -SH / -RT setups tagged ADVISORY_CANDIDATE (cannot auto-authorize real entry).",
+                   "NO_OP_PRE_SIGNAL", False, False),
+    AgentOwnership(32, "accountant", "confirmation/agents/accountant.py", "AccountantAgent", "POST_SIGNAL",
+                   NOT_APPLICABLE, "POST_SIGNAL", "Preserved with strict separation: SIGNAL_SENT / PAPER_POSITION / USER_CONFIRMED_ENTRY / ACTUAL_CONFIRMED_EXIT / HYPOTHETICAL_OUTCOME.",
+                   "NO_OP_PRE_SIGNAL", False, False),
+    AgentOwnership(33, "supervisor", "confirmation/agents/supervisor.py", "SupervisorAgent", "SUPERVISOR",
+                   HARD_REQUIRED, "OVERSIGHT", "Spot checks, stuck-line, agent probation, critical error/health veto, and post-mortem diagnostics.",
+                   "FAIL_CLOSED_CRITICAL_FAULT", True, True),
+)
+
+

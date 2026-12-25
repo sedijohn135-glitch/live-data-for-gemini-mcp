@@ -1,0 +1,71 @@
+    sc = (box.get("monthly") or {}).get(month) or new_score()
+    mk = (box.get("made") or {}).get(month) or {}
+    reg, tch, ent, oth = mk.get("registered", 0), mk.get("touched", 0), mk.get("enter", 0), mk.get("other", 0)
+    extra = (f", {tch} të prekura" if tch else "") + (f", {oth} vendime të tjera" if oth else "")
+    (won, lost), (missed, avoided) = sc["entered"], sc["skipped"]
+    lines = [f"📒 RAPORTI I MUAJIT {month}",
+             f"Prodhimi: {reg} setupe të regjistruara{extra}, {ent} alarme ENTER NOW të dërguara.",
+             f"ENTER NOW (rrugë e modeluar nga kuota e alarmit; jo mbushje e verifikuar): "
+             f"TP1 para SL-së {won}, SL-ja e para {lost}"
+             + (f", hit-rate i modeluar {round(100 * won / (won + lost))}%." if won + lost else "."),
+             f"Pa hyrje (rrugë çmimi hipotetike; jo trade/P&L real): TP1 {missed}, SL {avoided}; "
+             "nuk provon se hyrja ishte e vlefshme ose se WAIT ishte gabim.",
+             f"Rrugë alarmi të mbyllura: {sc['closed']}; R e modeluar {sc['r']:+.2f} (jo P&L real)."]
+    line = excursion_line(box)
+    if line:
+        lines.append(line)
+    if money_per_r:
+        gross = sc["r"] * money_per_r
+        lines.append(f"Vlerë orientuese e rrugës së modeluar (jo P&L real): {sc['r']:+.2f}R × {money_per_r:g} = {gross:+.2f}"
+                     + (f"; kostot e supozuara {costs:g}; diferenca orientuese {gross - costs:+.2f}." if costs else "."))
+    led = sorted(((k, r, w) for k, (r, w) in (box.get("ledger") or {}).items() if r + w >= 5),
+                 key=lambda x: -x[1] / (x[1] + x[2]))
+    best = led[:3]
+    for title, xs in (("Punëtorët më të saktë", best),
+                      ("Punëtorët më të dobët", [x for x in led[::-1][:3] if x not in best])):
+        if xs:
+            lines.append(f"{title} (gjithsej): " + ", ".join(f"{k} {r}/{r + w}" for k, r, w in xs) + ".")
+    files = supervisor.sheet(box, bench, now)
+    salaries = [f"{k} {f['right']}/{f['cases']} ×{f['weight']:g} {f['status']}"
+                + (f" ({f['warnings']} paralajmërime)" if f["warnings"] else "")
+                for k, f in sorted(files.items())
+                if f["cases"] >= 5 or f["warnings"] or f["status"] != "ACTIVE" or f["weight"] != 1]
+    if salaries:
+        lines.append("Fleta e stafit (rekordi, pesha, statusi): " + ", ".join(salaries) + ".")
+    gates = sorted(((k, w, lo) for k, (w, lo) in (box.get("gates") or {}).items() if w or lo),
+                   key=lambda x: (-x[1], -x[2]))[:5]
+    if gates:
+        lines.append("Portat që mbajtën jashtë më shumë fitues (gjithsej): "
+                     + ", ".join(f"{k} {w} fitues / {lo} humbës" for k, w, lo in gates) + ".")
+    props = sorted(k for k, n in (box.get("staffNotes") or {}).items()
+                   if isinstance(n, dict) and n.get("proposed") and k not in bench)
+    if props:
+        lines.append("Propozime për pronarin: shqyrto heqjen e " + ", ".join(props)
+                     + " (CONFIRMATION_BENCH në Railway).")
+    return "\n".join(lines)
+
+
+def month_end(box, now, cfg):
+    """At the Tirana month change the closed month's report is due, once. -> its text or None."""
+    month, last = month_key(now), box.get("bookMonth")
+    box["bookMonth"] = month
+    if last is None or last == month:
+        return None
+    return month_report(box, last, cfg.money_per_r, cfg.monthly_costs, cfg.bench, now)
+
+
+def run(ctx):
+    box, now = ctx["box"], ctx["now"]
+    day, month = day_key(now), month_key(now)
+    total = box.get("score") or new_score()
+    today = (box.get("daily") or {}).get(day) or new_score()
+    this_month = (box.get("monthly") or {}).get(month) or new_score()
+    won, lost = total["entered"]
+    wr = round(100 * won / (won + lost)) if won + lost else None
+    summary = (f"{day} ({month} Tiranë): ENTER NOW alert paths {won}/{won + lost}"
+               + (f" ({wr}% modeled)" if wr is not None else "")
+               + f", {total['r']:+.2f}R modeled from alert quotes (not broker P&L)")
+    got = excursion_stats(box)
+    return report(SPEC, "PASS", 100, 100, evidence_for=[summary], summary=summary, recommendation="NO_OPINION",
+                  day=day, month=month, today=today, thisMonth=this_month, total=total, winRatePct=wr,
+                  excursion=None if got is None else {"n": got[0], "mae": got[1], "maeP90": got[2], "mfe": got[3]})

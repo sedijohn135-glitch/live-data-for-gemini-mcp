@@ -1,0 +1,150 @@
+"""Phases 5, 11, 12, 14, 15: MULTISNIPER07 v6.0 Zero Float Live Execution Engine.
+
+Strictly read-only market observation + manual MT5 alert generation.
+Contains ZERO order/broker execution logic.
+"""
+import json
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+
+from . import CONTRACT_VERSION, STRATEGY_VERSION
+from .collection import evaluate_collection
+from .conditions import (
+    CONFLICT_UNRESOLVED,
+    FAIL,
+    NOT_APPLICABLE,
+    PASS,
+    PENDING,
+    UNKNOWN,
+    UNSUPPORTED,
+    evaluate_condition,
+)
+from .config import ZFConfig
+from .conflicts import resolve_conflict, unresolved_conflict_entries
+from .contract import is_legacy_contract, parse_and_validate_contract
+from .db import ZFDatabase
+from .decimal_utils import SymbolSpec, fmt_price, to_decimal
+from .fvg import evaluate_opposing_fvg_gate
+from .market_feed import (
+    Bar,
+    Tick,
+    check_data_health,
+    closed_only,
+    executable_quote,
+    format_ny_compact,
+    session_state,
+)
+from .models import compute_model_execution_zone
+from .pda import evaluate_pda
+from .risk import evaluate_risk_and_rr
+from .trap import evaluate_trap_cycle
+
+
+@dataclass
+class EvaluationOutcome:
+    setup_id: str
+    setup_version: int
+    symbol: str
+    side: str
+    engine_status: str          # WATCHING | CONFIRMED_AWAITING_ENTRY | EXECUTABLE_ALERTED | INVALIDATED | POST_CONFIRM_INVALIDATED | NEEDS_REANALYSIS | MISSED_ENTRY | EXPIRED | CANCELLED
+    setup_valid: bool
+    confirmation_complete: bool
+    execution_valid: bool
+    zero_float_status: str      # PASS | PENDING | DENIED | CONFLICT_UNRESOLVED | UNSUPPORTED
+    should_emit_signal: bool
+    telegram_text: str | None
+    signal_record: dict | None
+    gate_matrix: dict[str, dict]
+    blocking_reasons: list[str]
+    evidence: dict
+
+
+def _evaluate_invalidation(contract: dict, bars_by_tf: dict[str, list[Bar]], created_ms: int) -> dict:
+    """Phase 14: ADDITIONS 3 Rule 4 permanent invalidation via qualifying closed M5/M15 breach."""
+    lv = contract["original_levels"]
+    side = contract["identity"]["side"]
+    inv_level = to_decimal(lv["invalidation_level"])
+    inv_tfs = list(lv["invalidation_timeframes"])
+    inv_op = lv["invalidation_operator"]
+    resolutions = contract.get("conflict_resolutions")
+    c04 = resolve_conflict(resolutions, "C04_INVALIDATION_TIMEFRAME_OP")
+
+    if inv_op == "UNRESOLVED" and c04 is None:
+        return {
+            "status": CONFLICT_UNRESOLVED,
+            "invalidated": False,
+            "invalidation_ts_ms": None,
+            "reason": "C04_INVALIDATION_TIMEFRAME_OP unresolved: specify ANY_OF vs ALL_OF for M5/M15 invalidation",
+            "by_tf": {},
+        }
+
+    eff_op = inv_op
+    if eff_op == "UNRESOLVED":
+        eff_op = "ANY_OF" if c04 == "ANY_OF_LISTED_TFS" else (
+            "ALL_OF" if c04 == "ALL_OF_LISTED_TFS" else c04
+        )
+
+    check_tfs = inv_tfs
+    if eff_op == "M5_ONLY":
+        check_tfs = ["M5"]
+        eff_op = "ANY_OF"
+    elif eff_op == "M15_ONLY":
+        check_tfs = ["M15"]
+        eff_op = "ANY_OF"
+
+    breaches: dict[str, dict] = {}
+    for tf in check_tfs:
+        bars = bars_by_tf.get(tf) or []
+        for b in bars:
+            if b.close_ms < created_ms:
+                continue
+            breached = (b.close < inv_level) if side == "LONG" else (b.close > inv_level)
+            if breached:
+                breaches[tf] = {"bar_id": b.bar_id, "close": str(b.close), "close_ms": b.close_ms}
+                break
+
+    if eff_op == "ANY_OF":
+        hit = bool(breaches)
+        ts = min(v["close_ms"] for v in breaches.values()) if breaches else None
+    else:
+        hit = len(breaches) == len(check_tfs) and len(check_tfs) > 0
+        ts = max(v["close_ms"] for v in breaches.values()) if hit else None
+
+    if hit:
+        detail = ", ".join(f"{tf} closed {v['close']} ({v['bar_id']})" for tf, v in sorted(breaches.items()))
+        return {
+            "status": FAIL,
+            "invalidated": True,
+            "invalidation_ts_ms": ts,
+            "reason": f"ADDITIONS 3 Rule 4 breach beyond {inv_level}: {detail}",
+            "by_tf": breaches,
+        }
+    return {
+        "status": PASS,
+        "invalidated": False,
+        "invalidation_ts_ms": None,
+        "reason": f"no qualifying closed breach beyond {inv_level} ({eff_op} on {check_tfs})",
+        "by_tf": breaches,
+    }
+
+
+def _evaluate_ilos(contract: dict, bars_by_tf: dict[str, list[Bar]], extra_facts: dict | None = None) -> dict:
+    """Phase 5: ILOS Thesis, Locked Objective & HTF Alignment state."""
+    ilos = contract["ilos_context"]
+    ident = contract["identity"]
+    side = ident["side"]
+    prim = ilos["primary_liquidity_objective"]
+    prim_lvl = to_decimal(prim["level"])
+    prim_side = prim["side"]
+
+    # Check whether the locked primary liquidity objective has already been hit after setup creation
+    m1_or_m5 = bars_by_tf.get("M5") or bars_by_tf.get("M1") or []
+    obj_hit_ts: int | None = None
+    for b in m1_or_m5:
+        if b.close_ms < ident["created_at_ms"]:
+            continue
+        hit = (b.high >= prim_lvl) if prim_side == "BSL" else (b.low <= prim_lvl)
+        if hit:
+            obj_hit_ts = b.close_ms
+            break

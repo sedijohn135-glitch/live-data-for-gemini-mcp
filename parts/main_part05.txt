@@ -1,0 +1,150 @@
+                               "hours": PLAN_HOURS[zone_timeframe],
+                               "sl": stop_loss, "tps": tps, "created": e["created"], "journal": e["id"]}
+    save()
+    if confirmed:
+        return (f"Price {price} has already moved more than a third of the stop distance from the entry {entry}: no chase. "
+                "The bot waits for price to come back into the zone and confirm inside it, then sends HYR TANI.")
+    return (f"Plan saved: {side.upper()} {symbol}, zone {zone_low}-{zone_high}, SL {stop_loss}, TP {' / '.join(map(str, tps))}. "
+            "The user gets one Telegram message, HYR TANI, when price reaches the zone, confirms inside it and retraces "
+            "into the fair value gap.")
+
+
+@tool(annotations=WRITE)
+async def log_no_trade(
+    symbol: SYMBOL,
+    side: Annotated[Literal["sell", "buy", "none"], Field(description="Direction of the DOL ILOS expects; none = no direction")] = "none",
+    dol: Annotated[float, Field(ge=0, description="The DOL price; 0 = none")] = 0.0,
+) -> str:
+    """Only when the active skill says so (ILOS NO TRADE): log it for the user's weekly report. With a DOL, the bot
+    checks silently whether price reaches it within 24 h, a move ILOS stayed out of. Sends nothing."""
+    watching = side != "none" and dol > 0
+    journal_add("no_trade", symbol, side, dol=dol, dol_hit=None, status="watching" if watching else "done",
+                checked=(now_ms() // 60_000 + 1) * 60_000)
+    save()
+    return "NO TRADE logged for the weekly report."
+
+
+async def send_hyr(symbol, side, price, sl, tps, digits, why, limit=False):
+    num = lambda x: f"{x:.{digits}f}"  # noqa: E731
+    head = f"{side.upper()} LIMIT — {symbol}\nLimit" if limit else f"HYR TANI — {side.upper()} {symbol}\nÇmimi"
+    await telegram(f"🎯 {head}: {num(price)}\nSL: {num(sl)}\n"
+                   + " · ".join(f"TP{i}: {num(t)}" for i, t in enumerate(tps, 1)) + f"\n({why})")
+
+
+def last_swing_low(bars, before):
+    """The most recent three-candle swing low before index `before`: a low under the lows on both sides."""
+    for i in range(before - 1, 0, -1):
+        if bars[i][3] < bars[i - 1][3] and bars[i][3] < bars[i + 1][3]:
+            return bars[i][3]
+    return None
+
+
+def origins(bars):
+    """Supply origins, as (bottom, top, index of the candle that completed the gap): for each bearish fair value
+    gap, from its far edge (the low of the candle before the displacement) up to the swing high the leg started
+    from. That is where the sellers were, the drop-base-drop base or order block above the imbalance."""
+    out = []
+    for k in range(2, len(bars)):
+        if bars[k][2] < bars[k - 2][3]:
+            for i in range(k - 2, 0, -1):
+                if bars[i][2] > bars[i - 1][2] and bars[i][2] > bars[i + 1][2]:
+                    if bars[i][2] > bars[k - 2][3]:
+                        out.append((bars[k - 2][3], bars[i][2], k))
+                    break
+    return out
+
+
+def confluence(m5, m30, below):
+    """The nearest support under `below`, in closed (SELL-oriented) candles: the top of an M5 bullish fair value
+    gap, not yet filled, that holds an M30 resistance price has since closed above (resistance became support,
+    RBS). Price reacts there, so a TP sits there, before the move turns against the trade."""
+    rbs = [m30[i][2] for i in range(1, len(m30) - 1)
+           if m30[i - 1][2] < m30[i][2] > m30[i + 1][2] and any(b[4] > m30[i][2] for b in m30[i + 1:])]
+    tops = [m5[k][3] for k in range(2, len(m5))
+            if m5[k - 2][2] < m5[k][3] < below and not any(b[3] <= m5[k - 2][2] for b in m5[k + 1:])
+            and any(m5[k - 2][2] <= r <= m5[k][3] for r in rbs)]
+    return max(tops, default=None)
+
+
+async def check_setup(symbol, s, now):
+    """One look at a waiting ILOS plan -> None while it waits, else how it ended: 'entered' (HYR TANI sent), or
+    silently 'failed_sl', 'missed_tp1' or 'expired'. Written for a SELL; a BUY reads its candles upside down.
+    The user's entry: a big zone is refined to the fresh supply inside it, and the entry is a wick rejection there.
+    1. refined levels: the M5 supply origins (see origins) whose bottom lies in the zone and that price had not
+       touched since they formed, when ILOS made the plan; an M15/M5 zone is also its own level;
+    2. the entry: a closed trigger candle (M1; M5 for BTCUSD) reaches a level, a WICK_SHARE of its range is upper
+       wick, and it closes back inside the level, never above it before. HYR TANI goes out at the live price, with
+       the trade's own SL just beyond the wick; its targets, nearest first: the last swing low, the support where
+       an M5 bullish gap holds an M30 resistance turned support (see confluence), then the plan's targets;
+    3. the plan fails only when an M5 body closes beyond its stop loss: a wick beyond the zone is a sweep."""
+    sell, tf = s["side"] == "sell", TRIGGER_TF[symbol]
+    f, period, p5 = (1 if sell else -1), PERIOD_MIN[tf] * 60_000, PERIOD_MIN["M5"] * 60_000
+    created = s["created"]
+    if now - created > s.get("hours", 24) * 3_600_000:  # plans saved before "hours" existed were H1+ zones
+        return "expired"
+    m5 = await ct.bars(symbol, "M5", ORIGIN_BARS)
+    bars = await ct.bars(symbol, tf, (now - created) // period + 20)
+    if not sell:
+        m5, bars = ([(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in rows] for rows in (m5, bars))
+    low, high = sorted((f * s["zone_low"], f * s["zone_high"]))
+    sl, tp1 = f * s["sl"], f * s["tps"][0]
+    if any(b[0] >= created and b[0] + p5 <= now and b[4] >= sl for b in m5):
+        return "failed_sl"  # a body closed beyond the stop: the zone failed
+    if any(b[3] <= tp1 for b in bars if b[0] + period > created):
+        return "missed_tp1"  # TP1 came before the entry: the move went without us
+    before = [b for b in m5 if b[0] + p5 <= created]  # the structure there when ILOS made the plan
+    levels = [(bot, top, "M5") for bot, top, k in origins(before)
+              if low <= bot <= high and not any(b[2] >= bot for b in before[k + 1:])]
+    if s.get("zone_tf") in ("M15", "M5"):
+        levels.append((low, high, s["zone_tf"]))
+    mine = [x for x in range(len(bars)) if bars[x][0] >= created and bars[x][0] + period <= now]
+    if not mine:
+        return None
+    j = mine[-1]  # the newest closed candle
+    _, o, h, lo, c, _ = bars[j]
+    if not h - max(o, c) >= WICK_SHARE * (h - lo) > 0:
+        return None  # no rejection wick
+    level = next(((bot, top, src) for bot, top, src in levels
+                  if h >= bot and bot <= c <= top and not any(bars[x][4] > top for x in mine[:-1])), None)
+    if level is None:
+        return None  # the wick is not in a fresh level, or the candle closed outside it
+    digits, bid, ask = await quote(symbol)
+    price = bid if sell else ask
+    stop = h + ask - bid  # the Ask reaches it when the Bid passes the wick again
+    target = last_swing_low(bars, j)
+    if not price or target is None or not target < f * price < stop:
+        return None  # already through the wick or down at TP1: wait for the next rejection
+    m30 = await ct.bars(symbol, "M30", 200)  # ~4 days of resistances that became support
+    p30 = PERIOD_MIN["M30"] * 60_000
+    if not sell:
+        m30 = [(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in m30]
+    support = confluence([b for b in m5 if b[0] + p5 <= now], [b for b in m30 if b[0] + p30 <= now], f * price)
+    near = sorted({target, support} - {None}, reverse=True)
+    beyond = [f * x for x in s["tps"] if f * x < near[-1]]  # the plan's targets past those
+    s.update(entry=price, spread=ask - bid, entered=now, sl=round(f * stop, digits), plan_tps=s["tps"],
+             tps=[round(f * t, digits) for t in [*near, *beyond]], head=round(f * h, digits), head_t=bars[j][0])
+    num = lambda x: f"{f * x:.{digits}f}"  # noqa: E731
+    bot, top, src = level
+    edges = "–".join(sorted((num(bot), num(top)), key=float))
+    where = f"{'supply' if sell else 'demand'}-in e freskët {src} {edges}" if src == "M5" else f"zonën {src} {edges}"
+    await send_hyr(symbol, s["side"], price, s["sl"], s["tps"], digits, f"{tf}: wick {num(h)} në {where}")
+    return "entered"
+
+
+async def check_qm(symbol, q, now):
+    """After an entry at a refined level, its reaction can form a Quasimodo on the trigger timeframe: the shoulder
+    (the last swing high before the head, lower than it), the head (the entry's wick), then a close below the low
+    between them (MSS). Price tends to come back to the shoulder, and a QM touch needs no other confirmation: one
+    SELL LIMIT message at the shoulder's body top, SL just beyond the head. -> None while waiting, 'armed' once
+    sent (the journal follows the limit), 'void' when price takes the head or no MSS comes in QM_BARS candles."""
+    sell, tf = q["side"] == "sell", TRIGGER_TF[symbol]
+    f, period, p5, p30 = (1 if sell else -1), PERIOD_MIN[tf] * 60_000, 300_000, 1_800_000
+    if now - q["head_t"] > QM_BARS * period:
+        return "void"
+    bars = await ct.bars(symbol, tf, (now - q["head_t"]) // period + 40)
+    if not sell:
+        bars = [(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in bars]
+    head = f * q["head"]
+    i = next((x for x, b in enumerate(bars) if b[0] == q["head_t"]), None)
+    if i is None or i < 2:
+        return None

@@ -1,0 +1,150 @@
+    ET), or the one after when that is less than 6 hours away. Levels are Bid prices."""
+    name = await resolve_symbol(symbol)
+    book = state.setdefault("v11_alarms", {})
+    if not plans:
+        book.pop(name, None)
+        save()
+        return f"{name}: no plans watched (cleared)."
+    digits, bid, _ = await quote(name)
+    now = now_ms()
+    watched = []
+    for i, p in enumerate(plans, 1):
+        rr = check_plan(i, p, bid)
+        x = p.model_dump()
+        x.update(rr=rr, met=[], in_kill_zone=(not v11.no_hours(name)) if p.in_kill_zone is None
+                 else p.in_kill_zone)
+        watched.append(x)
+    until = alarms_end(now)
+    book[name] = {"plans": watched, "checked": now, "until": until, "digits": digits}
+    save()
+    tg = "on" if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") else \
+        "OFF: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID are not set on the server"
+    return "\n".join([f"{name}: {len(watched)} plan(s) watched until {v11.stamp(until)} ET, Telegram {tg}:"] +
+                     [f"- {describe(x, digits)}" for x in watched])
+
+
+@tool(on=raw, name="get_v11_data")
+async def raw_v11_data(symbol: RAW_SYMBOL) -> str:
+    """ICT Sniper Analysis V11 measured on the live IC Markets candles of a symbol: every level exact, ready for the
+    V11 output, so the analysis computes nothing. It decides nothing: the PDA, the model, TRADE / NO TRADE and entry /
+    SL / TP are the analysis' own. JSON: ET time, Kill Zones, macros, Time Distortion, the next model window; checks
+    D-I (gaps, ATH from the whole history, large range day); bias D1/H4/H1 and M15/M5 with BOS/MSS; structure_breaks
+    (the exact close that breaks structure next, per timeframe); premium/discount; OTE; PDA arrays per timeframe (body
+    FVGs with fill % and status, inversion FVGs, order blocks with CISD, breakers, mitigation, rejection and
+    suspension blocks, BPRs, ages, immediate rebalance); the latest bullish and bearish swing point per timeframe;
+    liquidity (PDH/PDL, PWH/PWL, Asian range with SDs, session highs/lows, BSL/SSL, EQH/EQL, what was taken today);
+    RTH opening range gaps; Judas swing; opening ranges; Silver Bullet; Lunch Macro; day profile; entry-model
+    signals; per direction: confirmations (M1-M4, S1-S7 measured, with their basis), model_criteria (what each SECTION
+    5 model still lacks) and missing (what is missing, with the exact level / time, ready for set_alarms);
+    high-impact USD news. Prices are Bid, closed candles only. Read-only."""
+    name = await resolve_symbol(symbol)
+    digits, bid, ask = await quote(name)
+    if not (bid and ask):
+        raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
+    now = now_ms()
+    closed = {}
+    for tf, count in (("M1", 1500), ("M5", 2200), ("M15", 600), ("H1", 1600)):
+        rows = await history(name, tf, count, bid, now)
+        closed[tf] = [b for b in rows if b[0] + PERIOD_MIN[tf] * 60_000 <= now]
+    if not all(closed.values()):
+        raise ValueError(f"No candles for {name} yet; try again in a minute")
+    try:
+        week = await week_fvg(name, now)
+    except Exception as e:  # an extra, like the ATH
+        log.warning("first presented FVG of the week, %s: %s", name, e)
+        week = None
+    out = v11.pack(name, closed["M1"], closed["M5"], closed["M15"], closed["H1"], bid, ask, now, digits,
+                   ath=await all_time_high(name, now), week_fvg=week, news=await news_et(now))
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+
+async def v6_trend(symbol, side, bid, now):
+    """The H4 trend on the trade's side: the last closed H4 close beyond the one 30 candles earlier (None: unknown).
+    cTrader serves candles up to H1 here, so H4 is built from H1 as on the MT5 charts."""
+    h1 = await history(symbol, "H1", (v6.TREND_BARS + 3) * 4 + 8, bid, now)
+    h4 = [x for x in aggregate(h1, "H4") if x[0] != bucket(now, "H4")]
+    if len(h4) <= v6.TREND_BARS:
+        return None
+    up = h4[-1][4] > h4[-1 - v6.TREND_BARS][4]
+    return up if side == "LONG" else not up
+
+
+async def v6_step(now):
+    await v6.step(state, now, quote, history, v6_trend, confirmation.muted(telegram), save)
+
+
+_ZF_RUNTIME = {
+    "db": None,
+    "engine": None,
+    "queue": None,
+    "cache": None,
+    "outbox": None,
+    "post_signal": None,
+    "latency": None,
+    "wakeup": None,
+    "dispatch_wakeup": None,
+    "last_cache_sync_ms": {},
+    "cache_sync_backoff_until_ms": {},
+    "init_error": None,
+    "config": None,
+}
+
+
+_CACHE_SYNC_BACKOFF_MS = 30_000
+
+
+def _zf_cache_sync_due(symbol: str, now: int) -> bool:
+    backoff = _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {})
+    return now >= backoff.get(symbol.upper(), 0)
+
+
+async def _zf_sync_symbol_cache(
+    symbol: str, now: int, bid: float | None = None
+) -> bool:
+    """Attempt one cache sync; suppress retries for 30s after any failure."""
+    sym = symbol.upper()
+    if not _zf_cache_sync_due(sym, now):
+        return False
+    try:
+        if bid is None:
+            _, bid, _ = await quote(sym)
+        if not bid:
+            return False
+        await _zf_warm_symbol_cache(sym, float(bid), now)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {})[sym] = (
+            now + _CACHE_SYNC_BACKOFF_MS
+        )
+        raise
+    cache_obj = _ZF_RUNTIME.get("cache")
+    if cache_obj is None or cache_obj.is_warmed(sym):
+        _ZF_RUNTIME.setdefault("cache_sync_backoff_until_ms", {}).pop(sym, None)
+    return True
+
+
+def _zf_cache_sync_plan(active_syms: set[str], now: int) -> list[str]:
+    """Sync stale active symbols and every symbol with unresolved queue evidence."""
+    q = _ZF_RUNTIME["queue"]
+    metrics = q.metrics()
+    candidates = set(active_syms)
+    for key in (
+        "overflow_symbols",
+        "out_of_order_symbols",
+        "reconnect_uncertain_symbols",
+    ):
+        candidates.update(metrics.get(key) or ())
+    planned = []
+    for sym in candidates:
+        if not _zf_cache_sync_due(sym, now):
+            continue
+        last_sync = _ZF_RUNTIME.setdefault("last_cache_sync_ms", {}).get(sym, 0)
+        if q.resync_required(sym) or (
+            sym in active_syms and now - last_sync >= 60_000
+        ):
+            planned.append(sym)
+    return sorted(planned)
+
+
+def _zf_broker_specs() -> dict[str, dict]:

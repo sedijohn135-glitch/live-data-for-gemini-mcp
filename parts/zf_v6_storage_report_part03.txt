@@ -1,0 +1,150 @@
+                       "print(backup_database('<db path>', '<backup path>'))\""),
+        },
+        {
+            "step": 2,
+            "action": "MEASURE (this report)",
+            "detail": "Confirm which object dominates before changing anything.",
+        },
+    ]
+    if ar.get("rows"):
+        steps.append({
+            "step": 3,
+            "action": "RETENTION on zf_agent_reports ONLY (dry-run first)",
+            "detail": (f"Keep the newest N snapshots per setup. Dry run: "
+                       f"prune_agent_reports(db_path, keep_last_per_setup=5, dry_run=True). "
+                       f"Nothing outside zf_agent_reports can be touched; setup/contract/audit/dedup "
+                       f"tables are refused."),
+            "measured_rows": ar.get("rows"),
+            "measured_mib": ar.get("estimated_mib"),
+        })
+    steps.append({
+        "step": 4,
+        "action": "CHECKPOINT the WAL (explicit, safe)",
+        "detail": "checkpoint_wal(db_path, mode='TRUNCATE') AFTER the backup, only if the WAL is large.",
+    })
+    steps.append({
+        "step": 5,
+        "action": "RECLAIM free pages (optional, after backup only)",
+        "detail": ("VACUUM returns freed pages to the filesystem; it needs temporary free space "
+                   "comparable to the database size, so only run it once space exists and only "
+                   "after the backup is verified."),
+    })
+    return {
+        "automatic": False,
+        "nothing_runs_automatically": True,
+        "never_delete": ["the database file", "the -wal/-shm files", "the Railway volume"],
+        "protected_tables": list(PROTECTED_TABLES),
+        "prunable_tables": list(PRUNABLE_TABLES),
+        "steps": steps,
+        "root_cause_fix": (
+            "The unbounded producer itself is fixed in code (bounded agent-report snapshots), so "
+            "growth stops without enlarging the volume and without deleting anything."
+        ),
+    }
+
+
+# ----------------------------------------------------------------------------------------
+# Explicitly-invoked recovery helpers. NEVER called automatically. Dry-run by default.
+# ----------------------------------------------------------------------------------------
+def backup_database(db_path: str | Path, dest_path: str | Path) -> dict[str, Any]:
+    """Consistent copy via the SQLite ONLINE BACKUP API. Safe on a live database; deletes nothing."""
+    src_path = Path(db_path)
+    dst_path = Path(dest_path)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if dst_path.exists():
+        raise ValueError(f"refusing to overwrite an existing backup file: {dst_path}")
+    started = int(time.time() * 1000)
+    src = _ro_connect(src_path)
+    dst = sqlite3.connect(str(dst_path))
+    try:
+        with dst:
+            src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return {
+        "source": str(src_path.absolute()),
+        "destination": str(dst_path.absolute()),
+        "backup_bytes": _file_size(dst_path),
+        "backup_mib": _mb(_file_size(dst_path)),
+        "duration_ms": int(time.time() * 1000) - started,
+        "deleted_anything": False,
+    }
+
+
+def checkpoint_wal(db_path: str | Path, mode: str = "PASSIVE") -> dict[str, Any]:
+    """Explicit WAL checkpoint. Modes: PASSIVE (default, safest), FULL, RESTART, TRUNCATE."""
+    mode_u = str(mode).strip().upper()
+    if mode_u not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+        raise ValueError(f"unsupported checkpoint mode: {mode!r}")
+    path = Path(db_path)
+    before = {s: _file_size(str(path) + s) for s in ("", "-wal", "-shm")}
+    conn = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+    try:
+        row = conn.execute(f"PRAGMA wal_checkpoint({mode_u});").fetchone()
+        result = {"busy": row[0], "log_frames": row[1], "checkpointed_frames": row[2]}
+    finally:
+        conn.close()
+    after = {s: _file_size(str(path) + s) for s in ("", "-wal", "-shm")}
+    return {
+        "mode": mode_u,
+        "result": result,
+        "before_bytes": before,
+        "after_bytes": after,
+        "note": "No rows were deleted; a checkpoint only moves committed WAL frames into the main database.",
+    }
+
+
+def prune_agent_reports(db_path: str | Path, *, keep_last_per_setup: int = 5,
+                        table: str = "zf_agent_reports", dry_run: bool = True) -> dict[str, Any]:
+    """Bounded retention for the write-only agent-report snapshots.
+
+    DRY RUN BY DEFAULT. Refuses every table except `zf_agent_reports`, so setup / contract /
+    audit / dedup state can never be touched. Never runs automatically.
+    """
+    if table not in PRUNABLE_TABLES:
+        raise ValueError(
+            f"refusing to prune {table!r}: only {PRUNABLE_TABLES} may ever be pruned; "
+            f"protected tables are {list(PROTECTED_TABLES)}"
+        )
+    if not isinstance(keep_last_per_setup, int) or keep_last_per_setup < 1:
+        raise ValueError("keep_last_per_setup must be an integer >= 1")
+    path = Path(db_path)
+    conn = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        total = conn.execute("SELECT count(*) FROM zf_agent_reports").fetchone()[0]
+        victims = conn.execute(
+            """
+            SELECT id FROM (
+                SELECT id, row_number() OVER (
+                    PARTITION BY setup_id, setup_version ORDER BY snapshot_ts_ms DESC, id DESC
+                ) AS rn FROM zf_agent_reports
+            ) WHERE rn > ?
+            """,
+            (keep_last_per_setup,),
+        ).fetchall()
+        victim_ids = [r["id"] for r in victims]
+        freed_estimate = 0
+        if victim_ids:
+            q = ",".join("?" for _ in victim_ids)
+            freed_estimate = conn.execute(
+                f"SELECT COALESCE(sum(length(reports_json)), 0) FROM zf_agent_reports WHERE id IN ({q})",
+                victim_ids).fetchone()[0]
+        deleted = 0
+        if not dry_run and victim_ids:
+            q = ",".join("?" for _ in victim_ids)
+            cur = conn.execute(f"DELETE FROM zf_agent_reports WHERE id IN ({q})", victim_ids)
+            deleted = cur.rowcount
+        after_total = conn.execute("SELECT count(*) FROM zf_agent_reports").fetchone()[0]
+        return {
+            "table": table,
+            "dry_run": bool(dry_run),
+            "keep_last_per_setup": keep_last_per_setup,
+            "rows_before": total,
+            "rows_matching_retention": len(victim_ids),
+            "rows_deleted": deleted,
+            "rows_after": after_total,
+            "estimated_reclaim_bytes": freed_estimate,
+            "estimated_reclaim_mib": _mb(freed_estimate),
+            "protected_tables_untouched": list(PROTECTED_TABLES),

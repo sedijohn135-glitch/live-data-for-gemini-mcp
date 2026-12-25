@@ -1,0 +1,150 @@
+            "trap_phase": trap_phase,
+            "trap_score": trap_score,
+            "required_trap_completion": req_trap_comp,
+            "required_liquidity_events": req_liq_events,
+        },
+        "collection_requirements": {
+            "required_sweep_levels": sweep_levels,
+            "sweep_side": sweep_side,
+            "sweep_sequence": sweep_seq,
+            "sweep_timeframe": sweep_tf,
+            "rejection_definition": rej_def,
+            "shadow_delta_requirement": sd_req,
+            "displacement_definition": disp_def,
+            "displacement_timeframe": disp_tf,
+            "displacement_candle_window": disp_win,
+            "structure_shift_definition": shift_def,
+            "mss_reference_rule": mss_ref_rule,
+            "mss_timeframes": mss_tfs,
+            "mss_timeframe_operator": mss_op,
+            "initial_collection_grade": init_col_grade,
+            "initial_collection_steps": init_col_steps,
+        },
+        "pda_context": {
+            "pda_type": pda_type,
+            "pda_low": pda_lo_s,
+            "pda_high": pda_hi_s,
+            "nested_subzone_authorized": nested_authorized,
+            "nested_subzone_reason": nested_reason,
+            "pda_rank": pda_rank,
+            "pda_anchor": pda_anchor,
+            "pda_validity_conditions": pda_validity,
+            "breaker_precedence_conditions": breaker_rules,
+            "opposing_fvg_rules": opp_fvg_rules,
+            "existing_opposing_fvgs": norm_existing_fvgs,
+            "dynamic_opposing_fvg_detection": dyn_opp_fvg,
+            "ifvg_confirmation_rules": ifvg_rules,
+        },
+        "execution_model": {
+            "primary_entry_model": prim_model,
+            "primary_entry_model_name": ENTRY_MODEL_REGISTRY[prim_model].name,
+            "confluence_models": confluence_models,
+            "model_parameters": model_params,
+            "execution_method": exec_method,
+            "entry_anchor_rule": entry_anchor_rule,
+            "entry_price_formula": entry_price_formula,
+            "post_confirmation_action": post_action,
+            "retracement_required": ret_req,
+            "retracement_definition": ret_def,
+            "dynamic_entry_refinement_allowed": dyn_refine,
+            "authorized_execution_boundaries": {
+                **auth_bounds,
+                "low": fmt_price(b_lo, spec.digits),
+                "high": fmt_price(b_hi, spec.digits),
+            },
+            "missed_entry_condition": missed_cond,
+        },
+        "final_gates": {
+            "allowed_kill_zones": allowed_kzs,
+            "macro_conditions": macro_cond,
+            "collection_grade_required": col_grade_req,
+            "conviction_required": conv_req,
+            "minimum_rr": str(min_rr) if min_rr is not None else None,
+            "minimum_rr_target": min_rr_target,
+            "dual_target_rr": norm_dual,
+            "maximum_spread": fmt_price(max_spread_val, spec.digits),
+            "re_evaluation_conditions": reeval_cond,
+            "mandatory_gates": mandatory_gates,
+            "forbidden_conditions": forbidden_cond,
+        },
+        "conflict_resolutions": dict(resolutions),
+    }
+
+
+def is_legacy_contract(contract: dict | None) -> bool:
+    """True when a watch lacks a validated v6.0 execution contract."""
+    if not isinstance(contract, dict):
+        return True
+    ident = contract.get("identity")
+    if not isinstance(ident, dict):
+        return True
+    return ident.get("contract_version") != CONTRACT_VERSION or ident.get("strategy_version") != STRATEGY_VERSION
+
+
+def legacy_marker(symbol: str, slot: str, side: str) -> dict:
+    return {
+        "contract_version": LEGACY_CONTRACT_VERSION,
+        "symbol": symbol.upper(),
+        "slot": slot,
+        "side": side.upper(),
+        "executable": False,
+        "reason": "Legacy watch scenario lacks structured v6.0 execution contract; cannot emit REAL CONFIRMATION — ENTER NOW.",
+    }
+
+
+def export_json_schema() -> dict:
+    """Canonical JSON Schema for `watch_v6(execution_json=...)`."""
+    price_schema = {"type": ["string", "number"], "description": "Broker tick-aligned price (string preferred for exact Decimal precision)"}
+    cond_ref = {"$ref": "#/$defs/condition"}
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://live-data-for-gemini-mcp/schemas/watch_v6_execution_contract.schema.json",
+        "title": "MULTISNIPER07 v6.0 Zero Float Execution Contract",
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(REQUIRED_SECTIONS),
+        "properties": {
+            "identity": {
+                "type": "object",
+                "required": ["setup_id", "setup_version", "strategy_version", "symbol", "side",
+                             "scenario_priority", "created_at", "valid_until"],
+                "properties": {
+                    "setup_id": {"type": "string", "minLength": 1, "maxLength": 120},
+                    "setup_version": {"type": "integer", "minimum": 1},
+                    "strategy_version": {"const": STRATEGY_VERSION},
+                    "contract_version": {"const": CONTRACT_VERSION},
+                    "symbol": {"type": "string"},
+                    "side": {"enum": ["LONG", "SHORT"]},
+                    "scenario_priority": {"type": "integer", "minimum": 1},
+                    "created_at": {"type": "string", "format": "date-time"},
+                    "valid_until": {"type": ["string", "null"], "format": "date-time"},
+                    "scenario_status": {"enum": ["WATCH", "NO_TRADE_CONDITIONAL", "ZERO_FLOAT"]},
+                    "original_conviction": {"enum": ["A", "B", "C"]},
+                    "failed_original_gates": {"type": "array", "items": {"type": "string"}},
+                    "display_label": {"type": "string", "description": "Display only; NEVER parsed as logic."},
+                },
+            },
+            "original_levels": {
+                "type": "object",
+                "required": ["real_zone_low", "real_zone_high", "projected_entry", "structural_sl", "tp1",
+                             "invalidation_level", "invalidation_timeframes", "invalidation_operator"],
+                "properties": {
+                    "real_zone_low": price_schema,
+                    "real_zone_high": price_schema,
+                    "projected_entry": price_schema,
+                    "structural_sl": price_schema,
+                    "tp1": price_schema,
+                    "tp2": {"oneOf": [price_schema, {"type": "null"}]},
+                    "tp3": {"oneOf": [price_schema, {"type": "null"}]},
+                    "invalidation_level": price_schema,
+                    "invalidation_timeframes": {"type": "array", "minItems": 1, "items": {"enum": list(VALID_TFS)}},
+                    "invalidation_operator": {"enum": list(INVAL_OPS)},
+                    "sl_recalc_rule": {"type": ["object", "null"]},
+                    "sl_override_reason": {"type": ["string", "null"]},
+                },
+            },
+            "ilos_context": {
+                "type": "object",
+                "required": ["primary_liquidity_objective", "current_dol", "objective_lock_status",
+                             "thesis_direction", "d1_bias", "h4_bias", "h1_bias",
+                             "relevant_htf_conditions", "thesis_invalidation_conditions"],

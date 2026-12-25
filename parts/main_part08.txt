@@ -1,0 +1,150 @@
+async def all_time_high(name, now):
+    got = ATH.get(name)
+    if got is None or now - got[0] > 6 * 3_600_000:
+        try:  # an extra: when it fails, CHECK H says so and the rest of V11 still comes out
+            if top := await ct.all_time_high(name):
+                ATH[name] = got = (now, top)
+        except Exception as e:
+            log.warning("all-time high of %s: %s", name, e)
+    return got and got[1]
+
+
+async def week_fvg(name, now):
+    """V11 3.8: the first body FVG on M1 from Monday 9:30 AM ET, valid all week (from Sunday's 18:00 ET open the
+    new week has none yet)."""
+    d = v11.session_day(now)
+    monday = v11.at_et(d - timedelta(days=d.weekday()), 570)
+    if now < monday + 3 * v11.MIN:
+        return None
+    if (name, monday) in WEEK_FVG:
+        return WEEK_FVG[(name, monday)]
+    rows = await ct.range_bars(name, "M1", monday, min(now, monday + 3_600_000))
+    g = v11.first_gap(rows)
+    found = g and {"side": "bull" if g[1] > 0 else "bear", "zone": [g[2], g[3]], "ce": (g[2] + g[3]) / 2,
+                   "t": v11.stamp(rows[g[0] - 1][0])}
+    if found or now >= monday + 3_600_000:
+        WEEK_FVG[(name, monday)] = found
+    return found
+
+
+async def news_et(now):
+    """High-impact USD events, 1 h ago to 12 h ahead, in ET (the ForexFactory calendar, read once an hour)."""
+    out = await news(now)
+    if out.get("news_status") != "ok":
+        return out
+    return [{"et": v11.stamp(t), "in_min": round((t - now) / v11.MIN), "title": title}
+            for t, title, _ in news_cache["events"] if -3_600_000 <= t - now <= 12 * 3_600_000]
+
+
+ALARM = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+
+
+def alarms_end(now):
+    """Plans last until the next daily close (17:10 ET); with less than 6 hours to it, until the one after, so an
+    evening analysis can wait for the next sessions."""
+    day = v11.session_day(now)
+    until = v11.at_et(day, 17 * 60 + 10)
+    while until - now < 6 * 3_600_000:
+        day += timedelta(days=1)
+        until = v11.at_et(day, 17 * 60 + 10)
+    return until
+
+
+class Condition(BaseModel):
+    when: Literal["price_above", "price_below", "close_above", "close_below"] = Field(
+        description="price_above / price_below: price trades beyond `level` (a wick is enough); close_above / "
+                    "close_below: a `timeframe` candle closes beyond `level`")
+    level: float = Field(gt=0, description="A Bid price, e.g. one get_v11_data lists under missing")
+    timeframe: Literal["M5", "M15", "H1", "H4", "D1"] | None = Field(None, description="For close_*: whose close")
+
+
+class Plan(BaseModel):
+    side: Literal["LONG", "SHORT"]
+    model: str = Field(max_length=60, description="The SECTION 5 model of the setup")
+    conditions: list[Condition] = Field(min_length=1, max_length=5, description=(
+        "EVERY condition still missing for a TRADE, in the order they must happen: when the last one happens, V11 "
+        "gives TRADE with this plan. Never a single partial condition."))
+    invalidation: Condition | None = Field(None, description="If this happens first, the plan is off")
+    entry: float = Field(gt=0)
+    sl: float = Field(gt=0)
+    tp1: float = Field(gt=0)
+    tp2: float | None = Field(None, gt=0)
+    tp3: float | None = Field(None, gt=0)
+    in_kill_zone: bool | None = Field(None, description=(
+        "The last condition counts only inside a trade Kill Zone with no Time Distortion. Default: no for XAUUSD "
+        "and crypto (no hour rule), yes for other symbols"))
+    note: str = Field("", max_length=200, description="Short, in the user's language: it goes in the Telegram message")
+
+
+def check_plan(i, p, bid):
+    """A plan as V11 would take it when it completes, or a ValueError saying what is wrong with it."""
+    s = 1 if p.side == "LONG" else -1
+    for c in p.conditions + ([p.invalidation] if p.invalidation else []):
+        if c.when.startswith("close_") and not c.timeframe:
+            raise ValueError(f"plan {i}: {c.when} {c.level} needs timeframe: M5, M15, H1, H4 or D1")
+    first = p.conditions[0]
+    if bid and (first.when == "price_above" and first.level <= bid or first.when == "price_below" and first.level >= bid):
+        raise ValueError(f"plan {i}: {first.when} {first.level} is already true at the Bid {bid}: "
+                         "list only what is still missing")
+    tps = [t for t in (p.tp1, p.tp2, p.tp3) if t]
+    if not ((p.entry - p.sl) * s > 0 and all((b - a) * s > 0 for a, b in zip([p.entry] + tps, tps))):
+        raise ValueError(f"plan {i}: a {p.side} needs SL {'<' if s > 0 else '>'} entry {'<' if s > 0 else '>'} "
+                         "TP1, then TP2, TP3 further")
+    rr = (p.tp1 - p.entry) / (p.entry - p.sl)
+    if rr < 2:
+        raise ValueError(f"plan {i}: RR 1:{rr:.2f} is below 1:2, so V11 would refuse it when it completes")
+    return rr
+
+
+def describe(p, digits):
+    """A watched plan in words, for the tool's answer."""
+    f = lambda v: f"{v:.{digits}f}"  # noqa: E731
+    conds = " → ".join(v11.what(c, digits) for c in p["conditions"])
+    inv = f"; off if {v11.what(p['invalidation'], digits)}" if p.get("invalidation") else ""
+    zone = " (the last one in a Kill Zone)" if p["in_kill_zone"] else " (any time)"
+    return (f"{p['side']} {p['model']}: {conds}{zone}{inv}; entry {f(p['entry'])}, SL {f(p['sl'])}, "
+            f"TP1 {f(p['tp1'])}, RR 1:{p['rr']:.1f}")
+
+
+async def v11_alarm_step(now):
+    """The watched plans (every 30 s from watch): each plan's conditions in order; a completed plan or one its
+    invalidation cancelled -> one Telegram message, and it is no longer watched."""
+    book = state.get("v11_alarms", {})
+    for name in list(book):
+        a = book.get(name)  # set_alarms may have replaced or cleared it while this step awaited
+        if a is None:
+            continue
+        if now >= a["until"] or not a.get("plans"):  # ended, emptied, or set by an older server
+            del book[name]
+            save()
+            continue
+        _, bid, _ = await quote(name)
+        m1 = await history(name, "M1", min(600, (now - a["checked"]) // 60_000 + 3), bid, now)
+        m5 = await history(name, "M5", min(300, (now - a["checked"]) // 300_000 + 3), bid, now)
+        before = sum(len(p.get("met", [])) for p in a["plans"])
+        texts, keep = [], []
+        for p in a["plans"]:
+            result = v11.advance(p, m1, m5, a["checked"], now)
+            if result == "done":
+                texts.append(v11.plan_text(name, p, bid, now, a["digits"]))
+            elif result == "cancelled":
+                texts.append(v11.cancel_text(name, p, now, a["digits"]))
+            else:
+                keep.append(p)
+        a["checked"], a["plans"] = now, keep
+        if texts or sum(len(p.get("met", [])) for p in keep) != before:
+            save()
+        for text in texts:
+            await telegram(text)
+
+
+@tool(annotations=ALARM, on=raw, name="set_alarms")
+async def raw_set_alarms(
+    symbol: RAW_SYMBOL,
+    plans: Annotated[list[Plan], Field(max_length=4, description="The complete plans of a NO TRADE; [] clears")],
+) -> str:
+    """Telegram alarms for the complete plans of a NO TRADE: a plan is the setup the analysis would take, with every
+    condition still missing for a TRADE in order, its invalidation, and entry / SL / TP (RR at least 1:2). The server
+    only watches: it sends one Telegram message when a whole plan has completed (each condition after the one
+    before, at any time for XAUUSD and crypto) or when its invalidation came first, never for a single
+    condition. Replaces the symbol's plans; [] clears them (after a TRADE). Plans end at the next daily close (17:10

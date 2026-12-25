@@ -1,0 +1,150 @@
+        pct_cap = exec_price * Decimal("0.012")
+        if risk < Decimal("50"):
+            sl_issues.append(f"BTCUSD SL distance ${risk:.2f} below ADDITIONS 3 Rule 5 min $50")
+            sl_ok = False
+        elif risk > pct_cap:
+            sl_issues.append(f"BTCUSD SL distance ${risk:.2f} exceeds ADDITIONS 3 Rule 5 1.2% ceiling (${pct_cap:.2f})")
+            sl_ok = False
+        elif risk > Decimal("150") and not sl_override_reason:
+            sl_issues.append(
+                f"BTCUSD SL distance ${risk:.2f} > $150 standard requires explicit sl_override_reason "
+                "(volatility/trap extreme + spread, within 0.5%-1.2%)"
+            )
+            sl_ok = False
+    elif symbol == "XAUUSD":
+        c13 = resolve_conflict(resolutions, "C13_XAUUSD_PIP_SIZE")
+        if c13 is None:
+            sl_issues.append("C13_XAUUSD_PIP_SIZE unresolved: confirm IC Markets gold pip size ($0.10 vs $1.00)")
+            sl_ok = False
+        else:
+            pip_size = spec.pip_size if c13 == "BROKER_PIP_POSITION" else (
+                Decimal("0.10") if c13 == "XAU_PIP_0_10" else Decimal("1.00")
+            )
+            sl_pips = risk / pip_size
+            if sl_pips < Decimal("10"):
+                sl_issues.append(f"XAUUSD SL {sl_pips:.1f} pips below ADDITIONS 3 min 10 pips")
+                sl_ok = False
+            elif sl_pips > Decimal("30"):
+                sl_issues.append(f"XAUUSD SL {sl_pips:.1f} pips exceeds ADDITIONS 3 expansion max 30 pips")
+                sl_ok = False
+            elif sl_pips > Decimal("20") and not sl_override_reason:
+                sl_issues.append(f"XAUUSD SL {sl_pips:.1f} pips > 20 pips requires explicit sl_override_reason")
+                sl_ok = False
+
+    # Check C01: UNROUNDED Decimal gate comparisons!
+    c01 = resolve_conflict(resolutions, "C01_MIN_RR")
+    min_rr_raw = fg.get("minimum_rr")
+    rr_target_key = fg.get("minimum_rr_target", "UNRESOLVED")
+    rr_target_map = {"TP1": rr_tp1, "TP2": rr_tp2, "TP3": rr_tp3, "DOL": rr_dol}
+    rr_measured = rr_target_map.get(rr_target_key)
+    dual_cfg = fg.get("dual_target_rr")
+    dual_eval = {
+        "tp1_rr_exact": str(rr_tp1),
+        "dol_rr_exact": str(rr_dol),
+        "tp1_rr": _fmt_rr_down(rr_tp1),
+        "dol_rr": _fmt_rr_down(rr_dol),
+        "tp1_min_2_ok": rr_tp1 >= Decimal("2.0"),
+        "dol_min_3_ok": rr_dol >= Decimal("3.0"),
+        "pure_07a_tp1_3_ok": rr_tp1 >= Decimal("3.0"),
+        "pure_07d_tp1_2_ok": rr_tp1 >= Decimal("2.0"),
+        "comparison_mode": AUTH_COMPARISON,
+        "display_rounding": DISPLAY_ROUNDING,
+    }
+
+    if c01 is None:
+        rr_status = "CONFLICT_UNRESOLVED"
+        rr_reason = "C01_MIN_RR unresolved: specify 1:3 vs 1:2 vs DUAL_TP1_2_DOL_3 and target (TP1/TP2/DOL)"
+    elif c01 == "DUAL_TP1_2_DOL_3":
+        tp1_min = Decimal(str((dual_cfg or {}).get("tp1_min_rr", "2.0")))
+        dol_min = Decimal(str((dual_cfg or {}).get("dol_min_rr", "3.0")))
+        ok_tp1 = rr_tp1 >= tp1_min      # STRICT UNROUNDED DECIMAL!
+        ok_dol = rr_dol >= dol_min      # STRICT UNROUNDED DECIMAL!
+        if ok_tp1 and ok_dol:
+            rr_status = "PASS"
+            rr_reason = (
+                f"dual-target RR PASS (unrounded): TP1={_fmt_rr_down(rr_tp1)}>={tp1_min} "
+                f"AND MainDOL({fmt_price(dol, spec.digits)})={_fmt_rr_down(rr_dol)}>={dol_min}"
+            )
+        else:
+            rr_status = "FAIL"
+            rr_reason = (
+                f"dual-target RR FAIL (unrounded): TP1={_fmt_rr_down(rr_tp1)} (min {tp1_min}), "
+                f"MainDOL({fmt_price(dol, spec.digits)})={_fmt_rr_down(rr_dol)} (min {dol_min})"
+            )
+        rr_measured = rr_tp1
+        rr_target_key = "TP1+DOL"
+    elif min_rr_raw is None or rr_target_key == "UNRESOLVED":
+        rr_status = "CONFLICT_UNRESOLVED"
+        rr_reason = "C01_MIN_RR unresolved: specify minimum_rr and minimum_rr_target (TP1/TP2/DOL)"
+    elif rr_measured is None:
+        rr_status = "FAIL"
+        rr_reason = f"minimum_rr_target={rr_target_key} is missing on this setup"
+    else:
+        min_rr = Decimal(str(min_rr_raw))
+        if rr_measured >= min_rr:
+            rr_status = "PASS"
+            rr_reason = f"live RR on {rr_target_key} = {_fmt_rr_down(rr_measured)} >= {min_rr} (unrounded)"
+        else:
+            rr_status = "FAIL"
+            rr_reason = f"live RR on {rr_target_key} = {_fmt_rr_down(rr_measured)} < {min_rr} (unrounded; never distort SL/TP)"
+
+    if cross_field_issues:
+        overall = "FAIL"
+        reason = "; ".join(cross_field_issues)
+    elif not spread_ok:
+        overall = "FAIL"
+        reason = f"spread {fmt_price(spread, spec.digits)} exceeds maximum_spread {fmt_price(max_spread, spec.digits)}"
+    elif any("unresolved" in i for i in sl_issues) or rr_status == "CONFLICT_UNRESOLVED":
+        overall = "CONFLICT_UNRESOLVED"
+        reason = "; ".join([i for i in sl_issues if "unresolved" in i] + ([rr_reason] if rr_status == "CONFLICT_UNRESOLVED" else []))
+    elif not sl_ok:
+        overall = "FAIL"
+        reason = "; ".join(sl_issues)
+    elif rr_status != "PASS":
+        overall = "FAIL"
+        reason = rr_reason
+    else:
+        overall = "PASS"
+        reason = f"{rr_reason}; spread {fmt_price(spread, spec.digits)} OK; SL protected"
+
+    return {
+        "status": overall,
+        "executable_price": fmt_price(exec_price, spec.digits),
+        "selected_entry_price": fmt_price(exec_price, spec.digits),
+        "quote_side": quote_side,
+        "bid": fmt_price(tick.bid, spec.digits),
+        "ask": fmt_price(tick.ask, spec.digits),
+        "spread": fmt_price(spread, spec.digits),
+        "spread_ok": spread_ok,
+        "projected_entry_used": False,
+        "sl": fmt_price(sl, spec.digits),
+        "structural_sl": fmt_price(sl, spec.digits),
+        "sl_ok": sl_ok,
+        "sl_issues": sl_issues,
+        "risk_distance": fmt_price(risk, spec.digits),
+        "tp1": fmt_price(tp1, spec.digits),
+        "tp2": fmt_price(tp2, spec.digits) if tp2 is not None else None,
+        "tp3": fmt_price(tp3, spec.digits) if tp3 is not None else None,
+        "main_dol": fmt_price(dol, spec.digits),
+        "original_primary_objective": fmt_price(to_decimal(orig_obj["level"]), spec.digits),
+        "reward_distances": {
+            "tp1": fmt_price(rew_tp1, spec.digits),
+            "tp2": fmt_price(rew_tp2, spec.digits) if rew_tp2 is not None else None,
+            "tp3": fmt_price(rew_tp3, spec.digits) if rew_tp3 is not None else None,
+            "main_dol": fmt_price(rew_dol, spec.digits),
+        },
+        "gross_rr_per_target": {
+            "tp1": str(rr_tp1),
+            "tp2": str(rr_tp2) if rr_tp2 is not None else None,
+            "tp3": str(rr_tp3) if rr_tp3 is not None else None,
+            "main_dol": str(rr_dol),
+        },
+        "estimated_net_rr_per_target": est_net,
+        "cost_assumptions": cost_status,
+        "commission_model": "SUPPLIED" if has_comm else "UNKNOWN_NOT_INVENTED",
+        "slippage_assumption": "SUPPLIED" if has_slip else "UNKNOWN_NOT_INVENTED",
+        "spread_handling": "EMBEDDED_IN_EXECUTABLE_QUOTE_SIDE_NO_DOUBLE_COUNT",
+        "rounding_policy": {"authorization": AUTH_COMPARISON, "display": DISPLAY_ROUNDING},
+        "cross_field_issues": cross_field_issues,
+        "live_rr_tp1": _fmt_rr_down(rr_tp1),
+        "live_rr_tp2": _fmt_rr_down(rr_tp2),

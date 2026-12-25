@@ -1,0 +1,150 @@
+    h4_ok = live_htf.get("h4_aligned")
+    h1_ok = live_htf.get("h1_aligned")
+    if live_htf["htf_available"]:
+        htf_aligned = live_htf["live_htf_aligned"]
+    else:
+        htf_aligned = False
+
+    opposite_thesis = ilos["thesis_direction"] != side
+    htf_facts = {
+        "d1_aligned": {"value": d1_ok, "timestamp_ms": ident["created_at_ms"]},
+        "h4_aligned": {"value": h4_ok, "timestamp_ms": ident["created_at_ms"]},
+        "h1_aligned": {"value": h1_ok, "timestamp_ms": ident["created_at_ms"]},
+        # Contract-facing availability is TRI-STATE: True when HTF data is available,
+        # None (UNKNOWN) when unavailable. Unavailable must never satisfy equals:true OR
+        # equals:false as affirmative evidence (conditions._eval_fact maps None -> UNKNOWN
+        # before any comparator). The RAW boolean live_htf["htf_available"] stays intact
+        # for the agent_bridge hard safety block (HTF_BARS_UNAVAILABLE) which must keep
+        # fail-closing confirmation/execution/ENTER NOW while data is missing.
+        "htf_available": {"value": True if live_htf["htf_available"] else None,
+                          "timestamp_ms": ident["created_at_ms"]},
+        "thesis_matches_side": {"value": not opposite_thesis, "timestamp_ms": ident["created_at_ms"]},
+        "original_objective_hit": {"value": orig_obj_hit_ts is not None, "timestamp_ms": orig_obj_hit_ts},
+        "objective_hit": {"value": scen_obj_hit_ts is not None, "timestamp_ms": scen_obj_hit_ts},
+        "objective_collected": {"value": (req_col_hit_ts is not None) if obj_col_req else (orig_obj_hit_ts is not None),
+                                "timestamp_ms": req_col_hit_ts or orig_obj_hit_ts},
+        "objective_locked": {"value": ilos["objective_lock_status"] == "LOCKED", "timestamp_ms": ident["created_at_ms"]},
+    }
+    if extra_facts:
+        htf_facts.update(extra_facts)
+
+    rel_res = evaluate_condition(ilos["relevant_htf_conditions"], htf_facts)
+    thesis_inv_res = evaluate_condition(ilos["thesis_invalidation_conditions"], htf_facts)
+
+    # Check if Scenario B opposite-to-original-objective has an authorized transition
+    transition_audit = {
+        "opposite_to_original_thesis": opposite_thesis,
+        "original_primary_objective": orig_obj,
+        "scenario_objective": scen_obj,
+        "objective_collection_required": obj_col_req,
+        "objective_collected": bool(htf_facts["objective_collected"]["value"]),
+        "objective_collected_ts_ms": req_col_hit_ts or orig_obj_hit_ts,
+        "transition_authorized": not opposite_thesis,
+        "transition_status": "NOT_NEEDED" if not opposite_thesis else "UNVERIFIED",
+        "transition_detail": "",
+    }
+
+    if scen_obj_hit_ts is not None:
+        return {
+            "status": FAIL,
+            "objective_status": "HIT_NEEDS_NEW_ANALYSIS",
+            "htf_aligned": htf_aligned,
+            "needs_reanalysis": True,
+            "reason": f"Scenario objective {scen_obj['side']} @ {scen_obj['level']} already hit; NEEDS_NEW_ANALYSIS",
+            "transition_audit": transition_audit,
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
+
+    # Same-direction scenario: if original locked objective already hit, require reanalysis
+    if not opposite_thesis and orig_obj_hit_ts is not None:
+        return {
+            "status": FAIL,
+            "objective_status": "HIT_NEEDS_NEW_ANALYSIS",
+            "htf_aligned": htf_aligned,
+            "needs_reanalysis": True,
+            "reason": f"Locked primary liquidity objective {orig_obj['side']} @ {orig_obj['level']} already hit; NEEDS_NEW_ANALYSIS",
+            "transition_audit": transition_audit,
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
+
+    if thesis_inv_res.is_pass():
+        return {
+            "status": FAIL,
+            "objective_status": "THESIS_INVALIDATED",
+            "htf_aligned": htf_aligned,
+            "needs_reanalysis": True,
+            "reason": f"ILOS thesis invalidation condition met: {thesis_inv_res.detail}",
+            "transition_audit": transition_audit,
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
+
+    if opposite_thesis:
+        # Must have BOTH explicit collection requirement (if set) AND pre-authorized transition AST
+        if transition_ast is None:
+            transition_audit["transition_status"] = "DENIED_SILENT_FLIP_FORBIDDEN"
+            transition_audit["transition_detail"] = "No pre-authorized objective_transition_conditions defined"
+            return {
+                "status": FAIL,
+                "objective_status": "NEEDS_NEW_ANALYSIS",
+                "htf_aligned": False,
+                "needs_reanalysis": True,
+                "reason": (
+                    f"ILOS thesis_direction={ilos['thesis_direction']} opposes {side} and no "
+                    "pre-authorized objective_transition_conditions exist (cannot silently flip objective)"
+                ),
+                "transition_audit": transition_audit,
+                "htf_ast": rel_res.to_dict(),
+                "thesis_inv_ast": thesis_inv_res.to_dict(),
+            }
+        if obj_col_req is not None and req_col_hit_ts is None:
+            transition_audit["transition_status"] = "WAITING_OBJECTIVE_COLLECTION"
+            transition_audit["transition_detail"] = (
+                f"Awaiting {obj_col_req['side']} @ {obj_col_req['level']} collection before transition"
+            )
+            return {
+                "status": PENDING,
+                "objective_status": "LOCKED_AWAITING_COLLECTION",
+                "htf_aligned": False,
+                "needs_reanalysis": False,
+                "reason": transition_audit["transition_detail"],
+                "transition_audit": transition_audit,
+                "htf_ast": rel_res.to_dict(),
+                "thesis_inv_ast": thesis_inv_res.to_dict(),
+            }
+        tr_res = evaluate_condition(transition_ast, htf_facts)
+        if not tr_res.is_pass():
+            transition_audit["transition_status"] = f"TRANSITION_{tr_res.status}"
+            transition_audit["transition_detail"] = tr_res.detail
+            return {
+                "status": PENDING if tr_res.status == PENDING else FAIL,
+                "objective_status": "TRANSITION_PENDING" if tr_res.status == PENDING else "NEEDS_NEW_ANALYSIS",
+                "htf_aligned": htf_aligned,
+                "needs_reanalysis": tr_res.status == FAIL,
+                "reason": f"Objective transition {tr_res.status}: {tr_res.detail}",
+                "transition_audit": transition_audit,
+                "htf_ast": rel_res.to_dict(),
+                "thesis_inv_ast": thesis_inv_res.to_dict(),
+            }
+        transition_audit["transition_authorized"] = True
+        transition_audit["transition_status"] = "TRANSITION_VERIFIED"
+        transition_audit["transition_detail"] = tr_res.detail
+
+    if not rel_res.is_pass():
+        return {
+            "status": rel_res.status,
+            "objective_status": "LOCKED",
+            "htf_aligned": htf_aligned,
+            "needs_reanalysis": rel_res.status == FAIL,
+            "reason": f"ILOS relevant HTF condition {rel_res.status}: {rel_res.detail}",
+            "transition_audit": transition_audit,
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
+
+    return {
+        "status": PASS,
+        "objective_status": "TRANSITIONED_VERIFIED" if opposite_thesis else ilos["objective_lock_status"],
+        "htf_aligned": htf_aligned,

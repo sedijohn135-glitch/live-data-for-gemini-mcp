@@ -1,0 +1,150 @@
+            decision, eng_status, zf_st = "WAIT", "WATCHING", CONFLICT_UNRESOLVED
+        elif any(g["status"] == UNSUPPORTED for g in gates.values() if g["hard"]):
+            decision, eng_status, zf_st = "WAIT", "WATCHING", UNSUPPORTED
+        elif enter_now:
+            decision, eng_status, zf_st = "ENTER NOW", "EXECUTABLE_ALERTED", PASS
+        elif confirmation_complete:
+            decision, eng_status, zf_st = "WAIT", "CONFIRMED_AWAITING_ENTRY", PENDING
+        else:
+            decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
+
+        outbox_item: dict | None = None
+        should_enqueue = False
+        should_emit_live = False
+        if enter_now and tick is not None and tg_text is not None:
+            vr = model_res["valid_entry_range"]
+            outbox_state = "PENDING" if (self.config.mode == "live" and self.config.live_enter_now_enabled) else "SUPPRESSED_PAPER"
+            # Track first-eligible audit details immutably across the lifecycle
+            if state.get("first_eligible_event_id") is None:
+                state["first_eligible_event_id"] = shared["event_id"]
+                state["first_eligible_quote"] = risk_res["executable_price"]
+                state["first_eligible_timestamp"] = first_eligible_ts or now_ms
+            if state.get("technical_confirmation_event_id") is None and confirmation_complete:
+                state["technical_confirmation_event_id"] = shared["event_id"]
+                state["technical_confirmation_available_at_ms"] = eff_conf_ts or now_ms
+            outbox_item = {
+                "outbox_id": f"OBX:{dedup_key}",
+                "dedup_key": dedup_key,
+                "setup_id": setup_id,
+                "setup_version": setup_version,
+                "symbol": symbol,
+                "side": side,
+                "mode": self.config.mode,
+                "state": outbox_state,
+                "attempts": 0,
+                "telegram_text": tg_text,
+                "valid_entry_low": vr["low"],
+                "valid_entry_high": vr["high"],
+                "candidate_exec_price": risk_res["executable_price"],
+                "quote_side": risk_res["quote_side"],
+                "confirmation_ts_ms": eff_conf_ts or now_ms,
+                "first_eligible_event_ts_ms": state.get("first_eligible_timestamp") or first_eligible_ts or now_ms,
+                "dispatch_ts_ms": None,
+                "last_error": None,
+                "created_at_ms": now_ms,
+                "updated_at_ms": now_ms,
+            }
+            if persist:
+                enq = self.db.enqueue_outbox(outbox_item)
+                should_enqueue = enq
+                should_emit_live = bool(enq and outbox_state == "PENDING")
+                if enq:
+                    state["first_eligible_event_ts_ms"] = first_eligible_ts
+                    state["alerted_dedup_key"] = dedup_key
+                    # Also insert into zf_signals ledger for full backward compatibility
+                    self.db.insert_signal({
+                        "dedup_key": dedup_key, "setup_id": setup_id, "setup_version": setup_version,
+                        "execution_event_key": exec_event_key, "symbol": symbol, "side": side,
+                        "mode": self.config.mode, "executable_price": risk_res["executable_price"],
+                        "quote_side": risk_res["quote_side"], "sl": risk_res["sl"], "tp1": risk_res["tp1"],
+                        "tp2": risk_res.get("tp2"), "tp3": risk_res.get("tp3"),
+                        "live_rr": risk_res["live_rr_target"] or risk_res["live_rr_tp1"],
+                        "spread": risk_res["spread"], "primary_model_id": model_res["model_id"],
+                        "primary_model_name": model_res["model_name"],
+                        "execution_method": model_res["execution_method"],
+                        "trigger_summary": exec_event_key, "collection_grade": col_res["grade"],
+                        "conviction": live_conviction, "confirmation_ts_ms": eff_conf_ts or now_ms,
+                        "signal_ts_ms": now_ms, "telegram_text": tg_text, "delivered_at_ms": None,
+                        "evidence_json": json.dumps({
+                            "paper_only_assumptions": shared["paper_assumptions"],
+                            "valid_entry_range": vr, "quote_ts_ms": shared["quote_ts_ms"],
+                            "event_id": shared["event_id"], "snapshot_id": shared["snapshot_id"],
+                            "first_eligible_event_id": state.get("first_eligible_event_id"),
+                            "first_eligible_quote": state.get("first_eligible_quote"),
+                            "first_eligible_timestamp": state.get("first_eligible_timestamp"),
+                        }, default=str),
+                        "shadow_legacy_comparison_json": None, "created_at_ms": now_ms,
+                    })
+            else:
+                should_enqueue = True
+                should_emit_live = (outbox_state == "PENDING")
+
+        # Unified-owned lifecycle notifications (Task 21): at most ONE per evaluation from the
+        # genuinely observed transition, with the required coalescing priority
+        # (ENTER NOW > MISSED ENTRY > INVALIDATED/EXPIRED > TECHNICALLY CONFIRMED > ZONE TOUCHED).
+        # ENTER NOW is never a notification here (the ticket + outbox item is that event; in
+        # UNIFIED_SHADOW/paper it stays suppressed and is NOT replaced by a legacy ENTER NOW).
+        # Informational only: never sets setup_valid/confirmation_complete/execution_valid and
+        # never creates entry/dispatch evidence.
+        zone_touched_now = bool(shared["zone_touched"])
+        tech_conf_now_set = state.get("technical_confirmation_ts_ms") is not None
+        notif_kind = ln.select_lifecycle_notification(
+            enter_now=enter_now,
+            eng_status=eng_status,
+            prev_engine_status=prev_engine_status,
+            confirmation_complete=confirmation_complete,
+            tech_conf_now_set=tech_conf_now_set,
+            zone_touched_now=zone_touched_now,
+            prev_zone_obs=prev_zone_obs,
+            new_contract=new_contract,
+        )
+        if persist:
+            # Persist the zone-touch observation marker so a genuine False -> True interaction
+            # is observed (and never backfilled for old setups that were already in the zone).
+            state["zone_touch_last_observed"] = zone_touched_now
+            if notif_kind is not None:
+                try:
+                    blocker = None
+                    if notif_kind == ln.KIND_TECHNICALLY_CONFIRMED and blocking:
+                        blocker = blocking[0][:200]
+                    notif_reason = None
+                    if notif_kind == ln.KIND_MISSED_ENTRY:
+                        notif_reason = model_res.get("reason")
+                    elif notif_kind == ln.KIND_INVALIDATED:
+                        notif_reason = inv_res.get("reason") or row.get("invalidation_reason")
+                    elif notif_kind == ln.KIND_NEEDS_REANALYSIS:
+                        notif_reason = row.get("needs_reanalysis_reason")
+                    ln.maybe_enqueue_lifecycle_notification(
+                        self.db, contract, notif_kind, now_ms,
+                        reason=notif_reason, blocker=blocker,
+                        event_identity=(state.get("technical_confirmation_ts_ms")
+                                        if notif_kind == ln.KIND_TECHNICALLY_CONFIRMED else None),
+                        confirmation_ts_ms=state.get("technical_confirmation_ts_ms"),
+                        mode=self.config.mode,
+                    )
+                except Exception:
+                    pass  # informational notification; never breaks evaluation/gates
+
+        trace_event = {
+            "ts_ms": now_ms,
+            "processing_ts_ms": shared["processing_ts_ms"],
+            "event_id": shared["event_id"],
+            "snapshot_id": shared["snapshot_id"],
+            "quote_ts_ms": shared["quote_ts_ms"],
+            "bid": str(tick.bid) if tick else None,
+            "ask": str(tick.ask) if tick else None,
+            "quote_validity": tick.quote_validity if tick else "MISSING",
+            "decision": decision,
+            "engine_status": eng_status,
+            "setup_valid": setup_valid,
+            "confirmation_complete": confirmation_complete,
+            "execution_valid": execution_valid,
+            "trap_phase": trap_res["phase"],
+            "collection_grade": col_res["grade"],
+            "collection_steps": col_res["steps_met"],
+            "conviction": live_conviction,
+            "technical_confirmation_event_id": state.get("technical_confirmation_event_id"),
+            "technical_confirmation_available_at_ms": state.get("technical_confirmation_available_at_ms"),
+            "first_eligible_event_id": state.get("first_eligible_event_id"),
+            "first_eligible_quote": state.get("first_eligible_quote"),
+            "first_eligible_timestamp": state.get("first_eligible_timestamp"),

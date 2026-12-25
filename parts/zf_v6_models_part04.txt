@@ -1,0 +1,150 @@
+    ident = contract["identity"]
+    lv = contract["original_levels"]
+    digits = int(contract.get("symbol_spec", {}).get("digits", 2))
+    side = ident["side"]
+    model_id = em["primary_entry_model"]
+    spec = ENTRY_MODEL_REGISTRY[model_id]
+    method = em["execution_method"]
+    params = em["model_parameters"]
+    missed_cfg = em["missed_entry_condition"]
+
+    base = {
+        "model_id": model_id,
+        "model_name": spec.name,
+        "support_status": spec.support_status,
+        "execution_method": method,
+        "execution_timing": spec.execution_timing,
+        "execution_anchor": None,
+        "model_trigger_verified": False,
+        "model_trigger_ts_ms": None,
+        "target_zone": None,
+        "valid_entry_range": None,
+        "deep_ote_zone": None,
+        "cisd_break": None,
+        "breaker_info": None,
+        "missed_entry": False,
+        "execution_price_valid": False,
+    }
+
+    if spec.support_status == "FILTER_ONLY":
+        return {
+            **base,
+            "status": "UNSUPPORTED",
+            "reason": f"Model #{model_id} ({spec.name}) is FILTER_ONLY, never a standalone entry trigger: {spec.notes}",
+        }
+    if spec.support_status != "IMPLEMENTED":
+        return {
+            **base,
+            "status": "UNSUPPORTED",
+            "reason": f"Model #{model_id} ({spec.name}) is {spec.support_status} (fail-closed): {spec.notes}",
+        }
+
+    auth_lo = to_decimal(em["authorized_execution_boundaries"]["low"])
+    auth_hi = to_decimal(em["authorized_execution_boundaries"]["high"])
+    tp1 = to_decimal(lv["tp1"])
+    missed_beyond = to_decimal(missed_cfg["max_chase_price"]) if missed_cfg.get("max_chase_price") is not None else None
+
+    # Check missed-entry / anti-chase guards FIRST
+    ran_past_tp1 = (executable_price >= tp1) if side == "LONG" else (executable_price <= tp1)
+    ran_past_chase = (
+        (executable_price > missed_beyond) if side == "LONG" else (executable_price < missed_beyond)
+    ) if missed_beyond is not None else False
+    if ran_past_tp1 or ran_past_chase:
+        return {
+            **base,
+            "status": "FAIL",
+            "missed_entry": True,
+            "reason": (
+                f"MISSED_ENTRY: price {fmt_price(executable_price, digits)} ran beyond "
+                f"{'TP1' if ran_past_tp1 else 'max_chase_price'} (never chase)"
+            ),
+        }
+
+    # --- Per-model dedicated trigger & execution anchor calculation ---
+    sweep_info = collection_result.get("sweep") or {}
+    disp_info = collection_result.get("displacement") or {}
+    shift_info = collection_result.get("structure_shift") or {}
+    sweep_ts = sweep_info.get("sweep_ts_ms")
+    shift_ok = bool(shift_info.get("confirmed", False))
+    disp_ok = bool(disp_info.get("confirmed", False))
+    sweep_ok = bool(sweep_info.get("confirmed", False))
+    fvg_created = disp_info.get("fvg_created")
+    model_tf = str(params.get("timeframe") or contract["collection_requirements"]["displacement_timeframe"])
+    tf_bars = bars_by_tf.get(model_tf) or bars_by_tf.get("M5") or bars_by_tf.get("M1") or []
+
+    target_lo: Decimal | None = None
+    target_hi: Decimal | None = None
+    trigger_verified = False
+    trigger_ts_ms: int | None = None
+    anchor_desc = spec.execution_anchor
+    is_retracement_model = spec.execution_timing == "RETRACEMENT" or bool(em["retracement_required"])
+
+    if model_id == 1:  # ICT 2022: NY KZ 07:00-09:00 + Sweep -> Displacement + BOS/MSS -> BODY FVG -> retracement
+        if not (sweep_ok and disp_ok and shift_ok and fvg_created):
+            missing = [n for n, ok in (("sweep", sweep_ok), ("displacement", disp_ok), ("BOS/MSS", shift_ok), ("post-sweep FVG", bool(fvg_created))) if not ok]
+            return {**base, "status": "PENDING", "reason": f"Model #1 ICT 2022 awaiting {', '.join(missing)}"}
+        # User Decision 2: Master-skill BODY FVG enforcement (contract WICK must NOT silently override!)
+        fvg_mode_used = fvg_created.get("boundary_mode") or disp_info.get("effective_fvg_boundary_mode")
+        if fvg_mode_used != "BODY":
+            return {
+                **base, "status": "FAIL",
+                "reason": f"Model #1 ICT 2022 mandates BODY FVG boundaries (got {fvg_mode_used!r}; contract WICK cannot override)",
+            }
+        # Strict NY 07:00-09:00 window (SKILL §07.B #1)! Note: 09:12/09:14 NY is OUTSIDE 07:00-09:00!
+        trig_ts_cand = max(t for t in (shift_info.get("timestamp_ms"), disp_info.get("displacement_ts_ms")) if t is not None)
+        allow_ext = bool(params.get("paper_allow_extended_ny_am", False))
+        if not allow_ext:
+            ch, cm = _ny_hm(int(trig_ts_cand))
+            in_win = (7 <= ch < 9) or (ch == 9 and cm == 0)
+            if not in_win:
+                return {
+                    **base, "status": "FAIL",
+                    "reason": f"Model #1 ICT 2022 requires NY 07:00-09:00 window (confirmation at {ch:02d}:{cm:02d} NY is outside window)",
+                }
+            if quote_ts_ms is not None:
+                qh, qm = _ny_hm(int(quote_ts_ms))
+                if not ((7 <= qh < 9) or (qh == 9 and qm == 0)):
+                    return {
+                        **base, "status": "FAIL",
+                        "reason": f"Model #1 ICT 2022 execution quote at {qh:02d}:{qm:02d} NY is outside NY 07:00-09:00 window",
+                    }
+        fg_lo, fg_hi = to_decimal(fvg_created["lower"]), to_decimal(fvg_created["upper"])
+        if method == "FVG_CE_ENTRY" or params.get("entry_level") == "CE":
+            ce = midpoint(fg_lo, fg_hi)
+            tol = to_decimal(params.get("ce_tolerance", "0"))
+            target_lo, target_hi = ce - tol, ce + tol
+            anchor_desc = f"FVG BODY CE {fmt_price(ce, digits)}"
+        else:
+            target_lo, target_hi = fg_lo, fg_hi
+            anchor_desc = f"FVG BODY [{fmt_price(fg_lo, digits)}, {fmt_price(fg_hi, digits)}]"
+        trigger_verified = True
+        trigger_ts_ms = trig_ts_cand
+
+    elif model_id == 4:  # Turtle Soup: old H/L breach + close back inside + rapid departure (IMMEDIATE)
+        if not (sweep_ok and disp_ok and shift_ok):
+            missing = [n for n, ok in (("old H/L sweep+close-back", sweep_ok), ("rapid departure displacement", disp_ok), ("shift", shift_ok)) if not ok]
+            return {**base, "status": "PENDING", "reason": f"Model #4 Turtle Soup awaiting {', '.join(missing)}"}
+        target_lo, target_hi = auth_lo, auth_hi
+        anchor_desc = f"Turtle Soup immediate close @ sweep={sweep_info.get('sweep_level')}"
+        trigger_verified = True
+        trigger_ts_ms = max(t for t in (sweep_ts, disp_info.get("displacement_ts_ms"), shift_info.get("timestamp_ms")) if t is not None)
+        is_retracement_model = bool(em["retracement_required"])  # False by default -> immediate!
+
+    elif model_id == 5:  # Turtle Soup Deferred + Rejection: breach -> departure -> retest -> wick inside, body outside
+        if not sweep_ok:
+            return {**base, "status": "PENDING", "reason": "Model #5 awaiting stop-hunt breach before retest"}
+        pda_lo = to_decimal(contract["pda_context"]["pda_low"])
+        pda_hi = to_decimal(contract["pda_context"]["pda_high"])
+        departed = False
+        rej_bar = None
+        for b in tf_bars:
+            if b.close_ms <= sweep_ts:
+                continue
+            if not departed:
+                # Require genuine departure bar closing strictly outside/away from PDA first!
+                if (side == "SHORT" and b.close < pda_lo) or (side == "LONG" and b.close > pda_hi):
+                    departed = True
+                continue
+            if side == "SHORT":
+                wick_in = b.high >= pda_lo and b.low <= pda_hi
+                body_out = max(b.open, b.close) <= pda_lo

@@ -1,0 +1,8 @@
+        "live_rr_tp3": _fmt_rr_down(rr_tp3),
+        "live_rr_dol": _fmt_rr_down(rr_dol),
+        "dual_target_comparison": dual_eval,
+        "live_rr_target": _fmt_rr_down(rr_measured),
+        "live_rr_target_label": rr_target_key,
+        "live_rr_formatted": f"1:{_fmt_rr_down(rr_measured if rr_measured is not None else rr_tp1)}",
+        "reason": reason,
+    }

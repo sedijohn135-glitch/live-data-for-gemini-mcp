@@ -1,0 +1,131 @@
+            f"model #{primary_entry_model} is not BODY-mandated: the contract must state "
+            "fvg_boundary_mode explicitly ('WICK' or 'BODY', conflict C07)"
+        )
+    return requested
+
+
+def standard_displacement_definition(
+    symbol: str,
+    *,
+    primary_entry_model: int,
+    fvg_boundary_mode: str | None = None,
+    spec: SymbolSpec | None = None,
+) -> dict:
+    """The complete `collection_requirements.displacement_definition` object to copy unchanged.
+
+    Returns a plain dict of explicit values (no hidden defaults, no server-side injection).
+    """
+    return {
+        "atr_period": STANDARD_ATR_PERIOD,
+        "min_atr_multiple": STANDARD_MIN_ATR_MULTIPLE,
+        "min_body_ratio": STANDARD_MIN_BODY_RATIO,
+        "require_fvg": True,
+        "min_fvg_size": verified_min_fvg_size(symbol, spec),
+        "fvg_boundary_mode": standard_fvg_boundary_mode(primary_entry_model, fvg_boundary_mode),
+    }
+
+
+def verify_supported_feed_ticks() -> dict:
+    """Evidence that "0.01" is the correct verified minimum tick for the supported feed.
+
+    Recomputes each supported symbol's minimum tick through this repository's OWN symbol-spec
+    code path (no network, no hardcoded assertion of the answer) and reports the comparison.
+    """
+    evidence: dict[str, dict] = {}
+    for sym, declared in VERIFIED_MIN_TICK_BY_SYMBOL.items():
+        spec = default_symbol_spec(sym, 2)  # supported feed: broker digits = 2
+        digits_derived = Decimal("1").scaleb(-spec.digits)
+        from_digits = SymbolSpec.from_digits(sym, spec.digits, tick_size=None).tick_size
+        derived = to_decimal(spec.tick_size)
+        evidence[sym] = {
+            "declared_verified_min_tick": declared,
+            "broker_digits": spec.digits,
+            "default_symbol_spec_tick_size": str(derived),
+            "tick_from_broker_digits": str(digits_derived),
+            "tick_from_from_digits": str(to_decimal(from_digits)),
+            "matches": bool(derived == Decimal(declared)
+                            and digits_derived == Decimal(declared)
+                            and to_decimal(from_digits) == Decimal(declared)),
+        }
+    return {
+        "profile_id": STANDARD_DISPLACEMENT_PROFILE_ID,
+        "supported_feed": "XAUUSD/BTCUSD, broker digits=2",
+        "all_verified": all(v["matches"] for v in evidence.values()),
+        "by_symbol": evidence,
+    }
+
+
+def standard_displacement_profile_report() -> dict:
+    """Machine-readable exposure of the profile for `get_v6_contract_schema`.
+
+    Purely informational/expository: it never mutates validation, registration or evaluation.
+    """
+    return {
+        "profile_id": STANDARD_DISPLACEMENT_PROFILE_ID,
+        "profile_version": STANDARD_DISPLACEMENT_PROFILE_VERSION,
+        "status": STANDARD_DISPLACEMENT_PROFILE_STATUS,
+        "provenance": (
+            "Explicit initial operational profile for the Unified v6.1 executor. It is NOT a "
+            "claim that these exact values existed in the original MASTER V6 skill, and NOT a "
+            "claim of statistical optimality."
+        ),
+        "displacement_definition": {
+            "atr_period": STANDARD_ATR_PERIOD,
+            "min_atr_multiple": STANDARD_MIN_ATR_MULTIPLE,
+            "min_body_ratio": STANDARD_MIN_BODY_RATIO,
+            "require_fvg": True,
+            "min_fvg_size_rule": STANDARD_MIN_FVG_SIZE_RULE,
+            "min_fvg_size_verified_by_symbol": dict(VERIFIED_MIN_TICK_BY_SYMBOL),
+            "fvg_boundary_mode": "MODEL_SPECIFIC",
+        },
+        "fvg_boundary_mode_by_model": {
+            "body_required_model_ids": list(BODY_BOUNDARY_MODEL_IDS),
+            "body_required_note": (
+                "Models #1/#6/#7/#8 (Model #1 = ICT 2022) mandate BODY; every other model must "
+                "state 'WICK' or 'BODY' explicitly (C07)."
+            ),
+        },
+        "force_measurement": {
+            "rule": FORCE_MEASUREMENT_RULE,
+            "range_based_not_body_only": True,
+            "atr_definition": (
+                "Mean True Range over the atr_period closed bars strictly BEFORE the candidate "
+                "candle (no look-ahead)."
+            ),
+            "evaluator": (
+                "zf_v6.structure.check_displacement_candle used by zf_v6.collection._check_displacement "
+                "(existing evaluator, preserved unchanged by this profile)."
+            ),
+        },
+        "registration_semantics": {
+            "sweep": "PENDING at registration",
+            "displacement": "PENDING at registration",
+            "fvg": "PENDING at registration",
+            "mss": "PENDING at registration",
+            "note": (
+                "Registration never claims these occurred, never sets setup_valid / "
+                "confirmation_complete / execution_valid, and never fabricates an ENTER NOW. "
+                "Unified performs every later measurement from real closed LTF candles."
+            ),
+        },
+        "contract_completeness": {
+            "auto_fill": False,
+            "registration_requirement": (
+                "collection_requirements.displacement_definition must be present "
+                "(error: 'collection_requirements.displacement_definition: missing required field')"
+            ),
+            "evaluation_requirement": (
+                "Every quantitative key must carry an explicit value; a contract that omits one "
+                "fails CLOSED at collection evaluation with "
+                "'C05_DISPLACEMENT_DEFINITION: explicit parameters required: ...' "
+                "(no hidden fallback, never silently defaulted)."
+            ),
+            "note": (
+                "The server never injects this profile into a submitted contract: the persisted "
+                "contract stays complete and explicit. Existing explicitly-supplied values remain "
+                "accepted unchanged - the profile is the standard to copy, not a new gate."
+            ),
+        },
+        "market_data_calls_required": False,
+        "instructions": OPERATOR_INSTRUCTIONS,
+    }

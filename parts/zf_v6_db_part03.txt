@@ -1,0 +1,150 @@
+        if attempts is not None:
+            fields.append("attempts = ?")
+            params.append(attempts)
+        if dispatch_ts_ms is not None:
+            fields.append("dispatch_ts_ms = ?")
+            params.append(dispatch_ts_ms)
+        if last_error is not None:
+            fields.append("last_error = ?")
+            params.append(last_error)
+        params.append(outbox_id)
+        self.conn.execute(f"UPDATE zf_outbox SET {', '.join(fields)} WHERE outbox_id = ?", params)
+
+    def log_event_stream(self, row: dict[str, Any]) -> bool:
+        cur = self.conn.execute(
+            """
+            INSERT OR IGNORE INTO zf_event_log (
+                event_id, symbol, event_kind, broker_ts_ms, receive_ts_ms, process_ts_ms,
+                sequence, bid, ask, tf, chronology_status, created_at_ms
+            ) VALUES (
+                :event_id, :symbol, :event_kind, :broker_ts_ms, :receive_ts_ms, :process_ts_ms,
+                :sequence, :bid, :ask, :tf, :chronology_status, :created_at_ms
+            )
+            """,
+            row,
+        )
+        return cur.rowcount == 1
+
+    def upsert_post_signal(self, row: dict[str, Any]) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO zf_post_signal (
+                record_id, setup_id, setup_version, parent_setup_id, symbol, side, status,
+                reference_alert_price, actual_entry_price, actual_entry_ts_ms,
+                actual_exit_price, actual_exit_ts_ms, hypothetical_outcome,
+                hypothetical_mae_r, hypothetical_mfe_r, sl, tp1, tp2, tp3,
+                notes_json, created_at_ms, updated_at_ms
+            ) VALUES (
+                :record_id, :setup_id, :setup_version, :parent_setup_id, :symbol, :side, :status,
+                :reference_alert_price, :actual_entry_price, :actual_entry_ts_ms,
+                :actual_exit_price, :actual_exit_ts_ms, :hypothetical_outcome,
+                :hypothetical_mae_r, :hypothetical_mfe_r, :sl, :tp1, :tp2, :tp3,
+                :notes_json, :created_at_ms, :updated_at_ms
+            )
+            ON CONFLICT(record_id) DO UPDATE SET
+                status=excluded.status,
+                actual_entry_price=excluded.actual_entry_price,
+                actual_entry_ts_ms=excluded.actual_entry_ts_ms,
+                actual_exit_price=excluded.actual_exit_price,
+                actual_exit_ts_ms=excluded.actual_exit_ts_ms,
+                hypothetical_outcome=excluded.hypothetical_outcome,
+                hypothetical_mae_r=excluded.hypothetical_mae_r,
+                hypothetical_mfe_r=excluded.hypothetical_mfe_r,
+                notes_json=excluded.notes_json,
+                updated_at_ms=excluded.updated_at_ms
+            """,
+            row,
+        )
+
+    def get_post_signal(self, record_id: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM zf_post_signal WHERE record_id = ?", (record_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_post_signals(self, symbol: str | None = None, setup_id: str | None = None) -> list[dict]:
+        clauses, params = [], []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if setup_id:
+            clauses.append("setup_id = ?")
+            params.append(setup_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(f"SELECT * FROM zf_post_signal {where} ORDER BY created_at_ms", params).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_agent_reports(self, setup_id: str, setup_version: int, snapshot_ts_ms: int,
+                             policy_version: str, reports: dict, now_ms: int) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO zf_agent_reports (setup_id, setup_version, snapshot_ts_ms, policy_version, reports_json, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (setup_id, setup_version, snapshot_ts_ms, policy_version,
+             json.dumps(reports, ensure_ascii=False, sort_keys=True, default=str), now_ms),
+        )
+
+    def record_replay_run(self, run_id: str, setup_id: str, setup_version: int, source_type: str,
+                          intrabar_ordering_verified: bool, metrics: dict, now_ms: int) -> None:
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO zf_replay_runs
+                (run_id, setup_id, setup_version, source_type, intrabar_ordering_verified, metrics_json, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, setup_id, setup_version, source_type, int(intrabar_ordering_verified),
+             json.dumps(metrics, ensure_ascii=False, sort_keys=True), now_ms),
+        )
+
+    def upsert_shadow_comparison(self, row: dict[str, Any]) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO zf_shadow_comparisons (
+                shadow_id, symbol, setup_id, setup_version, legacy_watch_id,
+                contract_completeness, missing_fields_json,
+                legacy_decision, legacy_ts_ms, unified_decision, unified_ts_ms,
+                first_conf_ts_ms, first_eligible_price, current_exec_price, current_rr,
+                failed_gates_json, model_id, timing_relation, timing_delta_ms,
+                gate_diffs_json, notes, created_at_ms, updated_at_ms
+            ) VALUES (
+                :shadow_id, :symbol, :setup_id, :setup_version, :legacy_watch_id,
+                :contract_completeness, :missing_fields_json,
+                :legacy_decision, :legacy_ts_ms, :unified_decision, :unified_ts_ms,
+                :first_conf_ts_ms, :first_eligible_price, :current_exec_price, :current_rr,
+                :failed_gates_json, :model_id, :timing_relation, :timing_delta_ms,
+                :gate_diffs_json, :notes, :created_at_ms, :updated_at_ms
+            )
+            ON CONFLICT(shadow_id) DO UPDATE SET
+                legacy_decision=excluded.legacy_decision,
+                legacy_ts_ms=excluded.legacy_ts_ms,
+                unified_decision=excluded.unified_decision,
+                unified_ts_ms=excluded.unified_ts_ms,
+                first_conf_ts_ms=COALESCE(zf_shadow_comparisons.first_conf_ts_ms, excluded.first_conf_ts_ms),
+                first_eligible_price=COALESCE(zf_shadow_comparisons.first_eligible_price, excluded.first_eligible_price),
+                current_exec_price=excluded.current_exec_price,
+                current_rr=excluded.current_rr,
+                failed_gates_json=excluded.failed_gates_json,
+                model_id=excluded.model_id,
+                timing_relation=excluded.timing_relation,
+                timing_delta_ms=excluded.timing_delta_ms,
+                gate_diffs_json=excluded.gate_diffs_json,
+                notes=excluded.notes,
+                updated_at_ms=excluded.updated_at_ms
+            """,
+            row,
+        )
+
+    def list_shadow_comparisons(self, symbol: str | None = None) -> list[dict]:
+        if symbol:
+            rows = self.conn.execute(
+                "SELECT * FROM zf_shadow_comparisons WHERE symbol = ? ORDER BY updated_at_ms DESC",
+                (symbol.upper(),),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM zf_shadow_comparisons ORDER BY updated_at_ms DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def readiness_info(self) -> dict[str, Any]:
+        jm = self.conn.execute("PRAGMA journal_mode;").fetchone()
+        return {

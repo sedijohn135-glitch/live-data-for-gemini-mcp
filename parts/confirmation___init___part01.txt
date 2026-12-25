@@ -1,0 +1,150 @@
+"""Multi-Agent Confirmation (quality first) for MULTISNIPER07 v6.0 and V13 Zero Float setups.
+
+30 deterministic agents (confirmation/agents/) judge each Master V6 or V13 setup on live IC Markets data every
+CONFIRMATION_AGENT_INTERVAL_MS, the Final Decision Agent alone decides (ENTER NOW, WAIT, AVOID, INVALIDATED,
+CANCELLED, EXPIRED or MISSED_MOVE) and the Final Inspector checks the product before it is sent. After the decision the
+agents keep following (confirmation/after.py): the trade to TP / SL / BE with the Trade Health Manager and the First 30
+Minutes Guard, the stop hunt that turns into a new setup or a dead one (Stop Hunt Agent), what the market did after a
+'no entry', and the Accountant's books. Telegram is the bridge: the human reads the message and, only if they decide
+to, enters manually in MT5 Mobile. The system never trades: no order, no execution, no position change, no MT5 / cTrader
+execution (there is no broker code in this package at all).
+
+main.py calls ensure_state at start, on_register / on_register_v13 after watch_v6 / watch_v13, on_clear / on_clear_v13
+after clear_v6 / clear_v13, muted() around v6 and factory-tracked v13 messages, run(deps) as a background task, and
+status_text / health for the read-only views."""
+import asyncio
+import logging
+
+from old import flush
+from v6 import stamp
+
+from . import after, orchestrator, state
+from .agents import ALL, accountant, intake, supervisor
+from .config import settings
+from .contract import MIN, is_v13, source_tag
+from .market import Market
+from .orchestrator import View
+
+log = logging.getLogger("confirmation")
+LAST = {}  # setupId -> the latest evaluation's verdicts, in memory, for the status view
+JOURNAL = state.Journal(None)  # run() points it at DATA_DIR/confirmation.jsonl
+AGENT_KEYS = ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum", "riskReward", "invalidation",
+              "session", "news", "spread", "feed", "intermarket", "manipulation", "patterns", "htf", "historian",
+              "ltf", "falseConfirm", "volatility")
+
+
+def ensure_state(root):
+    return state.ensure_state(root)
+
+
+def from_v6(symbol, watch, sc):
+    """A v6 scenario (as v6.register stores it) -> the raw setup the Setup Intake Agent checks.
+
+    Fixed 0.5R momentum triggers are permanently removed: momentumTrigger is always None.
+    Legacy v0 scenarios lacking a structured v6.0 execution contract are tagged legacyContract=True
+    and blocked from emitting ENTER NOW unless CONFIRMATION_ALLOW_LEGACY_V6 is explicitly enabled
+    for historical unit tests.
+    """
+    return {"setupId": f"{watch['id']}:{sc['slot']}", "source": "MASTER_V6", "pair": symbol, "direction": sc["side"],
+            "zoneLow": sc["zone"][0], "zoneHigh": sc["zone"][1], "entry": sc["entry"], "stopLoss": sc["sl"],
+            "takeProfits": list(sc["tps"]), "invalidation": sc["inv"], "momentumTrigger": None,
+            "invalidationInput": sc.get("invalidation_input"),
+            "invalidationSource": sc.get("invalidation_source"),
+            "legacyContract": bool(sc.get("contract_version") == "legacy_v0" or sc.get("non_executable")),
+            "notBefore": sc.get("not_before"), "notAfter": sc.get("not_after"), "requireMss": sc.get("require_mss", False),
+            "requiredSweep": sc.get("required_sweep"), "requiredIfvgLevel": sc.get("required_ifvg_level"),
+            "timestamp": watch["created"], "timeframe": "H1", "digits": watch["digits"], "name": sc.get("name", "")}
+
+
+def from_v13(symbol, watch, sc=None):
+    """A V13 Zero Float setup (as v13.register stores it) -> the raw setup the Setup Intake Agent checks."""
+    st = sc or watch
+    raw_side = str(st.get("side") or st.get("direction") or "").strip().upper()
+    buy = raw_side in ("BUY", "LONG")
+    direction = "BUY" if buy else ("SELL" if raw_side in ("SELL", "SHORT") else raw_side)
+    s = 1 if buy else -1
+    lo, hi = (st["zone"][0], st["zone"][1]) if "zone" in st else (st["entry_zone_low"], st["entry_zone_high"])
+    far = min(lo * s, hi * s)
+    sl = float(st["sl"])
+    kurthi = st.get("kurthi", st.get("kurthi_extreme"))
+    raw_inv = st.get("inv", st.get("invalidation"))
+    fits = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and sl * s <= x * s <= far  # noqa: E731
+    inv = kurthi if fits(kurthi) else raw_inv if fits(raw_inv) else sl
+    sid = str(st.get("id") or watch.get("id") or f"{symbol}-{st.get('created') or watch.get('created')}")
+    setup_id = sid if sid.startswith("V13-") else f"V13-{sid}"
+    return {"setupId": setup_id, "source": "V13", "pair": symbol, "direction": direction,
+            "zoneLow": lo, "zoneHigh": hi, "entry": hi if buy else lo, "stopLoss": sl,
+            "takeProfits": [t for t in st.get("tps") or [] if t], "invalidation": inv, "momentumTrigger": None,
+            "timestamp": st.get("created", watch.get("created")), "timeframe": "M5",
+            "digits": st.get("digits", watch.get("digits", 2)), "name": st.get("name", "Zero Float")}
+
+
+def register(box, raw, now, cfg):
+    """The Setup Intake Agent's check; a valid setup becomes a record waiting for its zone.
+    -> (record or None, report)."""
+    rep = intake.run(View({"raw": raw, "now": now, "maxAgeMin": cfg.max_age_min}, intake.SPEC.inputs))
+    normalized = rep.get("setup") or {}
+    invalidation_input = normalized.get("invalidationInput")
+    if invalidation_input is None:
+        invalidation_input = raw.get("invalidationInput")
+    if invalidation_input is None:
+        invalidation_input = raw.get("invalidation")
+    JOURNAL.write(
+        "intake", setupId=raw.get("setupId"), status=rep["status"], summary=rep["summary"],
+        invalidationInput=invalidation_input, invalidationStored=normalized.get("invalidation"),
+        invalidationSource=normalized.get("invalidationSource") or raw.get("invalidationSource"),
+    )
+    if rep["rejected"]:
+        return None, rep
+    rec = state.new_record(rep, now)
+    box["records"][rec["id"]] = rec
+    accountant.made(box, "registered", now)
+    return rec, rep
+
+
+def _drop_pending_for(box, records):
+    """Discard unsent confirmation alerts belonging to analyses replaced by a fresh one; retain other symbols/sources."""
+    records = list(records)
+    ids = {str(value) for rec in records for value in (rec.get("id"), rec.get("setup", {}).get("setupId")) if value}
+    announcements = {(rec["setup"]["symbol"], source_tag(rec)) for rec in records}
+
+    def obsolete(item):
+        text = str(item[1])
+        if any(identifier in text for identifier in ids):
+            return True
+        first = text.splitlines()[0] if text else ""
+        return any(f"Pair: {symbol}" in text and first.startswith("👁 MULTI-AGENT CONFIRMATION")
+                   and f"· {source}" in first for symbol, source in announcements)
+
+    before = len(box["outbox"])
+    box["outbox"][:] = [item for item in box["outbox"] if not obsolete(item)]
+    return before - len(box["outbox"])
+
+
+def _cancel(box, rec, reason, now, notify=True):
+    fin, text = orchestrator.cancel_message(rec, reason)
+    if state.cancel(box, rec, reason, now, fin, text, notify=notify):
+        JOURNAL.write("cancelled", setupId=rec["id"], reason=reason)
+        return True
+    return False
+
+
+def announce(box, now, cfg, note=""):
+    """Telegram: the agents now follow these setups, one message per analysis with the time it was sent. Records
+    registered before this message existed get it at the next start. -> True when a message was queued."""
+    groups = {}
+    for rec in box["records"].values():
+        if rec["state"] not in state.TERMINAL and not rec.get("announced"):
+            if rec.get("shadowCorrelationId"):
+                # A correlated legacy record tracks a Unified contract (shadowComparisonId):
+                # Unified owns the single authoritative registration acknowledgement for it
+                # ("SETUP REGISTERED — WATCHING"). The legacy follow notice must not send a
+                # second monitoring acknowledgement or label this pipeline as the analysis
+                # source; monitoring/state evaluation of the record itself is unchanged.
+                rec["announced"] = True
+                continue
+            groups.setdefault(rec["id"].rsplit(":", 1)[0], []).append(rec)
+    for recs in groups.values():
+        st, src = recs[0]["setup"], source_tag(recs[0])
+        lines = [f"👁 MULTI-AGENT CONFIRMATION — AGJENTËT PO NDJEKIN TREGUN · {src}", "", f"Pair: {st['symbol']}",
+                 f"Setup-i i analizës ({st['source']}) u dërgua: {stamp(st['timestamp'], day=True)}"]

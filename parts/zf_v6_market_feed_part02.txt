@@ -1,0 +1,150 @@
+
+    @property
+    def upper_wick(self) -> Decimal:
+        return self.high - max(self.open, self.close)
+
+    @property
+    def lower_wick(self) -> Decimal:
+        return min(self.open, self.close) - self.low
+
+    @classmethod
+    def from_tuple(cls, tf: str, row: tuple, now_ms: int) -> "Bar":
+        """Convert legacy (open_ms, o, h, l, c, v) Bid tuple into Decimal Bar with strict closed flag."""
+        open_ms, o, h, lo, c, v = row[:6]
+        span = TF_MS[tf]
+        close_ms = int(open_ms) + span
+        return cls(
+            tf=tf,
+            open_ms=int(open_ms),
+            close_ms=close_ms,
+            open=to_decimal(o),
+            high=to_decimal(h),
+            low=to_decimal(lo),
+            close=to_decimal(c),
+            volume=to_decimal(v),
+            closed=(close_ms <= now_ms),
+        )
+
+
+def closed_only(bars: list[Bar], now_ms: int) -> list[Bar]:
+    """Strictly exclude any forming bar (close_ms > now_ms or closed=False). Never look ahead."""
+    return [b for b in bars if b.closed and b.close_ms <= now_ms]
+
+
+def executable_quote(side: str, tick: Tick) -> tuple[Decimal, str]:
+    """Executable quote rule: ASK for BUY/LONG, BID for SELL/SHORT."""
+    s = side.upper()
+    if s in ("LONG", "BUY"):
+        return tick.ask, "ASK"
+    if s in ("SHORT", "SELL"):
+        return tick.bid, "BID"
+    raise ValueError(f"Unknown side {side!r}")
+
+
+def format_dual_ts(ms: int) -> tuple[str, str]:
+    """Return (Europe/Tirane display, America/New_York strategy clock) with DST applied automatically."""
+    dt = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    tirana = dt.astimezone(TIRANA).strftime("%Y-%m-%d %H:%M:%S Tiranë")
+    ny = dt.astimezone(NY).strftime("%Y-%m-%d %H:%M:%S NY")
+    return tirana, ny
+
+
+def format_ny_compact(ms: int) -> str:
+    dt = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    return f"{dt.astimezone(TIRANA):%Y-%m-%d %H:%M:%S} Tiranë ({dt.astimezone(NY):%H:%M:%S} NY)"
+
+
+def _minute_of_day(dt_ny: datetime) -> int:
+    return dt_ny.hour * 60 + dt_ny.minute
+
+
+# Module 00 Session, Kill Zone, Macro, Silver Bullet, and Opening Range definitions (NY ET).
+KILL_ZONES = (
+    ("LONDON_OPEN_KZ", 2 * 60, 5 * 60),
+    ("NY_PRE_MARKET_KZ", 7 * 60, 8 * 60),
+    ("NY_PRE_OPEN_KZ", 8 * 60, 9 * 60 + 30),
+    ("NY_RTH_OPEN_KZ", 9 * 60 + 30, 10 * 60),
+    ("NY_AM_KZ", 7 * 60, 11 * 60),
+    ("PM_SESSION_KZ", 13 * 60 + 30, 16 * 60),
+    ("LONDON_SB", 3 * 60, 4 * 60),
+    ("AM_SB", 10 * 60, 11 * 60),
+    ("PM_SB", 14 * 60, 15 * 60),
+)
+
+SILVER_BULLETS = (
+    ("LONDON_OPEN_SB", 3 * 60, 4 * 60),
+    ("AM_SB", 10 * 60, 11 * 60),
+    ("PM_SB", 14 * 60, 15 * 60),
+)
+
+# Module 00 Section 3.8 exact Macro windows (±10 min)
+MACROS = (
+    ("LONDON_OPEN_MACRO", 2 * 60 + 23, 2 * 60 + 43),
+    ("LONDON_CONTINUATION_MACRO", 3 * 60 + 53, 4 * 60 + 13),
+    ("PRE_NY_OPEN_MACRO", 7 * 60 + 50, 8 * 60 + 10),
+    ("PRE_OPEN_MACRO", 8 * 60 + 50, 9 * 60 + 10),
+    ("NY_OPEN_MACRO", 9 * 60 + 50, 10 * 60 + 10),
+    ("LONDON_CLOSE_MACRO", 10 * 60 + 50, 11 * 60 + 10),
+    ("NY_LUNCH_MACRO", 11 * 60 + 50, 12 * 60 + 10),
+    ("PM_SESSION_START_MACRO", 13 * 60 + 10, 13 * 60 + 30),
+    ("PM_MACRO", 14 * 60 + 50, 15 * 60 + 10),
+    ("LAST_HOUR_1515_MACRO", 15 * 60 + 5, 15 * 60 + 25),
+    ("LAST_HOUR_1540_MACRO", 15 * 60 + 30, 15 * 60 + 50),
+    ("LAST_HOUR_1550_MACRO", 15 * 60 + 40, 16 * 60),
+    ("LAST_HOUR_1600_MACRO", 15 * 60 + 50, 16 * 60 + 10),
+)
+
+OPENING_RANGES = (
+    ("LONDON_OR", 1 * 60 + 30, 2 * 60),
+    ("NY_KZ_OR", 7 * 60, 7 * 60 + 30),
+    ("EQUITIES_OR", 9 * 60 + 30, 10 * 60),
+    ("PM_OR", 13 * 60 + 30, 14 * 60),
+)
+
+
+@dataclass(frozen=True)
+class SessionState:
+    ny_time: str
+    tirana_time: str
+    weekday: int  # Mon=0 .. Sun=6
+    is_ny_lunch: bool
+    is_late_ny: bool
+    is_weekend_closed: bool
+    active_kill_zones: tuple[str, ...]
+    active_silver_bullets: tuple[str, ...]
+    active_macros: tuple[str, ...]
+    active_opening_ranges: tuple[str, ...]
+
+
+def session_state(ms: int, symbol: str = "XAUUSD") -> SessionState:
+    """Compute DST-aware session status in America/New_York with Europe/Tirane display."""
+    dt_utc = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    dt_ny = dt_utc.astimezone(NY)
+    dt_ti = dt_utc.astimezone(TIRANA)
+    m = _minute_of_day(dt_ny)
+    wd = dt_ny.weekday()
+    is_crypto = symbol.upper().startswith(("BTC", "ETH"))
+    weekend = False if is_crypto else (wd == 5 or (wd == 4 and m >= 17 * 60) or (wd == 6 and m < 17 * 60))
+    kzs = tuple(name for name, a, b in KILL_ZONES if a <= m < b)
+    sbs = tuple(name for name, a, b in SILVER_BULLETS if a <= m < b)
+    macros = tuple(name for name, a, b in MACROS if a <= m < b)
+    ors = tuple(name for name, a, b in OPENING_RANGES if a <= m < b)
+    return SessionState(
+        ny_time=dt_ny.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        tirana_time=dt_ti.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        weekday=wd,
+        is_ny_lunch=(12 * 60 <= m < 13 * 60),
+        is_late_ny=(15 * 60 + 30 <= m < 16 * 60),
+        is_weekend_closed=weekend,
+        active_kill_zones=kzs,
+        active_silver_bullets=sbs,
+        active_macros=macros,
+        active_opening_ranges=ors,
+    )
+
+
+def ny_midnight_open_ms(ms: int) -> int:
+    dt_ny = datetime.fromtimestamp(ms / 1000, timezone.utc).astimezone(NY)
+    midnight = dt_ny.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(midnight.timestamp() * 1000)
+

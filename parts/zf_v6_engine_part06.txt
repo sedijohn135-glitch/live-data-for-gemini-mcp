@@ -1,0 +1,150 @@
+
+        # Assemble evidence snapshot
+        evidence = {
+            "setup_id": setup_id,
+            "setup_version": setup_version,
+            "mode": self.config.mode,
+            "live_enter_now_enabled": self.config.live_enter_now_enabled,
+            "snapshot_ts_ms": now_ms,
+            "tick": (
+                {
+                    "bid": fmt_price(tick.bid, spec.digits),
+                    "ask": fmt_price(tick.ask, spec.digits),
+                    "spread": fmt_price(tick.spread, spec.digits),
+                    "timestamp_ms": tick.timestamp_ms,
+                    "received_ms": tick.received_ms,
+                    "sequence": tick.sequence,
+                } if tick else None
+            ),
+            "confirmation_ts_ms": conf_ts_ms,
+            "session": {"ny": sess.ny_time, "tirana": sess.tirana_time, "kill_zones": list(sess.active_kill_zones)},
+            "ilos": ilos_res,
+            "trap": trap_res,
+            "collection": col_res,
+            "ifvg": ifvg_res,
+            "pda": pda_res,
+            "model": model_res,
+            "risk": risk_res,
+            "invalidation": inv_res,
+        }
+
+        tg_text: str | None = None
+        sig_record: dict | None = None
+        should_emit = False
+        if all_gates_pass and tick is not None and exec_price_d is not None:
+            exec_event_key = wb["break_candle_id"] if wb else f"CONF:{conf_ts_ms}"
+            dedup_key = f"{setup_id}:v{setup_version}:{exec_event_key}"
+            tg_text = format_telegram_signal(
+                contract=contract,
+                spec=spec,
+                exec_price=risk_res["executable_price"],
+                quote_side=quote_side,
+                risk_res=risk_res,
+                model_res=model_res,
+                col_res=col_res,
+                ifvg_res=ifvg_res,
+                conviction=live_conviction,
+                signal_ts_ms=now_ms,
+            )
+            sig_record = {
+                "dedup_key": dedup_key,
+                "setup_id": setup_id,
+                "setup_version": setup_version,
+                "execution_event_key": exec_event_key,
+                "symbol": symbol,
+                "side": side,
+                "mode": self.config.mode,
+                "executable_price": risk_res["executable_price"],
+                "quote_side": quote_side,
+                "sl": risk_res["sl"],
+                "tp1": risk_res["tp1"],
+                "tp2": risk_res.get("tp2"),
+                "tp3": risk_res.get("tp3"),
+                "live_rr": risk_res["live_rr_target"] or risk_res["live_rr_tp1"],
+                "spread": risk_res["spread"],
+                "primary_model_id": model_res["model_id"],
+                "primary_model_name": model_res["model_name"],
+                "execution_method": model_res["execution_method"],
+                "trigger_summary": wb["break_candle_id"] if wb else model_res["execution_method"],
+                "collection_grade": col_res["grade"],
+                "conviction": live_conviction,
+                "confirmation_ts_ms": conf_ts_ms or now_ms,
+                "signal_ts_ms": now_ms,
+                "telegram_text": tg_text,
+                "delivered_at_ms": None,
+                "evidence_json": json.dumps(evidence, ensure_ascii=False, sort_keys=True, default=str),
+                "shadow_legacy_comparison_json": None,
+                "created_at_ms": now_ms,
+            }
+            if persist:
+                inserted = self.db.insert_signal(sig_record)
+                # Double production guard: mode=="live" AND live_enter_now_enabled==True AND newly inserted
+                should_emit = bool(inserted and self.config.mode == "live" and self.config.live_enter_now_enabled)
+                if inserted:
+                    state["confirmed_at_ms"] = conf_ts_ms or now_ms
+                    state["alerted_dedup_key"] = dedup_key
+            else:
+                should_emit = bool(self.config.mode == "live" and self.config.live_enter_now_enabled)
+
+        state["gate_matrix"] = gates
+        state["blocking_reasons"] = blocking
+        state["last_trap_phase"] = trap_res["phase"]
+
+        if persist:
+            last_closed = {tf: bs[-1].close_ms for tf, bs in bars_by_tf.items() if bs}
+            row["engine_status"] = engine_status
+            row["setup_valid"] = int(setup_valid)
+            row["confirmation_complete"] = int(confirmation_complete)
+            row["execution_valid"] = int(execution_valid)
+            row["zero_float_status"] = zf_status
+            row["objective_status"] = ilos_res["objective_status"]
+            row["last_closed_bar_ms_json"] = json.dumps(last_closed, sort_keys=True)
+            row["state_json"] = json.dumps(state, ensure_ascii=False, sort_keys=True)
+            row["updated_at_ms"] = now_ms
+            self.db.upsert_setup(row)
+            if engine_status in ("INVALIDATED", "NEEDS_REANALYSIS", "MISSED_ENTRY", "EXPIRED", "EXECUTABLE_ALERTED"):
+                self.db.record_event(
+                    f"{setup_id}:v{setup_version}:STATE:{engine_status}:{conf_ts_ms or inv_res['invalidation_ts_ms'] or now_ms}",
+                    setup_id, setup_version, engine_status, now_ms,
+                    {"blocking_reasons": blocking[:5], "zf_status": zf_status}, now_ms,
+                )
+
+        return EvaluationOutcome(
+            setup_id=setup_id,
+            setup_version=setup_version,
+            symbol=symbol,
+            side=side,
+            engine_status=engine_status,
+            setup_valid=setup_valid,
+            confirmation_complete=confirmation_complete,
+            execution_valid=execution_valid,
+            zero_float_status=zf_status,
+            should_emit_signal=should_emit,
+            telegram_text=tg_text,
+            signal_record=sig_record,
+            gate_matrix=gates,
+            blocking_reasons=blocking,
+            evidence=evidence,
+        )
+
+    def _deny(self, setup_id: str, setup_version: int, symbol: str, side: str,
+              status: str, gates: dict, reasons: list[str]) -> EvaluationOutcome:
+        return EvaluationOutcome(
+            setup_id=setup_id, setup_version=setup_version, symbol=symbol, side=side,
+            engine_status=status, setup_valid=False, confirmation_complete=False,
+            execution_valid=False, zero_float_status="DENIED", should_emit_signal=False,
+            telegram_text=None, signal_record=None, gate_matrix=gates,
+            blocking_reasons=reasons, evidence={},
+        )
+
+    def _already_alerted(self, setup_id: str, setup_version: int, symbol: str,
+                         side: str, state: dict) -> EvaluationOutcome:
+        return EvaluationOutcome(
+            setup_id=setup_id, setup_version=setup_version, symbol=symbol, side=side,
+            engine_status="EXECUTABLE_ALERTED", setup_valid=True, confirmation_complete=True,
+            execution_valid=True, zero_float_status=PASS, should_emit_signal=False,
+            telegram_text=None, signal_record=None, gate_matrix=state.get("gate_matrix", {}),
+            blocking_reasons=[], evidence={"dedup_key": state.get("alerted_dedup_key")},
+        )
+
+    def status_summary(self, symbol: str | None = None) -> dict[str, Any]:

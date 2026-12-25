@@ -1,0 +1,150 @@
+"""Integration bridge running ALL 32 confirmation agents + Supervisor on shared facts (Phase 5B.5/5B.6).
+
+Preserves for EVERY original agent:
+  - raw_status, raw_score, raw_flags, raw_evidence
+  - canonical_status, canonical_evidence
+  - effective_status, policy_classification, override_reason, blocking_effect
+
+Fixes from Phase 5A:
+  - No critical raw flag disappears silently when canonical SharedMarketFacts replace an agent result!
+  - Explicitly classifies: AGAINST_H4_TREND, NO_HTF_CONFLUENCE, HTF_DATA_LIMITED, SL_VERY_WIDE,
+    STOP_HUNT_AGAINST, EXTREME_VOLATILITY, STRONG_OPPOSITE_PATTERN, FALSE_CONFIRMATION, LIQUIDITY_TRAP_CONFIRMED.
+  - NO blanket exemption of retracement models from FALSE_CONFIRMATION! Only minor non-structural
+    notes remain advisory during a valid retracement; PUSH_ERASED / OPPOSITE_ENGULFING / BACK_INTO_ZONE
+    structural failures block ALL models.
+  - Applicability-aware QC: inspects actual qc issues (SCHEMA, HALLUCINATION, UNSUPPORTED_BLOCK,
+    AGENT_ERROR, CONTRADICTION) while separating irrelevant legacy advisory penalties!
+  - Wires supervisor.stuck(), supervisor.line(), supervisor.spot_check(), and post-mortem helper.
+"""
+from confirmation import config as conf_cfg
+from confirmation.agents import (
+    AFTER,
+    SPECIALISTS,
+    consensus,
+    intake,
+    metrics,
+    quality,
+    supervisor,
+    zone_touch,
+)
+from confirmation.contract import MIN, geo
+from confirmation.orchestrator import call
+from core import aggregate, bucket
+from old import flip
+
+from . import POLICY_VERSION
+from .market_feed import Bar
+from .policy import AGENT_OWNERSHIP_MATRIX
+
+# Explicit policy disposition for all 9 forensic flags (Phase 5B.5)
+FLAG_POLICY: dict[str, tuple[str, str]] = {
+    "AGAINST_H4_TREND": ("MODEL_DEPENDENT", "HTF alignment audited via live_htf & C09/Conviction gate; logged explicitly, never erased."),
+    "NO_HTF_CONFLUENCE": ("ADVISORY", "Multi-TF confluence warning; does not override explicit locked ILOS thesis + live_htf."),
+    "HTF_DATA_LIMITED": ("TEMPORARY_WAIT", "Legacy 50-bar H4 window note; live_htf checks broker D1/H4 availability explicitly."),
+    "SL_VERY_WIDE": ("ADVISORY", "Legacy >4R width warning; ADDITIONS 3 Rule 5 BTC/XAU dynamic SL checks enforce hard limits."),
+    "STOP_HUNT_AGAINST": ("MODEL_DEPENDENT", "Active manipulation warning; blocks if Type 4/6 or unrecovered structural failure."),
+    "EXTREME_VOLATILITY": ("ADVISORY", "Volatility expansion warning; spread & dynamic SL caps enforce hard protection."),
+    "STRONG_OPPOSITE_PATTERN": ("ADVISORY", "Classic pattern warning; does not substitute for structural invalidation or MSS."),
+    "FALSE_CONFIRMATION": ("HARD_BLOCK", "Structural failure (erased push / opposite engulfing / back inside zone) blocks ALL models."),
+    "LIQUIDITY_TRAP_CONFIRMED": ("HARD_BLOCK", "Confirmed opposing liquidity trap blocks execution until cleared."),
+}
+
+# Structural false-confirm proofs that ALWAYS block even retracement models!
+HARD_FALSE_CONFIRM_PROOFS = {"PUSH_ERASED", "OPPOSITE_ENGULFING", "BACK_INTO_ZONE"}
+CRITICAL_QC_KINDS = {"SCHEMA", "HALLUCINATION", "UNSUPPORTED_BLOCK", "AGENT_ERROR", "CONTRADICTION"}
+ADVISORY_KEYS = {"historian", "metrics", "consensus", "volatility", "patterns", "intermarket", "momentum", "ltf", "institution", "magnets"}
+
+_SUPERVISOR_BOX: dict = {}
+
+
+def _bars_to_tuples(bars: list[Bar]) -> list[tuple]:
+    return [(b.open_ms, float(b.open), float(b.high), float(b.low), float(b.close), float(b.volume)) for b in bars]
+
+
+def _contract_to_conf_setup(shared: dict) -> dict:
+    c = shared["effective_contract"]
+    ident = c["identity"]
+    lv = c["original_levels"]
+    col = c["collection_requirements"]
+    pda = c["pda_context"]
+    spec = shared["spec"]
+    direction = "BUY" if ident["side"] == "LONG" else "SELL"
+    tps = [float(lv["tp1"])]
+    if lv.get("tp2") is not None:
+        tps.append(float(lv["tp2"]))
+    if lv.get("tp3") is not None:
+        tps.append(float(lv["tp3"]))
+    req_sweep = float(col["required_sweep_levels"][0]) if col.get("required_sweep_levels") else None
+    req_ifvg = None
+    opp_fvgs = shared["ifvg"].get("opposing_fvgs") or []
+    if opp_fvgs:
+        fg = opp_fvgs[-1]
+        req_ifvg = float(fg["upper"] if ident["side"] == "LONG" else fg["lower"])
+    return {
+        "setupId": f"{ident['setup_id']}:v{ident['setup_version']}",
+        "symbol": ident["symbol"],
+        "direction": direction,
+        "digits": spec.digits,
+        "timestamp": ident["created_at_ms"],
+        "source": "WATCH_V6_UNIFIED",
+        "name": ident.get("display_label") or f"Model #{c['execution_model']['primary_entry_model']}",
+        "zoneLow": float(lv["real_zone_low"]),
+        "zoneHigh": float(lv["real_zone_high"]),
+        "entry": float(lv["projected_entry"]),
+        "stopLoss": float(lv["structural_sl"]),
+        "takeProfits": tps,
+        "invalidation": float(lv["invalidation_level"]),
+        "timeframe": col["displacement_timeframe"],
+        "momentumTrigger": None,
+        "notBefore": None,
+        "notAfter": ident.get("valid_until_ms"),
+        "requireMss": True,
+        "requiredSweep": req_sweep,
+        "requiredIfvgLevel": req_ifvg,
+        "pdaType": pda["pda_type"],
+        "pdaRank": pda["pda_rank"],
+        "unifiedV6": True,
+    }
+
+
+def run_unified_agents(
+    shared: dict,
+    *,
+    daily_losses_today: int = 0,
+    staff: dict | None = None,
+    supervisor_box: dict | None = None,
+    run_spot_check: bool = False,
+) -> dict:
+    """Execute real specialized confirmation agents + applicability-aware QC + Supervisor."""
+    c = shared["effective_contract"]
+    now = shared["snapshot_ts_ms"]
+    tick = shared["tick"]
+    bars = shared["bars_by_tf"]
+    st = _contract_to_conf_setup(shared)
+    g = geo(st)
+    sup_box = supervisor_box if supervisor_box is not None else _SUPERVISOR_BOX
+
+    cfg = conf_cfg.Config(
+        enabled=True,
+        mode="simulation",
+        hold_ms=0,
+        require_new_m1=False,
+        live_acceptance=False,
+        no_chop_entry=False,
+        no_false_proof=True,
+        min_live_rr=0.0,
+        min_footprints=0,
+        min_obstacle_r=0.0,
+        min_hist_edge=-999.0,
+        cool_down_after=99,
+        profile="zone",
+    )
+
+    m1_t = _bars_to_tuples(bars.get("M1") or [])
+    m5_t = _bars_to_tuples(bars.get("M5") or [])
+    h1_t = _bars_to_tuples(bars.get("H1") or [])
+    h4_t = _bars_to_tuples(bars.get("H4") or []) or [x for x in aggregate(h1_t, "H4") if x[0] != bucket(now, "H4")]
+    d1_t = _bars_to_tuples(bars.get("D1") or []) or [x for x in aggregate(h1_t, "D1") if x[0] != bucket(now, "D1")]
+    partners_t = {p: _bars_to_tuples(bs) for p, bs in (shared.get("partner_bars") or {}).items()}
+
+    bid = float(tick.bid) if tick is not None else None

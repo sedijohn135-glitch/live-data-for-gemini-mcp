@@ -1,0 +1,52 @@
+            "note": ("DRY RUN: nothing was deleted." if dry_run
+                     else "Only zf_agent_reports rows were deleted; run backup_database first and "
+                          "checkpoint_wal/VACUUM afterwards to return pages to the filesystem."),
+        }
+    finally:
+        conn.close()
+
+
+def format_report(report: dict[str, Any]) -> str:
+    """Human-readable rendering of `storage_report` for operator logs."""
+    lines = [
+        "=== Unified v6.1 STORAGE REPORT (read-only) ===",
+        f"generated_at_ms : {report.get('generated_at_ms')}",
+        f"db_path         : {report.get('db_path')}  (exists={report.get('exists')})",
+        f"main /wal /shm  : {report.get('main_mib')} / {report.get('wal_mib')} / {report.get('shm_mib')} MiB"
+        + (f"  / journal {report.get('journal_mib')} MiB" if (report.get('journal_bytes') or 0) > 0 else ""),
+        f"sqlite total    : {report.get('sqlite_total_mib')} MiB",
+        f"journal_mode    : {report.get('journal_mode')}   wal_autocheckpoint={report.get('wal_autocheckpoint')}",
+        f"schema_version  : {report.get('schema_version')}",
+    ]
+    vol = report.get("volume") or {}
+    lines.append(f"volume          : {vol.get('path')} {vol.get('used_percent')}% used, "
+                 f"{vol.get('free_mib')} MiB free of {vol.get('total_mib')} MiB")
+    lines.append("")
+    lines.append("findings:")
+    for f in report.get("findings") or []:
+        lines.append(f"  - {f}")
+    lines.append("")
+    lines.append("largest objects:")
+    for o in (report.get("largest_objects") or [])[:10]:
+        lines.append(f"  - {o['name']}: {o['mib']} MiB")
+    lines.append("")
+    lines.append("tables (rows; protected state is never pruned):")
+    for name, entry in sorted((report.get("tables") or {}).items()):
+        flag = " [PROTECTED]" if entry.get("protected") else ""
+        lines.append(f"  - {name}: {entry.get('rows')}{flag}")
+    lines.append("")
+    lines.append("recovery proposal (NOTHING RUNS AUTOMATICALLY):")
+    for s in (report.get("recovery_proposal") or {}).get("steps") or []:
+        lines.append(f"  {s['step']}. {s['action']}: {s['detail']}")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":  # pragma: no cover - operator CLI
+    import sys
+
+    target = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ZF_V6_DB_PATH", "data/zf_v6.db")
+    data_dir = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("DATA_DIR")
+    rep = storage_report(target, data_dir=data_dir)
+    print(format_report(rep))
+    print()
+    print(json.dumps(rep, ensure_ascii=False, indent=2, default=str))

@@ -1,0 +1,150 @@
+            except Exception:
+                log.exception("zf_v6 dispatch worker error")
+    finally:
+        _ZF_RUNTIME["dispatch_wakeup"] = None
+
+
+async def zf_v6_event_loop():
+    """Ordered event-driven Unified V6 loop:
+    1. Replays every event strictly chronologically (`cache` updated at each event's own step —
+       zero future-data leakage from later ticks/bars in the same drained batch!).
+    2. Holds dispatch until the end of the batch (`allow_dispatch=False`), then runs full
+       dispatch-time safety revalidation ONCE against the latest authoritative post-batch state.
+    """
+    _db, _eng, zf_err = _get_zf_safe()
+    if zf_err or _db is None or _eng is None:
+        log.critical("zf_v6_event_loop disabled due to SQLite init/migration error: %s", zf_err)
+        return
+    q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+    ev = asyncio.Event()
+    _ZF_RUNTIME["wakeup"] = ev
+    q.bind_loop_event(ev)
+    _zf_notify_dispatch()
+    ct.add_spot_listener(_on_spot_event)
+    ct.add_bar_close_listener(_on_bar_close_event)
+    was_connected = ct.ready.is_set()
+    try:
+        while True:
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=15.0)
+                ev.clear()
+            except TimeoutError:
+                pass
+            now = now_ms()
+            is_conn = ct.ready.is_set()
+            db, _ = _get_zf()
+            active_syms = {r["symbol"] for r in db.list_setups(active_only=True)}
+            if was_connected and not is_conn:
+                q.mark_disconnected(active_syms, now)
+            was_connected = is_conn
+            if not is_conn:
+                continue
+            # Refresh stale active caches and resolve faults, including inactive symbols.
+            for sym in _zf_cache_sync_plan(active_syms, now):
+                try:
+                    await _zf_sync_symbol_cache(sym, now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.warning(
+                        "zf_v6 cache sync %s: %s; retry after 30s", sym, e
+                    )
+            # Drain queued events strictly in chronological order
+            events = q.drain_all()
+            if not events:
+                for sym in active_syms:
+                    try:
+                        await _zf_evaluate_symbol(sym, now, allow_dispatch=True)
+                    except Exception as e:
+                        log.warning("zf_v6 periodic check %s: %s", sym, e)
+                continue
+            try:
+                await _zf_process_event_batch(events, now)
+            except Exception as e:
+                log.warning("zf_v6 dispatch error: %s", e)
+    finally:
+        ct.remove_spot_listener(_on_spot_event)
+        ct.remove_bar_close_listener(_on_bar_close_event)
+        _ZF_RUNTIME["wakeup"] = None
+
+
+V6_SIDE = Literal["LONG", "SHORT", ""]
+
+
+_DOTTED_PATH_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:(?:\.[A-Za-z_][A-Za-z0-9_]*)|(?:\[\d+\]))*)(?=[\s:])")
+
+
+def _extract_dotted_path(message: str) -> str | None:
+    """The exact dotted field path a contract-validation message starts with, if any."""
+    m = _DOTTED_PATH_RE.match(str(message).strip())
+    if not m:
+        return None
+    path = m.group(1)
+    # "execution_json" is the one legitimate single-token top-level field of this tool;
+    # other bare words (e.g. "Missing") are not dotted paths and must not be reported as one.
+    return path if ("." in path or "[" in path or path == "execution_json") else None
+
+
+def _contract_problem_scan(raw: dict) -> list[dict]:
+    """Diagnostic-only structural scan of a SUBMITTED contract payload: reports additional
+    missing/misnamed nested fields with their exact dotted paths. Reads the caller's payload
+    only - it never invents values, never fills anything in and never changes validation
+    (the authoritative rejection is always the real validator's own message)."""
+    problems: list[dict] = []
+
+    def add(path: str, message: str) -> None:
+        problems.append({"field": path, "message": message})
+
+    trap = raw.get("trap_context")
+    if isinstance(trap, dict) and isinstance(trap.get("required_liquidity_events"), list):
+        for i, ev in enumerate(trap["required_liquidity_events"]):
+            base = f"trap_context.required_liquidity_events[{i}]"
+            if not isinstance(ev, dict):
+                add(base, f"{base} must be an object with required fields 'side' (BSL|SSL) and 'level'")
+                continue
+            if "side" not in ev:
+                add(f"{base}.side", f"{base}.side: missing required field (must be 'BSL' or 'SSL')")
+            if "level" not in ev:
+                add(f"{base}.level", f"{base}.level: missing required field (tick-aligned price)")
+    pda = raw.get("pda_context")
+    if isinstance(pda, dict) and isinstance(pda.get("existing_opposing_fvgs"), list):
+        for i, fg in enumerate(pda["existing_opposing_fvgs"]):
+            base = f"pda_context.existing_opposing_fvgs[{i}]"
+            if not isinstance(fg, dict):
+                add(base, f"{base} must be an object with required fields 'lower' and 'upper'")
+                continue
+            if "lower" not in fg:
+                if "low" in fg:
+                    add(f"{base}.lower", f"{base}.lower: missing required field (use 'lower'/'upper', not 'low'/'high')")
+                else:
+                    add(f"{base}.lower", f"{base}.lower: missing required field (tick-aligned price)")
+            if "upper" not in fg:
+                if "high" in fg:
+                    add(f"{base}.upper", f"{base}.upper: missing required field (use 'lower'/'upper', not 'low'/'high')")
+                else:
+                    add(f"{base}.upper", f"{base}.upper: missing required field (tick-aligned price)")
+    fg_sec = raw.get("final_gates")
+    if isinstance(fg_sec, dict):
+        mrr = fg_sec.get("minimum_rr")
+        if mrr is not None:
+            try:
+                from decimal import Decimal
+                Decimal(str(mrr).strip())
+            except Exception:
+                add("final_gates.minimum_rr",
+                    f"final_gates.minimum_rr: must be a plain positive decimal number or null "
+                    f"(e.g. \"2.0\"), got {mrr!r} — ratio notation like \"2:1\" or \"2.0R\" is rejected")
+        dual = fg_sec.get("dual_target_rr")
+        if isinstance(dual, dict):
+            for key in ("tp1_min_rr", "dol_min_rr"):
+                if key in dual and dual[key] is not None:
+                    try:
+                        from decimal import Decimal
+                        Decimal(str(dual[key]).strip())
+                    except Exception:
+                        add(f"final_gates.dual_target_rr.{key}",
+                            f"final_gates.dual_target_rr.{key}: must be a plain decimal number, got {dual[key]!r}")
+    return problems
+
+
+def _is_storage_failure(exc: BaseException) -> bool:

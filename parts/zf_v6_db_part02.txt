@@ -1,0 +1,150 @@
+        cur = self.conn.execute(
+            """
+            INSERT OR IGNORE INTO zf_events
+                (event_key, setup_id, setup_version, event_type, event_ts_ms, payload_json, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (event_key, setup_id, setup_version, event_type, event_ts_ms,
+             json.dumps(payload, ensure_ascii=False, sort_keys=True), now_ms),
+        )
+        return cur.rowcount == 1
+
+    def list_events(self, setup_id: str, setup_version: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM zf_events WHERE setup_id = ? AND setup_version = ? ORDER BY event_ts_ms, id",
+            (setup_id, setup_version),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def insert_signal(self, sig: dict[str, Any]) -> bool:
+        """Insert a deduplicated final signal atomically. Returns True if newly inserted."""
+        cur = self.conn.execute(
+            """
+            INSERT OR IGNORE INTO zf_signals (
+                dedup_key, setup_id, setup_version, execution_event_key, symbol, side, mode,
+                executable_price, quote_side, sl, tp1, tp2, tp3, live_rr, spread,
+                primary_model_id, primary_model_name, execution_method, trigger_summary,
+                collection_grade, conviction, confirmation_ts_ms, signal_ts_ms,
+                telegram_text, delivered_at_ms, evidence_json, shadow_legacy_comparison_json, created_at_ms
+            ) VALUES (
+                :dedup_key, :setup_id, :setup_version, :execution_event_key, :symbol, :side, :mode,
+                :executable_price, :quote_side, :sl, :tp1, :tp2, :tp3, :live_rr, :spread,
+                :primary_model_id, :primary_model_name, :execution_method, :trigger_summary,
+                :collection_grade, :conviction, :confirmation_ts_ms, :signal_ts_ms,
+                :telegram_text, :delivered_at_ms, :evidence_json, :shadow_legacy_comparison_json, :created_at_ms
+            )
+            """,
+            sig,
+        )
+        return cur.rowcount == 1
+
+    def mark_signal_delivered(self, dedup_key: str, delivered_at_ms: int) -> None:
+        self.conn.execute(
+            "UPDATE zf_signals SET delivered_at_ms = ? WHERE dedup_key = ?",
+            (delivered_at_ms, dedup_key),
+        )
+
+    def list_signals(self, symbol: str | None = None, setup_id: str | None = None) -> list[dict]:
+        clauses, params = [], []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if setup_id:
+            clauses.append("setup_id = ?")
+            params.append(setup_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(f"SELECT * FROM zf_signals {where} ORDER BY signal_ts_ms, id", params).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_legacy_watch(self, symbol: str, slot: str, side: str, watch_data: dict, now_ms: int) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO zf_legacy_watches
+                (symbol, slot, side, contract_version, non_executable, watch_json, created_at_ms, updated_at_ms)
+            VALUES (?, ?, ?, 'legacy_v0', 1, ?, ?, ?)
+            """,
+            (symbol.upper(), slot, side.upper(), json.dumps(watch_data, ensure_ascii=False), now_ms, now_ms),
+        )
+
+    def cancel_setup(self, setup_id: str, now_ms: int, setup_version: int | None = None,
+                     reason: str = "cancelled") -> int:
+        """Setup-specific cancellation — leaves unrelated scenarios (e.g. A vs B) completely untouched."""
+        if setup_version is not None:
+            cur = self.conn.execute(
+                """
+                UPDATE zf_setups
+                SET engine_status = 'CANCELLED', execution_valid = 0, zero_float_status = 'DENIED',
+                    updated_at_ms = ?, needs_reanalysis_reason = ?
+                WHERE setup_id = ? AND setup_version = ?
+                  AND engine_status IN ('WATCHING', 'CONFIRMED_AWAITING_ENTRY')
+                """,
+                (now_ms, reason, setup_id, setup_version),
+            )
+        else:
+            cur = self.conn.execute(
+                """
+                UPDATE zf_setups
+                SET engine_status = 'CANCELLED', execution_valid = 0, zero_float_status = 'DENIED',
+                    updated_at_ms = ?, needs_reanalysis_reason = ?
+                WHERE setup_id = ?
+                  AND engine_status IN ('WATCHING', 'CONFIRMED_AWAITING_ENTRY')
+                """,
+                (now_ms, reason, setup_id),
+            )
+        return cur.rowcount
+
+    def supersede_older_versions(self, setup_id: str, keep_version: int, now_ms: int) -> int:
+        """Supersede older active versions of the SAME setup_id ONLY (never touches Scenario B)."""
+        cur = self.conn.execute(
+            """
+            UPDATE zf_setups
+            SET engine_status = 'CANCELLED', execution_valid = 0, zero_float_status = 'DENIED',
+                updated_at_ms = ?, needs_reanalysis_reason = ?
+            WHERE setup_id = ? AND setup_version < ?
+              AND engine_status IN ('WATCHING', 'CONFIRMED_AWAITING_ENTRY')
+            """,
+            (now_ms, f"superseded by v{keep_version}", setup_id, keep_version),
+        )
+        return cur.rowcount
+
+    def enqueue_outbox(self, item: dict[str, Any]) -> bool:
+        """Transactional idempotent outbox insert. Returns True if newly enqueued."""
+        cur = self.conn.execute(
+            """
+            INSERT OR IGNORE INTO zf_outbox (
+                outbox_id, dedup_key, setup_id, setup_version, symbol, side, mode, state,
+                attempts, telegram_text, valid_entry_low, valid_entry_high,
+                candidate_exec_price, quote_side, confirmation_ts_ms,
+                first_eligible_event_ts_ms, dispatch_ts_ms, last_error, created_at_ms, updated_at_ms
+            ) VALUES (
+                :outbox_id, :dedup_key, :setup_id, :setup_version, :symbol, :side, :mode, :state,
+                :attempts, :telegram_text, :valid_entry_low, :valid_entry_high,
+                :candidate_exec_price, :quote_side, :confirmation_ts_ms,
+                :first_eligible_event_ts_ms, :dispatch_ts_ms, :last_error, :created_at_ms, :updated_at_ms
+            )
+            """,
+            item,
+        )
+        return cur.rowcount == 1
+
+    def get_outbox(self, outbox_id: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM zf_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_outbox(self, states: tuple[str, ...] | None = None, symbol: str | None = None) -> list[dict]:
+        clauses, params = [], []
+        if states:
+            clauses.append(f"state IN ({','.join('?' for _ in states)})")
+            params.extend(states)
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(f"SELECT * FROM zf_outbox {where} ORDER BY created_at_ms", params).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_outbox_state(self, outbox_id: str, state: str, now_ms: int, *,
+                            attempts: int | None = None, dispatch_ts_ms: int | None = None,
+                            last_error: str | None = None) -> None:
+        fields = ["state = ?", "updated_at_ms = ?"]
+        params: list[Any] = [state, now_ms]

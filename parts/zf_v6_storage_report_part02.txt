@@ -1,0 +1,150 @@
+        report["page_size"] = one("PRAGMA page_size")
+        report["page_count"] = one("PRAGMA page_count")
+        report["freelist_count"] = one("PRAGMA freelist_count")
+        report["auto_vacuum"] = one("PRAGMA auto_vacuum")
+        report["wal_autocheckpoint"] = one("PRAGMA wal_autocheckpoint")
+        report["schema_version"] = one("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+
+        tables: dict[str, Any] = {}
+        names = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()]
+        for name in names:
+            entry: dict[str, Any] = {}
+            try:
+                entry["rows"] = conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+            except sqlite3.Error as exc:
+                entry["error"] = str(exc)
+            entry["protected"] = name in PROTECTED_TABLES
+            tables[name] = entry
+        report["tables"] = tables
+
+        # Exact per-object byte usage (dbstat is compiled in on Railway's CPython builds;
+        # when unavailable we say so instead of estimating).
+        objects: list[dict[str, Any]] = []
+        try:
+            for row in conn.execute(
+                "SELECT name, sum(pgsize) AS sz FROM dbstat GROUP BY name ORDER BY sz DESC LIMIT ?",
+                (top_objects,),
+            ).fetchall():
+                objects.append({"name": row["name"], "bytes": row["sz"], "mib": _mb(row["sz"])})
+            report["largest_objects"] = objects
+            total_dbstat = conn.execute("SELECT sum(pgsize) FROM dbstat").fetchone()[0]
+            report["dbstat_total_bytes"] = total_dbstat
+            report["largest_objects_note"] = "exact page-level bytes (dbstat)"
+        except sqlite3.Error as exc:
+            report["largest_objects"] = []
+            report["largest_objects_note"] = f"dbstat unavailable ({exc}); sizes not estimated"
+
+        # Growth evidence for the known producer
+        ar: dict[str, Any] = {}
+        try:
+            ar["rows"] = conn.execute("SELECT count(*) FROM zf_agent_reports").fetchone()[0]
+            agg = conn.execute(
+                "SELECT avg(length(reports_json)) a, min(length(reports_json)) mn, "
+                "max(length(reports_json)) mx, min(snapshot_ts_ms) oldest, max(snapshot_ts_ms) newest "
+                "FROM zf_agent_reports").fetchone()
+            ar["avg_reports_json_bytes"] = int(agg["a"]) if agg["a"] else 0
+            ar["min_reports_json_bytes"] = agg["mn"] or 0
+            ar["max_reports_json_bytes"] = agg["mx"] or 0
+            ar["oldest_snapshot_ts_ms"] = agg["oldest"]
+            ar["newest_snapshot_ts_ms"] = agg["newest"]
+            ar["distinct_setups"] = conn.execute(
+                "SELECT count(DISTINCT setup_id || ':v' || setup_version) FROM zf_agent_reports").fetchone()[0]
+            if agg["oldest"] and agg["newest"] and agg["newest"] > agg["oldest"]:
+                span_ms = agg["newest"] - agg["oldest"]
+                ar["span_hours"] = round(span_ms / 3_600_000, 3)
+                ar["rows_per_hour"] = round(ar["rows"] / (span_ms / 3_600_000), 1)
+            now = int(time.time() * 1000)
+            for label, window in (("last_hour", 3_600_000), ("last_day", 86_400_000)):
+                ar[f"rows_{label}"] = conn.execute(
+                    "SELECT count(*) FROM zf_agent_reports WHERE snapshot_ts_ms >= ?",
+                    (now - window,)).fetchone()[0]
+            ar["estimated_bytes"] = ar["rows"] * ar["avg_reports_json_bytes"]
+            ar["estimated_mib"] = _mb(ar["estimated_bytes"])
+        except sqlite3.Error as exc:
+            ar["error"] = str(exc)
+        report["agent_reports"] = ar
+
+        # Setup / outbox / event inventory (protected state - reported, never touched)
+        inv: dict[str, Any] = {}
+        try:
+            inv["setups_total"] = conn.execute("SELECT count(*) FROM zf_setups").fetchone()[0]
+            inv["setups_by_status"] = {
+                r["engine_status"]: r["n"] for r in conn.execute(
+                    "SELECT engine_status, count(*) n FROM zf_setups GROUP BY engine_status").fetchall()
+            }
+            inv["outbox_by_state"] = {
+                r["state"]: r["n"] for r in conn.execute(
+                    "SELECT state, count(*) n FROM zf_outbox GROUP BY state").fetchall()
+            }
+            inv["signals"] = conn.execute("SELECT count(*) FROM zf_signals").fetchone()[0]
+            inv["events"] = conn.execute("SELECT count(*) FROM zf_events").fetchone()[0]
+            inv["shadow_comparisons"] = conn.execute(
+                "SELECT count(*) FROM zf_shadow_comparisons").fetchone()[0]
+        except sqlite3.Error as exc:
+            inv["error"] = str(exc)
+        report["inventory"] = inv
+
+        report["findings"] = _findings(report)
+        report["recovery_proposal"] = recovery_proposal(report)
+        return report
+    finally:
+        conn.close()
+
+
+def _findings(report: dict[str, Any]) -> list[str]:
+    """Evidence-derived statements only - every line is computed from the measured values."""
+    out: list[str] = []
+    ar = report.get("agent_reports") or {}
+    tables = report.get("tables") or {}
+    if ar.get("rows"):
+        share = ""
+        if report.get("sqlite_total_bytes"):
+            pct = ar.get("estimated_bytes", 0) / report["sqlite_total_bytes"] * 100
+            share = f" (~{pct:.1f}% of the SQLite files)"
+        out.append(
+            f"zf_agent_reports holds {ar['rows']} rows across {ar.get('distinct_setups')} setups, "
+            f"avg {ar.get('avg_reports_json_bytes')} B each ~= {ar.get('estimated_mib')} MiB{share}."
+        )
+        if ar.get("rows_per_hour"):
+            newest = ar.get("newest_snapshot_ts_ms") or 0
+            age_min = (report.get("generated_at_ms", 0) - newest) / 60000 if newest else None
+            freshness = (
+                f"newest snapshot is {age_min:.1f} min old" if age_min is not None and age_min >= 0
+                else "newest snapshot timestamp is in the future relative to this host clock"
+            )
+            out.append(
+                f"Over the recorded span ({ar.get('span_hours')} h) it averaged ~{ar['rows_per_hour']} "
+                f"rows/hour; {ar.get('rows_last_hour')} rows in the last hour and "
+                f"{ar.get('rows_last_day')} in the last 24h by this host's clock ({freshness})."
+            )
+    wal = report.get("wal_bytes", 0)
+    if wal and wal > 0:
+        out.append(f"WAL file is {report.get('wal_mib')} MiB "
+                   f"(journal_mode={report.get('journal_mode')}, wal_autocheckpoint={report.get('wal_autocheckpoint')}).")
+    else:
+        out.append(f"No WAL growth observed (wal_bytes={wal}, journal_mode={report.get('journal_mode')}).")
+    jm = report.get("journal_bytes", -1)
+    if isinstance(jm, int) and jm > 0:
+        out.append(f"A rollback journal file exists: {report.get('journal_mib')} MiB.")
+    for name in ("zf_event_log", "zf_events", "zf_outbox", "zf_signals", "zf_shadow_comparisons"):
+        entry = tables.get(name) or {}
+        if "rows" in entry:
+            out.append(f"{name}: {entry['rows']} rows (protected audit/dedup state - never pruned).")
+    vol = report.get("volume") or {}
+    if vol.get("used_percent") is not None:
+        out.append(f"Volume {vol.get('path')}: {vol.get('used_percent')}% used, "
+                   f"{vol.get('free_mib')} MiB free of {vol.get('total_mib')} MiB.")
+    return out
+
+
+def recovery_proposal(report: dict[str, Any]) -> dict[str, Any]:
+    """Smallest safe recovery, derived from the measured report. PROPOSAL ONLY - nothing runs."""
+    ar = report.get("agent_reports") or {}
+    steps: list[dict[str, Any]] = [
+        {
+            "step": 1,
+            "action": "BACKUP (non-destructive, consistent)",
+            "detail": ("Use the SQLite online backup API to copy the database to a file OUTSIDE the "
+                       "volume (or to operator-controlled storage) BEFORE any other step. "
+                       "python -c \"from zf_v6.storage_report import backup_database; "

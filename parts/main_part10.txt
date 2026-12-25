@@ -1,0 +1,150 @@
+    specs = {}
+    fn = getattr(ct, "symbol_spec", None)
+    if not callable(fn):
+        return specs
+    for sym in SYMBOLS:
+        s = fn(sym)
+        if s:
+            specs[sym] = s
+    return specs
+
+
+def _zf_refresh_unified_correlation_ids(db) -> list[str]:
+    """Persist the correlation ids ("<setup_id>:v<version>") of every persisted Unified v6.1
+    contract on the confirmation box (state.json). The legacy pipeline uses this set to
+    recognize records that track a persisted Unified contract (Task 21 notification-authority
+    cutover: Unified is the sole user-facing Telegram authority for them)."""
+    try:
+        ids = sorted({f"{r['setup_id']}:v{r['setup_version']}" for r in db.list_setups()})
+    except Exception as e:
+        log.warning("zf_v6 correlation id refresh failed: %s", e)
+        ids = None
+    if ids is not None:
+        box = confirmation.ensure_state(state)
+        box["unifiedCorrelationIds"] = ids
+    return ids or []
+
+
+def _get_zf():
+    """Initialize SQLite + UnifiedV6Pipeline lazily or at startup.
+
+    Startup resilience (Section 4):
+    - If SQLite init or migration fails, NEVER corrupts/touches state.json and NEVER silently
+      permits unsafe unified execution.
+    - Sets `_ZF_RUNTIME["init_error"]` explicitly and raises RuntimeError ONLY to unified callers;
+      in LEGACY_COMPATIBILITY / UNIFIED_SHADOW, `main()`, `/health`, and the existing confirmation
+      pipeline keep operating safely!
+    """
+    if _ZF_RUNTIME["engine"] is None:
+        cfg = zf_load_config(DATA)
+        _ZF_RUNTIME["config"] = cfg
+        try:
+            db = ZFDatabase(cfg.db_path)
+            eng = UnifiedV6Pipeline(db, cfg)
+            _ZF_RUNTIME["db"] = db
+            _ZF_RUNTIME["engine"] = eng
+            _ZF_RUNTIME["queue"] = OrderedEventQueue(maxsize=cfg.event_queue_maxsize, max_clock_skew_ms=cfg.max_clock_skew_ms)
+            _ZF_RUNTIME["cache"] = EventMarketCache()
+            _ZF_RUNTIME["outbox"] = OutboxDispatcher(db, cfg)
+            _ZF_RUNTIME["post_signal"] = PostSignalMonitor(db)
+            _ZF_RUNTIME["latency"] = LatencyTracker()
+            _ZF_RUNTIME["init_error"] = None
+            _zf_refresh_unified_correlation_ids(db)
+            db_info = db.readiness_info()
+            c_cfg = confirmation.settings()
+            live_check = zf_check_live_readiness(cfg, _zf_broker_specs())
+            log.info(
+                "zf_v6 ready: operating_mode=%s zf_mode=%s live_enter_now=%s allow_legacy_v6=%s "
+                "db_path=%s db_source=%s journal_mode=%s schema_v=%d live_ready=%s blockers=%s",
+                cfg.operating_mode, cfg.mode, cfg.live_enter_now_enabled, c_cfg.allow_legacy_v6,
+                db_info["path"], cfg.db_path_source, db_info["journal_mode"], db_info["schema_version"],
+                live_check["ready"], live_check["blockers"],
+            )
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            _ZF_RUNTIME["init_error"] = err
+            log.critical(
+                "zf_v6 SQLite init/migration FAILED (state.json untouched; unified engine disabled/fail-closed): "
+                "operating_mode=%s db_path=%s error=%s",
+                cfg.operating_mode, cfg.db_path, err,
+            )
+            raise RuntimeError(f"Unified v6.1 SQLite unavailable ({err})") from exc
+    return _ZF_RUNTIME["db"], _ZF_RUNTIME["engine"]
+
+
+def _get_zf_safe():
+    """Return (db, engine, init_error) without crashing callers when unified DB is degraded."""
+    try:
+        db, eng = _get_zf()
+        return db, eng, None
+    except Exception as exc:
+        return None, None, _ZF_RUNTIME.get("init_error") or f"{type(exc).__name__}: {exc}"
+
+
+def _zf_symbol_spec(symbol: str, digits: int) -> SymbolSpec:
+    raw_spec = ct.symbol_spec(symbol)
+    if raw_spec:
+        return SymbolSpec.from_digits(
+            symbol,
+            int(raw_spec["digits"]),
+            pip_position=int(raw_spec["pip_position"]),
+            tick_size=raw_spec["tick_size"],
+        )
+    return default_symbol_spec(symbol, digits)
+
+
+def _on_spot_event(meta: dict) -> None:
+    """Read-only cTrader SPOT_EVENT listener: enqueues EVERY tick in strict chronological order
+    with independent per-side BID/ASK timestamps and connection epoch (NO latest-quote coalescing!).
+    Overflow fails closed in OrderedEventQueue."""
+    _get_zf()
+    q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+    sid = meta.get("symbolId")
+    sym = next((name for name, s in ct.symbols.items() if s == sid), None)
+    if not sym:
+        return
+    bid, ask = meta.get("bid"), meta.get("ask")
+    if not (bid and ask):
+        return
+    q.push_tick(
+        sym,
+        bid,
+        ask,
+        meta.get("timestamp_ms"),
+        meta.get("received_ms") or now_ms(),
+        int(meta.get("broker_sequence") or 0),
+        event_id=meta.get("event_id"),
+        bid_broker_ts_ms=meta.get("bid_broker_ts_ms"),
+        ask_broker_ts_ms=meta.get("ask_broker_ts_ms"),
+        bid_receive_ts_ms=meta.get("bid_receive_ts_ms"),
+        ask_receive_ts_ms=meta.get("ask_receive_ts_ms"),
+        last_bid_update_event_id=meta.get("last_bid_update_event_id"),
+        last_ask_update_event_id=meta.get("last_ask_update_event_id"),
+        quote_pair_skew_ms=meta.get("quote_pair_skew_ms"),
+        quote_validity=meta.get("quote_validity", "VALID"),
+        connection_epoch=int(meta.get("connection_epoch") or 0),
+        local_ingress_sequence=int(meta.get("local_ingress_sequence") or meta.get("sequence") or 0),
+        broker_sequence=meta.get("broker_sequence"),
+    )
+
+
+def _on_bar_close_event(sid: int, tf: str, bar_tuple: tuple, recv_ms: int) -> None:
+    """Prompt trendbar-close listener (Phase 5D): delivers finalized closed bars to OrderedEventQueue
+    immediately on rollover — ZERO 60s wait for periodic cache refresh!"""
+    _get_zf()
+    sym = next((name for name, s in ct.symbols.items() if s == sid), None)
+    if not sym:
+        return
+    bar = ZFBar.from_tuple(tf, bar_tuple, recv_ms)
+    if bar.closed:
+        _ZF_RUNTIME["queue"].push_bar_close(sym, bar, recv_ms)
+
+
+async def _zf_warm_symbol_cache(symbol: str, bid: float, now: int) -> None:
+    """Warm & sync the in-memory closed-bar cache (plus twin SMT partner bars) BEFORE hot-path tick eval."""
+    _, engine = _get_zf()
+    cache: EventMarketCache = _ZF_RUNTIME["cache"]
+    q: OrderedEventQueue = _ZF_RUNTIME["queue"]
+    m1_raw = await history(symbol, "M1", 120, bid, now)
+    m5_raw = await history(symbol, "M5", 100, bid, now)
+    m15_raw = await history(symbol, "M15", 64, bid, now)

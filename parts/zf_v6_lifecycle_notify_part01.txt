@@ -1,0 +1,150 @@
+"""Unified-owned non-entry lifecycle notifications (Task 21).
+
+Unified v6.1 becomes the sole user-facing Telegram authority for the complete lifecycle of
+every structured Gemini v6.1 contract:
+
+1. SETUP REGISTERED — WATCHING            (registration_ack.py, PR51)
+2. ZONE TOUCHED — WAIT FOR CONFIRMATION   (this module)
+3. TECHNICALLY CONFIRMED — WAIT FOR VALID ENTRY (this module)
+4. REAL CONFIRMATION — ENTER NOW          (existing Unified ticket + outbox, authority label added)
+5. MISSED ENTRY — DO NOT CHASE            (this module)
+6. SETUP INVALIDATED / EXPIRED — DO NOT ENTER (this module)
+7. NEEDS NEW ANALYSIS — DO NOT ENTER      (this module)
+
+All non-entry notifications are informational: they never set setup_valid /
+confirmation_complete / execution_valid, never create entry or dispatch evidence, never
+modify the registered zone and never authorize ENTER NOW. They are enqueued through the
+EXISTING transactional outbox (deterministic ``NOTIF:<kind>:<setup_id>:v<version>`` ids,
+INSERT OR IGNORE -> exactly one logical event per setup_id + setup_version + transition
+identity) plus a durable ``zf_events`` record. Dispatch reuses the PR51 informational
+delivery state machine (IN_FLIGHT -> SENT on Telegram ACK, AMBIGUOUS_MANUAL_CHECK on
+exception/non-ACK, no blind retry). No replay of old current states during service startup:
+only genuinely observed transitions or newly registered contracts may generate messages.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+NOTIF_OUTBOX_PREFIX = "NOTIF:"
+
+KIND_ZONE_TOUCHED = "ZONE_TOUCHED"
+KIND_TECHNICALLY_CONFIRMED = "TECHNICALLY_CONFIRMED"
+KIND_MISSED_ENTRY = "MISSED_ENTRY"
+KIND_INVALIDATED = "INVALIDATED"
+KIND_EXPIRED = "EXPIRED"
+KIND_NEEDS_REANALYSIS = "NEEDS_REANALYSIS"
+
+
+def notif_outbox_id(kind: str, setup_id: str, setup_version: int, event_identity: str | int | None = None) -> str:
+    """Deterministic outbox id (outbox PRIMARY KEY -> idempotent enqueue).
+
+    ``event_identity`` is the stable persisted transition identity where one exists
+    (technical_confirmation_ts_ms for TECHNICALLY_CONFIRMED); otherwise the id is stable
+    per setup_id + setup_version ("emit once").
+    """
+    base = f"{NOTIF_OUTBOX_PREFIX}{kind}:{setup_id}:v{setup_version}"
+    return f"{base}:{event_identity}" if event_identity is not None else base
+
+
+def notif_dedup_key(kind: str, setup_id: str, setup_version: int, event_identity: str | int | None = None) -> str:
+    base = f"{setup_id}:v{setup_version}:NOTIF:{kind}"
+    return f"{base}:{event_identity}" if event_identity is not None else base
+
+
+def is_lifecycle_notification(item: dict[str, Any]) -> bool:
+    return str(item.get("outbox_id", "")).startswith(NOTIF_OUTBOX_PREFIX)
+
+
+def _zone_line(contract: dict[str, Any]) -> str:
+    lv = contract["original_levels"]
+    return f"{lv['real_zone_low']}–{lv['real_zone_high']}"
+
+
+def build_zone_touched_text(contract: dict[str, Any]) -> str:
+    ident = contract["identity"]
+    return "\n".join([
+        "UNIFIED v6.1 — ZONE TOUCHED",
+        f"Setup: {ident['setup_id']} · v{ident['setup_version']}",
+        f"Symbol / side: {ident['symbol']} / {ident['side']}",
+        f"Registered zone: {_zone_line(contract)}",
+        "Status: WAIT FOR CONFIRMATION",
+        "No entry is authorized yet.",
+    ])
+
+
+def build_technically_confirmed_text(contract: dict[str, Any], blocker: str | None = None) -> str:
+    ident = contract["identity"]
+    lines = [
+        "UNIFIED v6.1 — TECHNICALLY CONFIRMED",
+        f"Setup: {ident['setup_id']} · v{ident['setup_version']}",
+        "Status: WAIT FOR VALID ENTRY",
+        "Technical confirmation is complete, but the entry is not currently executable.",
+    ]
+    if blocker:
+        lines.append(f"Entry blocker: {blocker}")
+    lines.append("Do not enter yet.")
+    return "\n".join(lines)
+
+
+def build_missed_entry_text(contract: dict[str, Any], reason: str | None = None) -> str:
+    ident = contract["identity"]
+    lines = [
+        "UNIFIED v6.1 — MISSED ENTRY",
+        f"Setup: {ident['setup_id']} · v{ident['setup_version']}",
+        "DO NOT CHASE.",
+    ]
+    if reason:
+        lines.append(reason)
+    return "\n".join(lines)
+
+
+def build_invalidated_text(contract: dict[str, Any], reason: str | None = None) -> str:
+    ident = contract["identity"]
+    return "\n".join([
+        "UNIFIED v6.1 — SETUP INVALIDATED",
+        f"Setup: {ident['setup_id']} · v{ident['setup_version']}",
+        f"Reason: {reason or 'invalidated'}",
+        "DO NOT ENTER.",
+    ])
+
+
+def build_expired_text(contract: dict[str, Any]) -> str:
+    ident = contract["identity"]
+    return "\n".join([
+        "UNIFIED v6.1 — EXPIRED",
+        f"Setup: {ident['setup_id']} · v{ident['setup_version']}",
+        "DO NOT ENTER.",
+    ])
+
+
+def build_needs_reanalysis_text(contract: dict[str, Any], reason: str | None = None) -> str:
+    ident = contract["identity"]
+    return "\n".join([
+        "UNIFIED v6.1 — NEEDS NEW ANALYSIS",
+        f"Setup: {ident['setup_id']} · v{ident['setup_version']}",
+        f"Symbol / side: {ident['symbol']} / {ident['side']}",
+        "Status: NEEDS_REANALYSIS — DO NOT ENTER.",
+        f"Reason: {reason or 'request Gemini reanalysis'}",
+        "This setup version is no longer monitored.",
+        "Request a fresh Gemini analysis. No entry is authorized.",
+    ])
+def build_notification_text(contract: dict[str, Any], kind: str, *,
+                            reason: str | None = None, blocker: str | None = None) -> str:
+    if kind == KIND_ZONE_TOUCHED:
+        return build_zone_touched_text(contract)
+    if kind == KIND_TECHNICALLY_CONFIRMED:
+        return build_technically_confirmed_text(contract, blocker)
+    if kind == KIND_MISSED_ENTRY:
+        return build_missed_entry_text(contract, reason)
+    if kind == KIND_INVALIDATED:
+        return build_invalidated_text(contract, reason)
+    if kind == KIND_EXPIRED:
+        return build_expired_text(contract)
+    if kind == KIND_NEEDS_REANALYSIS:
+        return build_needs_reanalysis_text(contract, reason)
+    raise ValueError(f"unknown lifecycle notification kind: {kind!r}")
+
+
+def select_lifecycle_notification(*,
+                                  enter_now: bool,

@@ -1,0 +1,150 @@
+"""Phase 4: Real-time market observation, DST-aware session clock, and feed integrity checks.
+
+- Bid OHLC is used for ALL structural analysis.
+- ASK is used for executable BUY quotes; BID is used for executable SELL quotes.
+- Forming candles are NEVER treated as finalized candles.
+- Strategy session logic uses America/New_York (DST automatic).
+- Display timestamps use Europe/Tirane (DST automatic).
+- Any unreliable data condition blocks entry (fail-closed).
+"""
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from .decimal_utils import SymbolSpec, fmt_price, to_decimal
+
+NY = ZoneInfo("America/New_York")
+TIRANA = ZoneInfo("Europe/Tirane")
+MIN_MS = 60_000
+TF_MS = {
+    "M1": 1 * MIN_MS,
+    "M5": 5 * MIN_MS,
+    "M15": 15 * MIN_MS,
+    "M30": 30 * MIN_MS,
+    "H1": 60 * MIN_MS,
+    "H4": 240 * MIN_MS,
+    "D1": 1440 * MIN_MS,
+    "W1": 7 * 1440 * MIN_MS,
+}
+ALL_TFS = tuple(TF_MS.keys())
+
+
+@dataclass(frozen=True)
+class Tick:
+    symbol: str
+    bid: Decimal
+    ask: Decimal
+    timestamp_ms: int | None
+    received_ms: int
+    sequence: int = 0
+    # Independent per-side quote integrity fields (Phase 5B.3)
+    event_id: str | None = None
+    bid_broker_ts_ms: int | None = None
+    ask_broker_ts_ms: int | None = None
+    bid_receive_ts_ms: int | None = None
+    ask_receive_ts_ms: int | None = None
+    last_bid_update_event_id: str | None = None
+    last_ask_update_event_id: str | None = None
+    quote_pair_skew_ms: int | None = None
+    quote_validity: str = "VALID"
+    connection_epoch: int = 0
+    local_ingress_sequence: int = 0
+    broker_sequence: int | None = None  # None when broker does not supply one!
+
+    @property
+    def spread(self) -> Decimal:
+        return self.ask - self.bid
+
+    @property
+    def effective_ts_ms(self) -> int:
+        return self.timestamp_ms if self.timestamp_ms is not None else self.received_ms
+
+    def bid_age_ms(self, now_ms: int) -> int | None:
+        rx = self.bid_receive_ts_ms if self.bid_receive_ts_ms is not None else self.received_ms
+        return now_ms - rx if rx is not None else None
+
+    def ask_age_ms(self, now_ms: int) -> int | None:
+        rx = self.ask_receive_ts_ms if self.ask_receive_ts_ms is not None else self.received_ms
+        return now_ms - rx if rx is not None else None
+
+    @classmethod
+    def from_raw(
+        cls,
+        symbol: str,
+        bid,
+        ask,
+        timestamp_ms: int | None,
+        received_ms: int,
+        sequence: int = 0,
+        *,
+        event_id: str | None = None,
+        bid_broker_ts_ms: int | None = None,
+        ask_broker_ts_ms: int | None = None,
+        bid_receive_ts_ms: int | None = None,
+        ask_receive_ts_ms: int | None = None,
+        last_bid_update_event_id: str | None = None,
+        last_ask_update_event_id: str | None = None,
+        quote_pair_skew_ms: int | None = None,
+        quote_validity: str = "VALID",
+        connection_epoch: int = 0,
+        local_ingress_sequence: int = 0,
+        broker_sequence: int | None = None,
+    ) -> "Tick":
+        b_rx = bid_receive_ts_ms if bid_receive_ts_ms is not None else received_ms
+        a_rx = ask_receive_ts_ms if ask_receive_ts_ms is not None else received_ms
+        skew = quote_pair_skew_ms if quote_pair_skew_ms is not None else abs(b_rx - a_rx)
+        ev_id = event_id or f"T:{symbol.upper()}:{timestamp_ms}:{broker_sequence if broker_sequence is not None else sequence}:{bid}:{ask}"
+        return cls(
+            symbol=symbol.upper(),
+            bid=to_decimal(bid),
+            ask=to_decimal(ask),
+            timestamp_ms=timestamp_ms,
+            received_ms=received_ms,
+            sequence=broker_sequence if broker_sequence is not None else sequence,
+            event_id=ev_id,
+            bid_broker_ts_ms=bid_broker_ts_ms if bid_broker_ts_ms is not None else timestamp_ms,
+            ask_broker_ts_ms=ask_broker_ts_ms if ask_broker_ts_ms is not None else timestamp_ms,
+            bid_receive_ts_ms=b_rx,
+            ask_receive_ts_ms=a_rx,
+            last_bid_update_event_id=last_bid_update_event_id or ev_id,
+            last_ask_update_event_id=last_ask_update_event_id or ev_id,
+            quote_pair_skew_ms=skew,
+            quote_validity=quote_validity,
+            connection_epoch=connection_epoch,
+            local_ingress_sequence=local_ingress_sequence or sequence,
+            broker_sequence=broker_sequence,
+        )
+
+
+@dataclass(frozen=True)
+class Bar:
+    tf: str
+    open_ms: int
+    close_ms: int
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: Decimal
+    closed: bool = True
+
+    @property
+    def bar_id(self) -> str:
+        return f"{self.tf}:{self.open_ms}"
+
+    @property
+    def is_bullish(self) -> bool:
+        return self.close > self.open
+
+    @property
+    def is_bearish(self) -> bool:
+        return self.close < self.open
+
+    @property
+    def body(self) -> Decimal:
+        return abs(self.close - self.open)
+
+    @property
+    def range(self) -> Decimal:
+        return self.high - self.low

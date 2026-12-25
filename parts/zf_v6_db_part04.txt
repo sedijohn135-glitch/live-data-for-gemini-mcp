@@ -1,0 +1,13 @@
+            "path": str(self.db_path),
+            "exists": self.db_path.exists(),
+            "wal_exists": Path(str(self.db_path) + "-wal").exists(),
+            "journal_mode": str(jm[0]) if jm else "unknown",
+            "schema_version": self.schema_version(),
+        }
+
+
+def _split_sql(sql: str) -> list[str]:
+    """Split a migration SQL script into executable statements, ignoring comment-only fragments."""
+    cleaned_lines = [line for line in sql.splitlines() if not line.strip().startswith("--")]
+    cleaned = "\n".join(cleaned_lines)
+    return [part.strip() for part in cleaned.split(";") if part.strip()]

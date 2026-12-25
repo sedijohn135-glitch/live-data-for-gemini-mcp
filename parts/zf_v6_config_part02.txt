@@ -1,0 +1,24 @@
+        max_tick_age_ms=_int("ZF_V6_MAX_TICK_AGE_MS", 30_000, 1_000, 300_000),
+        max_candle_lag_ms=_int("ZF_V6_MAX_CANDLE_LAG_MS", 180_000, 60_000, 900_000),
+        max_clock_skew_ms=_int("ZF_V6_MAX_CLOCK_SKEW_MS", 5_000, 0, 60_000),
+        shadow_compare_legacy_05r=_bool("ZF_V6_SHADOW_LEGACY_COMPARE", True),
+        allow_legacy_watch_enter_now=False,
+        daily_loss_cooldown_enabled=_bool("ZF_V6_DAILY_LOSS_COOLDOWN_ENABLED", True),
+        daily_loss_cooldown_after=_int("ZF_V6_DAILY_LOSS_COOLDOWN_AFTER", 2, 1, 20),
+        paper_dev_profile=_env("ZF_V6_PAPER_DEV_PROFILE", ""),
+        require_news_calendar=_bool("ZF_V6_REQUIRE_NEWS_CALENDAR", True),
+        require_spread_baseline=_bool("ZF_V6_REQUIRE_SPREAD_BASELINE", False),
+        spread_anomaly_multiple=float(_env("ZF_V6_SPREAD_ANOMALY_MULT", "4.0") or "4.0"),
+        event_queue_maxsize=_int("ZF_V6_EVENT_QUEUE_MAXSIZE", 1024, 16, 65536),
+    )
+
+    # Hard fail-closed guard: even if someone sets OPERATING_MODE=UNIFIED_LIVE, ZF_V6_MODE=live,
+    # and ZF_V6_LIVE_ENTER_NOW=true, refuse live delivery if C01-C14 policy approvals are missing.
+    if cfg.operating_mode == "UNIFIED_LIVE" and cfg.live_enter_now_enabled:
+        check = check_unified_live_readiness(cfg)
+        if not check["ready"]:
+            # Note: broker tick_size_verified is also checked live at runtime in main.py/dispatch.
+            policy_blockers = [b for b in check["blockers"] if "APPROVED_LIVE_POLICIES" in b]
+            if policy_blockers:
+                return ZFConfig(**{**cfg.__dict__, "mode": "paper", "live_enter_now_enabled": False})
+    return cfg

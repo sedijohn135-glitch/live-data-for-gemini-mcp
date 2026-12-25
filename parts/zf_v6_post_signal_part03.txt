@@ -1,0 +1,150 @@
+        if now_ms - entry_t > first30.AFTER_MS:
+            return {"agent": first30.SPEC.name, "key": "first30", "status": "NOT_APPLICABLE",
+                    "summary": "outside first 30-minute window", "falseConfirmation": False}
+        trade = {"entry": {"px": entry_px, "t": entry_t}}
+        ctx = {"setup": st, "geo": g, "trade": trade, "m5": [flip(b, g.s) for b in _bars_to_tuples(bars_m5)]}
+        self.invocations["first30"] += 1
+        rep = call(first30, ctx)
+        rep["ledger_scope"] = "REAL_USER_TRADE" if row["status"] == "USER_CONFIRMED_ENTRY" else "HYPOTHETICAL_OR_PAPER"
+        return rep
+
+    def run_stop_hunt_hunter(
+        self,
+        *,
+        parent_setup_id: str,
+        symbol: str,
+        side: str,
+        zone_low: float,
+        zone_high: float,
+        entry: float,
+        sl: float,
+        tp1: float,
+        bars_m1: list[Bar],
+        bars_m5: list[Bar],
+        hunt_from_ms: int,
+        hunt_until_ms: int,
+        now_ms: int,
+        digits: int = 2,
+    ) -> dict:
+        """Actually invoke confirmation/agents/hunter.py::run().
+        Any detected trap candidate is registered strictly as ADVISORY_CANDIDATE (NEVER auto-authorized!).
+        """
+        direction = "BUY" if side.upper() in ("LONG", "BUY") else "SELL"
+        st = {
+            "setupId": f"{parent_setup_id}-SH", "symbol": symbol.upper(), "direction": direction,
+            "digits": digits, "timestamp": hunt_from_ms, "source": "WATCH_V6_UNIFIED",
+            "zoneLow": zone_low, "zoneHigh": zone_high, "entry": entry, "stopLoss": sl,
+            "takeProfits": [tp1], "invalidation": sl, "timeframe": "M5",
+        }
+        g = geo(st)
+        ctx = {
+            "setup": st, "geo": g,
+            "m1": [flip(b, g.s) for b in _bars_to_tuples(bars_m1)],
+            "m5": [flip(b, g.s) for b in _bars_to_tuples(bars_m5)],
+            "hunt": {"from": hunt_from_ms, "until": hunt_until_ms},
+            "now": now_ms,
+        }
+        self.invocations["hunter"] += 1
+        rep = call(hunter, ctx)
+        if rep.get("trapDetected"):
+            cand = self.register_derived_candidate(
+                parent_setup_id=parent_setup_id, suffix="-SH",
+                symbol=symbol, side=side,
+                reason=f"hunter.py trap reclaim detected: {rep.get('summary')}",
+                now_ms=now_ms,
+            )
+            rep["advisory_candidate_record_id"] = cand["record_id"]
+            rep["auto_authorize_allowed"] = False
+        return rep
+
+    def record_accountant_outcome(
+        self,
+        *,
+        ledger_kind: str,
+        setup_id: str,
+        setup_version: int,
+        worked: bool,
+        entered: bool,
+        now_ms: int,
+        board: dict[str, str] | None = None,
+    ) -> dict:
+        """Actually invoke confirmation/agents/accountant.py::pay() inside the isolated ledger!
+        NEVER mixes hypothetical/paper losses into `user_confirmed` (production loss limit source)!
+        """
+        if ledger_kind not in self.ledgers:
+            raise ValueError(f"Unknown ledger_kind {ledger_kind!r}; expected one of {sorted(self.ledgers)}")
+        box = self.ledgers[ledger_kind]
+        rec = {
+            "paid": False, "updated": now_ms, "enterSent": entered,
+            "setup": {"timestamp": now_ms, "setupId": f"{setup_id}:v{setup_version}"},
+            "board": board or {},
+        }
+        self.invocations["accountant"] += 1
+        accountant.pay(box, rec, worked, now_ms)
+        return {
+            "ledger_kind": ledger_kind,
+            "day": accountant.day_key(now_ms),
+            "month": accountant.month_key(now_ms),
+            "score": box["score"],
+            "counts_toward_real_daily_loss_limit": (ledger_kind == "user_confirmed"),
+        }
+
+    def user_confirmed_daily_losses(self, now_ms: int) -> int:
+        """Return ONLY actual user-confirmed losing manual trades for today (Tirana time)!
+        Hypothetical/paper losses NEVER count here!
+        """
+        dk = accountant.day_key(now_ms)
+        day_sc = self.ledgers["user_confirmed"]["daily"].get(dk)
+        return int(day_sc["entered"][1]) if day_sc else 0
+
+    def evaluate_hypothetical_outcome(
+        self,
+        setup_id: str,
+        setup_version: int,
+        bars_m1: list[Bar],
+        now_ms: int,
+        *,
+        digits: int = 2,
+    ) -> dict:
+        """Track alert reference price strictly as HYPOTHETICAL_OUTCOME (never overwrites real user fills!)."""
+        rid = f"PS:{setup_id}:v{setup_version}"
+        row = self.db.get_post_signal(rid)
+        if row is None:
+            raise KeyError(f"Post-signal record not found: {rid}")
+        if row["status"] in ("USER_CONFIRMED_ENTRY", "ACTUAL_CONFIRMED_EXIT"):
+            return row
+
+        ref = to_decimal(row["reference_alert_price"])
+        sl = to_decimal(row["sl"])
+        tp1 = to_decimal(row["tp1"])
+        s = 1 if row["side"] == "LONG" else -1
+        risk = abs(ref - sl)
+        mae = Decimal("0")
+        mfe = Decimal("0")
+        outcome = "OPEN_HYPOTHETICAL"
+        for b in bars_m1:
+            if b.close_ms < row["created_at_ms"]:
+                continue
+            fav = (b.high - ref) if s > 0 else (ref - b.low)
+            adv = (b.low - ref) if s > 0 else (ref - b.high)
+            if risk > 0:
+                mfe = max(mfe, fav / risk)
+                mae = min(mae, adv / risk)
+            hit_sl = (b.low <= sl) if s > 0 else (b.high >= sl)
+            hit_tp1 = (b.high >= tp1) if s > 0 else (b.low <= tp1)
+            if hit_sl:
+                outcome = "HYPOTHETICAL_SL"
+                break
+            if hit_tp1:
+                outcome = "HYPOTHETICAL_TP1"
+                break
+
+        notes = json.loads(row["notes_json"])
+        notes["is_real_trade"] = False
+        notes["label"] = "HYPOTHETICAL_OUTCOME_NOT_REAL_FILL"
+        row.update({
+            "status": "HYPOTHETICAL_OUTCOME",
+            "hypothetical_outcome": outcome,
+            "hypothetical_mae_r": str(mae.quantize(Decimal("0.01"))),
+            "hypothetical_mfe_r": str(mfe.quantize(Decimal("0.01"))),
+            "notes_json": json.dumps(notes),

@@ -1,0 +1,29 @@
+                "symbol": r["symbol"],
+                "side": r["side"],
+                "engine_status": r["engine_status"],
+                "setup_valid": bool(r["setup_valid"]),
+                "confirmation_complete": bool(r["confirmation_complete"]),
+                "execution_valid": bool(r["execution_valid"]),
+                "zero_float_status": r["zero_float_status"],
+                "permanent_invalidation": bool(r["permanent_invalidation"]),
+                "invalidation_reason": r["invalidation_reason"],
+                "needs_reanalysis_reason": r["needs_reanalysis_reason"],
+                "trap_phase": st.get("last_trap_phase"),
+                "technical_confirmation_ts_ms": st.get("technical_confirmation_ts_ms"),
+                "first_eligible_event_ts_ms": st.get("first_eligible_event_ts_ms"),
+                "alert_dispatch_ts_ms": st.get("alert_dispatch_ts_ms"),
+                "blocking_reasons": st.get("blocking_reasons", [])[:10],
+                # Read-only conflict diagnostic: FULL entries (gate key + detail incl.
+                # the conflict ID) for every gate/blocking entry with status
+                # CONFLICT_UNRESOLVED - never truncated by blocking_reasons[:10] above.
+                "unresolved_conflicts": unresolved_conflict_entries(st),
+            })
+        return {
+            "strategy_version": STRATEGY_VERSION,
+            "contract_version": CONTRACT_VERSION,
+            "policy_version": POLICY_VERSION,
+            "mode": self.config.mode,
+            "live_enter_now_enabled": self.config.live_enter_now_enabled,
+            "db_schema_version": self.db.schema_version(),
+            "setups": items,
+        }

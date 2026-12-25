@@ -1,0 +1,55 @@
+
+
+def group(bars, minutes):
+    """Candles of a higher timeframe built from lower ones by time (the last group may still be forming)."""
+    out, span = [], minutes * MIN
+    for t, o, h, lo, c, v in bars:
+        k = t // span * span
+        if out and out[-1][0] == k:
+            p = out[-1]
+            out[-1] = (k, p[1], max(p[2], h), min(p[3], lo), c, p[5] + v)
+        else:
+            out.append((k, o, h, lo, c, v))
+    return out
+
+
+DERIVED = ("-SH", "-RT")  # setups born from a stop hunt / a retest: followed, never derived again
+HUNT = ("CLOSE_BEYOND_INVALIDATION",)  # only an explicit scenario-boundary close may start a hunt follow-up
+
+
+def follow_mode(decision, inv_type, setup_id, touched):
+    """What the agents keep following after a decision that ends a setup: 'trade' (after ENTER NOW), 'hunt' (price
+    went beyond: a stop hunt or a dead setup?), 'retest' (the move left: a new setup on the same zone), 'outcome' (did
+    TP1 or the SL come first after the decision?) or None."""
+    derived = setup_id.endswith(DERIVED)
+    if decision == "ENTER NOW":
+        return "trade"
+    if decision == "INVALIDATED" and inv_type in HUNT and not derived:
+        return "hunt"
+    if decision == "MISSED_MOVE":
+        return None if derived else "retest"
+    if touched and decision in ("INVALIDATED", "EXPIRED") and inv_type != "SL_TOUCHED":
+        return "outcome"
+    return None
+
+
+def is_v13(x):
+    """True when a record, setup dict or setupId belongs to V13 (including its -SH / -RT derived setups)."""
+    if isinstance(x, dict):
+        sid = x.get("id") or x.get("setupId") or (x.get("setup") or {}).get("setupId") or ""
+        src = x.get("source") or (x.get("setup") or {}).get("source") or ""
+        return str(sid).startswith("V13-") or src == "V13"
+    return str(x).startswith("V13-")
+
+
+def source_tag(x):
+    """Short source name shown to the owner on Telegram headers: 'V13' or 'V6'."""
+    return "V13" if is_v13(x) else "V6"
+
+
+def fmt(x, digits):
+    return "n/a" if x is None else f"{x:.{digits}f}"
+
+
+def hm(ms):
+    return f"{datetime.fromtimestamp(ms / 1000, timezone.utc).astimezone(NY):%H:%M} NY"

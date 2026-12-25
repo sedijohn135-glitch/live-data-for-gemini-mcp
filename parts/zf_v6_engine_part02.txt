@@ -1,0 +1,150 @@
+
+    # HTF directional alignment (does NOT authorize trade alone — only a context input!).
+    # Tri-state like the live shared-facts producer: a contract-declared "UNKNOWN" bias is
+    # unavailable data -> None (UNKNOWN), never an affirmative False that could satisfy
+    # equals:false in thesis_invalidation_conditions. Declared NEUTRAL/UNCLEAR/opposite stay False.
+    want_bias = "BULLISH" if side == "LONG" else "BEARISH"
+    d1_ok = None if ilos["d1_bias"] == "UNKNOWN" else ilos["d1_bias"] == want_bias
+    h4_ok = None if ilos["h4_bias"] == "UNKNOWN" else ilos["h4_bias"] == want_bias
+    h1_ok = None if ilos["h1_bias"] == "UNKNOWN" else ilos["h1_bias"] == want_bias
+    htf_aligned = (d1_ok or h4_ok) and (ilos["thesis_direction"] == side) and (ilos["h4_bias"] != ("BEARISH" if side == "LONG" else "BULLISH"))
+
+    # Note: strictly reject H4-only logic — D1/thesis direction/HTF conditions must also hold
+    htf_facts = {
+        "d1_aligned": {"value": d1_ok, "timestamp_ms": ident["created_at_ms"]},
+        "h4_aligned": {"value": h4_ok, "timestamp_ms": ident["created_at_ms"]},
+        "h1_aligned": {"value": h1_ok, "timestamp_ms": ident["created_at_ms"]},
+        "thesis_matches_side": {"value": ilos["thesis_direction"] == side, "timestamp_ms": ident["created_at_ms"]},
+        "objective_hit": {"value": obj_hit_ts is not None, "timestamp_ms": obj_hit_ts},
+        "objective_locked": {"value": ilos["objective_lock_status"] == "LOCKED", "timestamp_ms": ident["created_at_ms"]},
+    }
+    if extra_facts:
+        htf_facts.update(extra_facts)
+
+    rel_res = evaluate_condition(ilos["relevant_htf_conditions"], htf_facts)
+    thesis_inv_res = evaluate_condition(ilos["thesis_invalidation_conditions"], htf_facts)
+
+    if obj_hit_ts is not None:
+        return {
+            "status": FAIL,
+            "objective_status": "HIT_NEEDS_REANALYSIS",
+            "htf_aligned": htf_aligned,
+            "needs_reanalysis": True,
+            "reason": f"Locked primary liquidity objective {prim_side} @ {prim['level']} already hit; NEEDS_REANALYSIS",
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
+
+    # Thesis invalidation AST firing -> NEEDS_REANALYSIS (never silently rewrite thesis!)
+    if thesis_inv_res.is_pass():
+        return {
+            "status": FAIL,
+            "objective_status": "THESIS_CHANGED",
+            "htf_aligned": htf_aligned,
+            "needs_reanalysis": True,
+            "reason": f"ILOS thesis invalidation condition met: {thesis_inv_res.detail}",
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
+
+    if ilos["thesis_direction"] != side:
+        return {
+            "status": FAIL,
+            "objective_status": "THESIS_CONFLICT",
+            "htf_aligned": False,
+            "needs_reanalysis": True,
+            "reason": f"ILOS thesis_direction={ilos['thesis_direction']} conflicts with setup side={side}",
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
+
+    if not rel_res.is_pass():
+        return {
+            "status": rel_res.status,
+            "objective_status": ilos["objective_lock_status"],
+            "htf_aligned": False,
+            "needs_reanalysis": (rel_res.status == FAIL),
+            "reason": f"ILOS relevant HTF condition {rel_res.status}: {rel_res.detail}",
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
+
+    return {
+        "status": PASS,
+        "objective_status": ilos["objective_lock_status"],
+        "htf_aligned": htf_aligned,
+        "needs_reanalysis": False,
+        "reason": f"ILOS objective locked ({prim_side} @ {prim['level']}); thesis {ilos['thesis_direction']} intact",
+        "htf_ast": rel_res.to_dict(),
+        "thesis_inv_ast": thesis_inv_res.to_dict(),
+    }
+
+
+def _compute_live_conviction(
+    orig_conviction: str,
+    collection_grade: str,
+    pda_rank: int,
+    htf_aligned: bool,
+    all_confirm_passed: bool,
+) -> str:
+    """Module 07.E conviction evaluation.
+
+    Phase 5 rule: Conviction C setups CANNOT auto-upgrade merely because price touched the real zone.
+    Upgrade requires complete 3/3 Collection (A/B) + valid rank 1-2 PDA + full confirmation + HTF alignment.
+    """
+    if not all_confirm_passed:
+        return orig_conviction
+    if collection_grade == "A" and pda_rank == 1 and htf_aligned:
+        return "A"
+    if collection_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned:
+        return "B"
+    return "C"
+
+
+def format_telegram_signal(
+    *,
+    contract: dict,
+    spec: SymbolSpec,
+    exec_price: str,
+    quote_side: str,
+    risk_res: dict,
+    model_res: dict,
+    col_res: dict,
+    ifvg_res: dict,
+    conviction: str,
+    signal_ts_ms: int,
+) -> str:
+    """Phase 15: Exact concise final actionable Telegram message only (no verbose filler or claims)."""
+    ident = contract["identity"]
+    lv = contract["original_levels"]
+    tp_parts = [f"TP1 {risk_res['tp1']}"]
+    if risk_res.get("tp2"):
+        tp_parts.append(f"TP2 {risk_res['tp2']}")
+    if risk_res.get("tp3"):
+        tp_parts.append(f"TP3 {risk_res['tp3']}")
+
+    wb = col_res["structure_shift"].get("winning_break")
+    if wb:
+        trigger_line = f"{wb['break_type']} {wb['reference_timeframe']} close {wb['break_candle_close']} (ref {wb['reference_swing_level']})"
+    else:
+        trigger_line = model_res["execution_method"]
+    if ifvg_res["status"] == PASS:
+        trigger_line += " + IFVG body-close"
+
+    lines = [
+        "MULTISNIPER07 v6.0",
+        "REAL CONFIRMATION — ENTER NOW",
+        f"{ident['side']} {ident['symbol']} | {exec_price} ({quote_side})",
+        f"SL: {risk_res['sl']} | " + " | ".join(tp_parts),
+        f"Live RR ({risk_res['live_rr_target_label']}): {risk_res['live_rr_formatted']} | Spread: {risk_res['spread']}",
+        f"Model: #{model_res['model_id']} {model_res['model_name']} ({model_res['execution_method']})",
+        f"Trigger: {trigger_line}",
+        f"Collection Grade: {col_res['grade']} | Conviction: {conviction}",
+        f"Setup: {ident['setup_id']} v{ident['setup_version']} | {format_ny_compact(signal_ts_ms)}",
+    ]
+    return "\n".join(lines)
+
+
+class ZeroFloatEngine:
+    """Stateful, SQLite-backed, deterministic Zero Float Live Execution Engine."""
+

@@ -1,0 +1,130 @@
+        "displacement_post_sweep": str(col_res["displacement"].get("detail")),
+        "structure_shift_post_sweep": str(col_res["structure_shift"].get("detail")),
+        "no_active_trap_disqualifier": f"data_ok={data_sufficient}, type4={ifvg_res['type4_trap_detected']}, lures={trap_res['lure_bar_ids']}",
+        "kill_zone_timing_valid": f"kz_ok={kz_ok}, active={list(sess.active_kill_zones)}, lunch={sess.is_ny_lunch}",
+    }
+    comp_rst = {
+        "no_active_trap_disqualifier": "INVALIDATED_ON_TYPE4_OR_UNSHIFTED_LURE" if (data_sufficient and not no_disq) else "NONE",
+        "kill_zone_timing_valid": "OUTSIDE_WINDOW_OR_LUNCH" if not kz_ok else "NONE",
+    }
+    proposed_trap = compute_proposed_trap_score(
+        pool_defined=bool(contract["collection_requirements"]["required_sweep_levels"]),
+        location_engaged=zone_touched or trap_res["phase"] in ("ACTIVE", "COMPLETE"),
+        sweep_executed=bool(sweep_info.get("wick_penetration_confirmed", False)),
+        rejection_close_back=bool(sweep_info.get("rejection_close_back_confirmed", False)),
+        shadow_delta_ok=sd_status in ("PASS", "NOT_APPLICABLE"),
+        displacement_ok=col_res["displacement"]["confirmed"],
+        shift_ok=col_res["structure_shift"]["confirmed"],
+        no_disqualifier=no_disq,
+        kill_zone_ok=kz_ok,
+        data_sufficient=data_sufficient,
+        initial_reported_score=contract["trap_context"].get("trap_score"),
+        original_gemini_trap_phase=contract["trap_context"].get("trap_phase"),
+        live_trap_phase=trap_res["phase"],
+        component_evidence=comp_ev,
+        component_reset_evidence=comp_rst,
+    )
+    trap_res["proposed_rubric"] = proposed_trap
+
+    # ILOS v2 (uses live HTF + Scenario B objective lock + transition verification)
+    ilos_extra = dict(external_facts or {})
+    ilos_extra["sweep_confirmed"] = {"value": col_res["sweep"]["confirmed"], "timestamp_ms": col_res["sweep"].get("sweep_ts_ms")}
+    ilos_extra["shift_confirmed"] = {"value": col_res["structure_shift"]["confirmed"], "timestamp_ms": col_res["structure_shift"].get("timestamp_ms")}
+    ilos_res = evaluate_ilos_v2(eff_contract, bars_by_tf, live_htf, extra_facts=ilos_extra)
+
+    # PDA check
+    pda_res = evaluate_pda(
+        eff_contract, bars_by_tf,
+        ilos_status=ilos_res["status"],
+        opposing_fvg_status=ifvg_res["status"],
+        extra_facts=external_facts,
+    )
+
+    # Canonical Filter Models #15 (LRLR) and #16 (High Resistance Conditions)
+    model_filters = evaluate_model_filters(
+        side=side, collection_result=col_res, ifvg_result=ifvg_res, bars_m5=bars_by_tf.get("M5") or [],
+    )
+
+    # Confirmation timestamp (strictly before executable tick check!)
+    conf_ts_candidates = [
+        col_res.get("collection_ts_ms"),
+        trap_res.get("completion_ts_ms"),
+        ifvg_res.get("inversion_ts_ms") if ifvg_res["status"] == PASS else None,
+    ]
+    conf_ts_ms = max((t for t in conf_ts_candidates if t is not None), default=None)
+
+    # Quote-dependent Risk/SL/Spread/RR + Canonical Model Evaluation
+    sweep_ext = to_decimal(col_res["sweep_extreme"]) if col_res.get("sweep_extreme") is not None else None
+    quote_ts_ms = tick.effective_ts_ms if tick is not None else None
+    if tick is not None and tick.bid > 0 and tick.ask > 0:
+        exec_price_d = tick.ask if side == "LONG" else tick.bid
+        risk_res = evaluate_risk_and_rr(eff_contract, tick, spec, sweep_extreme=sweep_ext)
+        model_res = compute_model_execution_zone(
+            eff_contract,
+            executable_price=exec_price_d,
+            collection_result=col_res,
+            ifvg_result=ifvg_res,
+            bars_by_tf=bars_by_tf,
+            session=sess,
+            quote_ts_ms=quote_ts_ms,
+            confirmation_ts_ms=conf_ts_ms,
+        )
+    else:
+        risk_res = {
+            "status": "UNKNOWN", "executable_price": None, "quote_side": "ASK" if side == "LONG" else "BID",
+            "spread": None, "spread_ok": False, "sl": contract["original_levels"]["structural_sl"],
+            "sl_ok": False, "live_rr_tp1": None, "live_rr_dol": None, "live_rr_target": None,
+            "live_rr_formatted": "—", "reason": "no valid live tick",
+        }
+        model_res = {
+            "status": "UNKNOWN", "execution_price_valid": False, "missed_entry": False,
+            "model_id": contract["execution_model"]["primary_entry_model"],
+            "model_name": contract["execution_model"].get("primary_entry_model_name", "UNKNOWN"),
+            "execution_method": contract["execution_model"]["execution_method"],
+            "model_trigger_verified": False, "valid_entry_range": None,
+            "reason": "no valid live tick",
+        }
+
+    # Include model_trigger_ts_ms in confirmation_ts_ms if confirmed
+    if model_res.get("model_trigger_ts_ms") is not None and model_res.get("model_trigger_verified"):
+        conf_ts_ms = max(conf_ts_ms, model_res["model_trigger_ts_ms"]) if conf_ts_ms is not None else model_res["model_trigger_ts_ms"]
+
+    # Immutable snapshot & event provenance (Phase 5B.1 / 5B.8)
+    ev_id = tick.event_id if (tick is not None and tick.event_id) else f"EV:{symbol}:{now_ms}"
+    snap_id = f"SNAP:{ident['setup_id']}:v{ident['setup_version']}:{now_ms}:{ev_id}"
+
+    return {
+        "event_id": ev_id,
+        "snapshot_id": snap_id,
+        "processing_ts_ms": now_ms,
+        "snapshot_ts_ms": now_ms,
+        "quote_ts_ms": quote_ts_ms,
+        "confirmation_ts_ms": conf_ts_ms,
+        "effective_contract": eff_contract,
+        "paper_assumptions": paper_assumptions,
+        "spec": spec,
+        "tick": tick,
+        "bars_by_tf": bars_by_tf,
+        "raw_bars_by_tf": raw_bars_by_tf,
+        "connected": connected,
+        "feed_reliable": feed_reliable,
+        "feed_issues": list(all_health_issues),
+        "health": health,
+        "session": sess,
+        "kz_ok": kz_ok,
+        "zone_touched": zone_touched,
+        "invalidation": inv_res,
+        "live_htf": live_htf,
+        "ilos": ilos_res,
+        "trap": trap_res,
+        "collection": col_res,
+        "ifvg": ifvg_res,
+        "pda": pda_res,
+        "model_filters": model_filters,
+        "model": model_res,
+        "risk": risk_res,
+        "news_events": news_events,
+        "spread_baseline": spread_baseline,
+        "partner_bars": partner_bars or {},
+        "external_facts": external_facts or {},
+    }

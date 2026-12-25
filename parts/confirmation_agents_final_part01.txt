@@ -1,0 +1,150 @@
+"""Agent 12 · Final Decision: the chief quality controller and the only agent that sets finalDecision."""
+from core import atr
+
+from ..contract import CORE, MIN, NEVER, SEVERE, Spec, clamp, fmt, report, up
+from .consensus import WEIGHTS
+
+SPEC = Spec(
+    name="FinalDecisionAgent", key="final",
+    role="Chief quality controller: turns every report into ENTER NOW, WAIT, AVOID, INVALIDATED, CANCELLED, EXPIRED "
+         "or MISSED_MOVE, with score, confidence, reasons and risk notes.",
+    prompt="""You are the Final Decision Agent and the chief quality controller. You receive the outputs of all
+specialist agents, the Quality Controller and the Consensus Agent. Your job is not to be optimistic. Your job is not
+to be overly strict. Your job is to decide whether the setup has enough high-quality evidence for a manual entry.
+Never allow ENTER NOW if: the Invalidation Agent confirmed hard invalidation; the Quality Controller reports poor data
+quality; the conflict level is HIGH; Risk/RR says the entry is no longer valid; price is too far from the zone; the
+evidence is weak or based on assumptions; the confirmation rests on only one agent. A confirmation must be real: a
+chop or a drift after the zone is not an entry, a major false-confirmation proof (the push erased, an opposite
+engulfing, a close back into the zone) vetoes it, an HTF obstacle right before TP1 blocks it, a history that has no
+edge over a random walk blocks it, and after a losing day the next entry must be much stronger.
+You may allow ENTER NOW only when: the zone was touched properly; price action supports the entry; structure
+supports or at least does not oppose; liquidity supports or is neutral; momentum is acceptable; RR is valid; there
+is no hard invalidation; the score is above the threshold; confidence is acceptable; risk notes are included.
+If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved too far, MISSED_MOVE.""",
+    inputs=("setup", "geo", "reports", "qc", "consensus", "memory", "cfg", "now", "inspection", "staff", "bid", "ask", "m1", "m5",
+            "daily"),
+    forbidden=NEVER[:2] + NEVER[3:] + ("ignore a hard invalidation", "confirm from a single agent",
+                                       "give ENTER NOW twice for one setup"),
+    scoring="In order: invalidated (confidence >= 80) -> INVALIDATED / EXPIRED; TP1 traded after the touch -> "
+            "MISSED_MOVE; not touched -> WAIT; price >= 2R beyond the zone live and > 1R on the last close -> "
+            "MISSED_MOVE; zone consumed -> AVOID. ENTER NOW needs every gate: data quality OK; no hard block; a proper "
+            "touch; price action PASS; structure not against; liquidity PASS / CAUTION; momentum acceptable, not "
+            "against; a real reaction: WITH_SETUP, never CHOP (a chop is no confirmation), NEUTRAL away from the "
+            "zone only on a controlled pullback off the extreme (CONFIRMATION_NO_CHOP_ENTRY); no major "
+            "false-confirmation proof (2 points: the push erased at the extreme, an opposite engulfing, a close back "
+            "into the zone; CONFIRMATION_NO_FALSE_PROOF); no HTF obstacle closer than CONFIRMATION_MIN_OBSTACLE_R "
+            "before TP1; a history with an edge over the random walk on CONFIRMATION_MIN_ANALOGS+ decided turns "
+            "(CONFIRMATION_MIN_HIST_EDGE); after CONFIRMATION_COOL_DOWN_AFTER lost ENTER NOWs today, the score >= "
+            "ENTER + CONFIRMATION_COOL_DOWN_SCORE and conflict LOW; Risk/RR PASS; the entry at the live price still "
+            "gives CONFIRMATION_MIN_LIVE_RR to the last TP (the move may have run: a market entry is measured from "
+            "this price); "
+            "CONFIRMATION_MIN_CORE_SUPPORTERS (default 2) of the 5 core agents supporting; conflict within "
+            "CONFIRMATION_MAX_CONFLICT_LEVEL and never HIGH; confidence >= CONFIRMATION_MIN_CONFIDENCE; no major "
+            "risk; against the H4 trend only with a confirmed liquidity reclaim, manipulation in favour or confirmed "
+            "CHoCH backed by structure / momentum / LTF; the institution left a footprint at the level: an "
+            "institutional weight >= CONFIRMATION_MIN_FOOTPRINTS (a major footprint - absorption, displacement, an "
+            "imbalance, a stop run and reclaim, a defended level - counts 2, a minor one 1); a hard HTF veto applies "
+            "when HTF is FAIL, H4 bias is "
+            "against and the zone is in adverse premium (BUY) / discount (SELL); no weak evidence; score >= "
+            "CONFIRMATION_ENTER_SCORE, or >= "
+            "ENTER - 10 when price action and risk/RR support together with structure (or confirmed CHoCH + "
+            "momentum / liquidity), invalidation is clean and conflict LOW (not from AVOID); the specialist board "
+            "(patterns, HTF, LTF, volatility, manipulation, false confirmation, historian) not against: fewer than 3 "
+            "of them opposing with data, or no more opposing than supporting; the gates must hold on 2+ "
+            "evaluations, live acceptance and a new closed M1 when enabled, with a configurable hold (default 60 s); "
+            "the Final Inspector approves the product (else WAIT with its defects); once per setup. In the hybrid "
+            "profile (CONFIRMATION_PROFILE=hybrid) the magnet map decides the way in: a free way to the target (no M5+ "
+            "level in it) enters at once (entry A); with magnets in the way the pull-back must be consumed (a share of "
+            "the push given back, CONFIRMATION_MIN_RETEST_PCT) and held (no M5 close through the zone), and the second "
+            "leg must close beyond the pull-back on >= CONFIRMATION_MIN_RESUMPTION_VOL of the average M1 volume (entry "
+            "B) - the return to the origin is eaten by the wait, not by the position. "
+            "The board's best proofs join the reasons and its warnings the risk notes. Otherwise: a temporary block "
+            "(news, "
+            "spread, stale data, volatility) or poor data -> WAIT; another block -> AVOID; core agents still "
+            "needing data, with fewer than 2 opposing -> WAIT; score < 40 -> AVOID; "
+            "< CONFIRMATION_WAIT_SCORE -> AVOID with 2+ core agents opposing, else WAIT; else WAIT. Final confidence "
+            "= 70% of the core agents' weighted confidence + 30% data quality - conflict (MEDIUM 5, HIGH 15).",
+    output={"finalDecision": "ENTER NOW | WAIT | AVOID | INVALIDATED | CANCELLED | EXPIRED | MISSED_MOVE",
+            "finalScore": "0-100", "finalConfidence": "0-100", "mainReasons": "[str]", "riskNotes": "[str]",
+            "agentSummary": "{agent: text}", "manualActionText": "str", "telegramPriority": "HIGH | MEDIUM | LOW",
+            "shouldNotifyTelegram": "bool (set by the dedup rules)", "gatesPassed": "bool", "failedGates": "[str]",
+            "failedKeys": "[str]: the failed gates' keys (GATE_KEYS)",
+            "entryMode": "A (a free way in) | B (the pull-back consumed and resumed) | -",
+            "board": "{agent: SUPPORT | AGAINST | NEUTRAL}: every agent's stance, for the ledger"},
+    recommendations=("SUPPORT_ENTRY", "WAIT", "AVOID", "INVALIDATE"),
+)
+BOARD = ("manipulation", "intermarket", "patterns", "htf", "historian", "ltf", "falseConfirm",  # by weight of proof
+         "volatility")
+CRITICAL = ("priceAction", "marketStructure", "riskReward")  # "all critical agents agree" in the 75-84 band
+MISSED_R = 2.0  # beyond 1R: no ENTER (too far), a pullback may still come; at 2R (or TP1 traded) the move is gone
+CHECK = {"NEWS_DATA_UNAVAILABLE": "News calendar unavailable: check high-impact USD news yourself before entering.",
+         "SPREAD_NOT_JUDGED": "Spread not judged yet (no baseline): check the spread in MT5 before entering."}
+HOLD_MS = 2000  # the gates must hold this long (2+ evaluations) before ENTER NOW: one odd tick confirms nothing
+AT_ZONE_R = 0.25  # up to this far beyond the near edge the level itself is the reason; farther, the reaction must prove it
+TEMPORARY = {"HIGH_IMPACT_NEWS", "ABNORMAL_SPREAD", "MARKET_STALE", "EXTREME_VOLATILITY", "AGENT_ERROR"}
+OK_TOUCH = ("EDGE_TOUCH", "CLEAN_TOUCH", "DEEP_TOUCH")
+LOOK = {"ENTER NOW": ("PASS", "SUPPORT_ENTRY", "HIGH"), "WAIT": ("CAUTION", "WAIT", "LOW"),
+        "AVOID": ("FAIL", "AVOID", "MEDIUM"), "INVALIDATED": ("BLOCK", "INVALIDATE", "MEDIUM"),
+        "EXPIRED": ("BLOCK", "INVALIDATE", "MEDIUM"), "MISSED_MOVE": ("BLOCK", "AVOID", "MEDIUM"),
+        "CANCELLED": ("BLOCK", "AVOID", "LOW")}
+
+
+def stance(x):
+    if x["status"] == "NOT_APPLICABLE":
+        return "NEUTRAL"
+    if x["recommendation"] in ("AVOID", "INVALIDATE") or x["status"] in ("FAIL", "BLOCK"):
+        return "AGAINST"
+    return "SUPPORT" if x["recommendation"] == "SUPPORT_ENTRY" else "NEUTRAL"
+
+
+def confidence(r, qc, cons):
+    live = [k for k in CORE if r[k]["status"] != "NOT_APPLICABLE"]
+    base = sum(WEIGHTS[k] * r[k]["confidence"] for k in live) / sum(WEIGHTS[k] for k in live) if live else 0
+    return clamp(0.7 * base + 0.3 * qc["overallDataQuality"]
+                 - {"LOW": 0, "MEDIUM": 5, "HIGH": 15}[cons["conflictLevel"]])
+
+
+GATE_KEYS = ("quality", "hardBlock", "preEntrySL", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
+             "priceAction", "ltf", "structure", "liquidity", "momentum", "reaction", "institution", "magnets",
+             "resumption", "riskReward", "liveRR",
+             "falseProof", "htfObstacle", "histEdge", "coreSupporters", "conflict", "confidence", "majorRisks",
+             "adverseHTF", "h4Trend", "score", "weakEvidence", "board", "coolDown", "alreadySent")
+
+
+def controlled_pullback(g, m1, m5):
+    """BUY terms: the last closed M1 closed with a pullback (not pressing a new extreme), price is off the reaction's
+    extreme toward the zone and still holds outside it. Away from the zone a late entry is only real on such a pullback:
+    an entry at a fresh extreme is chasing, and the next candle can be the turn (18 Dec BTCUSD SELL, 12:00 NY)."""
+    if g is None or len(m1) < 3:
+        return False
+    last = m1[-1]
+    peak = max(b[2] for b in m1[-6:])
+    a5 = atr(m5) if len(m5) >= 10 else 0.0
+    return (not up(last)) and last[4] > g.near and peak - last[4] >= max(0.25 * a5, 0.1 * g.risk)
+
+
+def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, geo=None, m1=(), m5=(), daily=0):
+    """The ENTER NOW gates that fail, as (key, text) (empty = all pass)."""
+    zt, pa, ms, lq, mo, rk = (r[k] for k in ("zoneTouch", "priceAction", "marketStructure", "liquidity", "momentum",
+                                             "riskReward"))
+    st_f = ms.get("facts") or {}
+    core_s = [k for k in CORE if r[k]["recommendation"] == "SUPPORT_ENTRY"]
+    blocks = [k for k, x in r.items() if x["hardBlock"] and k != "invalidation"]
+    allowed = ("LOW",) if cfg.max_conflict == "LOW" else ("LOW", "MEDIUM")
+    crit_ok = (all(r[k]["recommendation"] == "SUPPORT_ENTRY" for k in CRITICAL)
+               or (pa["recommendation"] == "SUPPORT_ENTRY" and rk["recommendation"] == "SUPPORT_ENTRY"
+                   and st_f.get("chochConfirmed") and ms["status"] == "CAUTION"
+                   and (mo["recommendation"] == "SUPPORT_ENTRY" or lq["recommendation"] == "SUPPORT_ENTRY")))
+    near = (score >= cfg.enter_score - 10 and crit_ok
+            and r["invalidation"]["status"] == "PASS" and cons["conflictLevel"] == "LOW" and mem["state"] != "AVOID")
+    h4_ok = (ms["h4Trend"] != "UNKNOWN" and (
+             ms["h4Trend"] != "AGAINST" or lq["reclaimConfirmed"]
+             or r.get("manipulation", {}).get("manipulation") == "IN_FAVOUR"
+             or (st_f.get("chochConfirmed") and (
+                 ms["recommendation"] == "SUPPORT_ENTRY" or mo["recommendation"] == "SUPPORT_ENTRY"
+                 or r.get("ltf", {}).get("recommendation") == "SUPPORT_ENTRY"))))
+    htf = r.get("htf", {})
+    direction = (setup or {}).get("direction")
+    adverse_location = ((direction == "BUY" and htf.get("location") == "PREMIUM")
+                        or (direction == "SELL" and htf.get("location") == "DISCOUNT"))
+    adverse_htf = (htf.get("status") == "FAIL" and htf.get("htfBias") == "AGAINST_SETUP"

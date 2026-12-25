@@ -1,0 +1,150 @@
+"""UNIFIED_SHADOW diagnostic comparison engine (strictly read-only relative to live delivery & accounting).
+
+Guarantees:
+- NEVER fabricates missing v6.1 strategy definitions when translating legacy flat watch_v6 calls.
+  Missing fields are surfaced explicitly as `SHADOW_CONTRACT_INCOMPLETE`.
+- NEVER authorizes or sends live Telegram alerts.
+- Stores diagnostic rows exclusively in `zf_shadow_comparisons` (isolated from zf_post_signal / accountant).
+"""
+import json
+from typing import Any
+
+from .db import ZFDatabase
+
+REQUIRED_V61_SECTIONS_MISSING_IN_LEGACY = (
+    "identity.strategy_version/contract_version='6.1'",
+    "ilos_context (original_primary_objective, current_dol, objective_lock_status, d1/h4/h1_bias)",
+    "trap_context (trap_type, trap_location, trap_phase, required_trap_completion AST)",
+    "collection_requirements (sweep_sequence, rejection_definition, shadow_delta_requirement, displacement_definition, mss_reference_rule, mss_timeframe_operator)",
+    "pda_context (single pda_type/rank/anchor, opposing_fvg_rules boundary_mode, ifvg_confirmation_rules)",
+    "execution_model (primary_entry_model 1..22, execution_method, retracement_required, authorized_execution_boundaries)",
+    "final_gates (allowed_kill_zones, collection_grade_required, conviction_required, minimum_rr, minimum_rr_target, maximum_spread)",
+    "conflict_resolutions (C01-C14 policy selections)",
+)
+
+
+def audit_legacy_watch_for_shadow(
+    symbol: str,
+    slot: str,
+    legacy_sc: dict[str, Any],
+    legacy_watch_id: str | None = None,
+) -> dict[str, Any]:
+    """Inspect a flat legacy watch_v6 scenario WITHOUT inventing missing unified v6.1 fields."""
+    missing = list(REQUIRED_V61_SECTIONS_MISSING_IN_LEGACY)
+    if not legacy_sc.get("not_before") and not legacy_sc.get("not_after"):
+        missing.append("identity.valid_until (no explicit time window provided)")
+    if not legacy_sc.get("require_mss"):
+        missing.append("collection_requirements.require_mss (legacy flag False/unspecified)")
+    if not legacy_sc.get("required_sweep"):
+        missing.append("collection_requirements.required_sweep_levels (not provided)")
+    if not legacy_sc.get("required_ifvg_level"):
+        missing.append("pda_context.existing_opposing_fvgs (not provided)")
+    return {
+        "shadow_id": f"SHADOW:{legacy_watch_id or symbol}:{slot}",
+        "symbol": symbol.upper(),
+        "setup_id": None,
+        "setup_version": None,
+        "legacy_watch_id": f"{legacy_watch_id}:{slot}" if legacy_watch_id else f"{symbol.upper()}:{slot}",
+        "contract_completeness": "SHADOW_CONTRACT_INCOMPLETE",
+        "missing_fields": missing,
+        "timing_relation": "INCOMPLETE",
+        "notes": (
+            f"Legacy flat watch_v6 {slot} ({legacy_sc.get('side', '?')}) cannot be translated to a valid "
+            "v6.1 execution contract without fabricating strategy rules; recorded as SHADOW_CONTRACT_INCOMPLETE."
+        ),
+    }
+
+
+def record_incomplete_legacy_shadow(
+    db: ZFDatabase,
+    symbol: str,
+    slot: str,
+    legacy_sc: dict[str, Any],
+    legacy_watch_id: str | None,
+    now_ms: int,
+    legacy_decision: str | None = None,
+) -> dict[str, Any]:
+    audit = audit_legacy_watch_for_shadow(symbol, slot, legacy_sc, legacy_watch_id)
+    row = {
+        "shadow_id": audit["shadow_id"],
+        "symbol": audit["symbol"],
+        "setup_id": None,
+        "setup_version": None,
+        "legacy_watch_id": audit["legacy_watch_id"],
+        "contract_completeness": "SHADOW_CONTRACT_INCOMPLETE",
+        "missing_fields_json": json.dumps(audit["missing_fields"], ensure_ascii=False),
+        "legacy_decision": legacy_decision,
+        "legacy_ts_ms": now_ms if legacy_decision else None,
+        "unified_decision": "SHADOW_CONTRACT_INCOMPLETE",
+        "unified_ts_ms": now_ms,
+        "first_conf_ts_ms": None,
+        "first_eligible_price": None,
+        "current_exec_price": None,
+        "current_rr": None,
+        "failed_gates_json": json.dumps(["SHADOW_CONTRACT_INCOMPLETE"], ensure_ascii=False),
+        "model_id": None,
+        "timing_relation": "INCOMPLETE",
+        "timing_delta_ms": None,
+        "gate_diffs_json": json.dumps([], ensure_ascii=False),
+        "notes": audit["notes"],
+        "created_at_ms": now_ms,
+        "updated_at_ms": now_ms,
+    }
+    db.upsert_shadow_comparison(row)
+    return row
+
+
+def compute_timing_relation(
+    legacy_decision: str | None,
+    legacy_ts_ms: int | None,
+    unified_decision: str | None,
+    unified_ts_ms: int | None,
+    contract_completeness: str = "COMPLETE_V61",
+) -> tuple[str, int | None]:
+    if contract_completeness != "COMPLETE_V61":
+        return "INCOMPLETE", None
+    u_enter = unified_decision == "ENTER NOW"
+    l_enter = legacy_decision == "ENTER NOW"
+    if u_enter and l_enter:
+        if unified_ts_ms is not None and legacy_ts_ms is not None:
+            delta = int(unified_ts_ms) - int(legacy_ts_ms)
+            if delta < 0:
+                return "EARLIER", delta
+            if delta > 0:
+                return "LATER", delta
+            return "AGREE", 0
+        return "AGREE", None
+    if u_enter and not l_enter:
+        return "EARLIER", None
+    if l_enter and not u_enter:
+        return "REJECTED", None
+    return "PENDING", None
+
+
+def legacy_raw_from_v61_contract(contract: dict[str, Any], digits: int) -> dict[str, Any]:
+    """Derive a 1:1 correlated legacy confirmation setup dict from a validated v6.1 contract.
+
+    Copies ONLY the contract's own unmodified identity, original levels, timestamps, and explicit
+    sweep requirement — ZERO fabricated institutional or model conditions.
+    """
+    ident = contract["identity"]
+    lv = contract["original_levels"]
+    col = contract["collection_requirements"]
+    corr_id = f"{ident['setup_id']}:v{ident['setup_version']}"
+    tps = [float(lv["tp1"])]
+    if lv.get("tp2") is not None:
+        tps.append(float(lv["tp2"]))
+    if lv.get("tp3") is not None:
+        tps.append(float(lv["tp3"]))
+    req_sweeps = col.get("required_sweep_levels") or []
+    return {
+        "setupId": corr_id,
+        "shadowCorrelationId": corr_id,
+        "source": "MASTER_V6",
+        "pair": ident["symbol"],
+        "direction": ident["side"],
+        "zoneLow": float(lv["real_zone_low"]),
+        "zoneHigh": float(lv["real_zone_high"]),
+        "entry": float(lv["projected_entry"]),
+        "stopLoss": float(lv["structural_sl"]),
+        "takeProfits": tps,

@@ -1,0 +1,3 @@
+        "raw_block_or_fail_agents": sorted(no_agents),
+        "flagged_audit": agent_summary.get("flagged_audit", []),
+    }

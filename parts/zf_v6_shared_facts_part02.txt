@@ -1,0 +1,150 @@
+        "d1_aligned": d1_aligned,
+        "h4_aligned": h4_aligned,
+        "h1_aligned": h1_aligned,
+        "pdh": pdh,
+        "pdl": pdl,
+        "recent_pools": pools[-12:],
+    }
+
+
+def evaluate_invalidation_v2(
+    contract: dict,
+    bars_by_tf: dict[str, list[Bar]],
+    created_ms: int,
+    eff_resolutions: dict,
+) -> dict:
+    """Authoritative permanent invalidation strictly from `original_levels.invalidation_level`.
+
+    Distinguishes:
+    - Outer real_zone boundary exited (zone degradation / temporary WAIT, NOT permanent invalidation!)
+    - Explicit invalidation_level breached on finalized closed body (permanent INVALIDATED)
+    """
+    lv = contract["original_levels"]
+    side = contract["identity"]["side"]
+    inv_level = to_decimal(lv["invalidation_level"])
+    z_lo = to_decimal(lv["real_zone_low"])
+    z_hi = to_decimal(lv["real_zone_high"])
+    inv_tfs = list(lv["invalidation_timeframes"])
+    inv_op = lv["invalidation_operator"]
+    c04 = resolve_conflict(eff_resolutions, "C04_INVALIDATION_TIMEFRAME_OP")
+
+    if inv_op == "UNRESOLVED" and c04 is None:
+        return {
+            "status": CONFLICT_UNRESOLVED,
+            "invalidated": False,
+            "zone_degraded": False,
+            "invalidation_ts_ms": None,
+            "reason": "C04_INVALIDATION_TIMEFRAME_OP unresolved: specify ANY_OF vs ALL_OF for invalidation",
+            "by_tf": {},
+        }
+
+    eff_op = inv_op
+    if eff_op == "UNRESOLVED":
+        eff_op = "ANY_OF" if c04 == "ANY_OF_LISTED_TFS" else (
+            "ALL_OF" if c04 == "ALL_OF_LISTED_TFS" else c04
+        )
+    check_tfs = inv_tfs
+    if eff_op == "M5_ONLY":
+        check_tfs = ["M5"]
+        eff_op = "ANY_OF"
+    elif eff_op == "M15_ONLY":
+        check_tfs = ["M15"]
+        eff_op = "ANY_OF"
+
+    breaches: dict[str, dict] = {}
+    zone_degraded = False
+    degraded_detail = ""
+    for tf in check_tfs:
+        bars = bars_by_tf.get(tf) or []
+        for b in bars:
+            if b.close_ms < created_ms:
+                continue
+            outside_zone = (b.close < z_lo) if side == "LONG" else (b.close > z_hi)
+            breached = (b.close < inv_level) if side == "LONG" else (b.close > inv_level)
+            if outside_zone and not breached:
+                zone_degraded = True
+                degraded_detail = f"{tf} closed {b.close} outside real_zone but inside invalidation_level {inv_level}"
+            if breached:
+                breaches[tf] = {"bar_id": b.bar_id, "close": str(b.close), "close_ms": b.close_ms}
+                break
+
+    if eff_op == "ANY_OF":
+        hit = bool(breaches)
+        ts = min(v["close_ms"] for v in breaches.values()) if breaches else None
+    else:
+        hit = len(breaches) == len(check_tfs) and len(check_tfs) > 0
+        ts = max(v["close_ms"] for v in breaches.values()) if hit else None
+
+    if hit:
+        detail = ", ".join(f"{tf} closed {v['close']} ({v['bar_id']})" for tf, v in sorted(breaches.items()))
+        return {
+            "status": FAIL,
+            "invalidated": True,
+            "zone_degraded": True,
+            "invalidation_ts_ms": ts,
+            "reason": f"Permanent invalidation breach beyond {inv_level}: {detail}",
+            "by_tf": breaches,
+        }
+    return {
+        "status": PASS,
+        "invalidated": False,
+        "zone_degraded": zone_degraded,
+        "invalidation_ts_ms": None,
+        "reason": (
+            f"ZONE_DEGRADATION (NOT invalidated): {degraded_detail}"
+            if zone_degraded else f"no qualifying closed breach beyond {inv_level} ({eff_op} on {check_tfs})"
+        ),
+        "by_tf": breaches,
+    }
+
+
+def evaluate_ilos_v2(
+    contract: dict,
+    bars_by_tf: dict[str, list[Bar]],
+    live_htf: dict,
+    extra_facts: dict | None = None,
+) -> dict:
+    """ILOS Objective Lock & Scenario B Transition Evaluator.
+
+    - Supports `original_primary_objective` (locked) AND `scenario_objective` separately.
+    - Scenario B is NEVER rejected merely because the original objective favors A!
+    - Never silently flips the objective: requires explicit `objective_transition_conditions` AST.
+    - Returns NEEDS_NEW_ANALYSIS if transition cannot be verified or scenario objective already hit.
+    """
+    ilos = contract["ilos_context"]
+    ident = contract["identity"]
+    side = ident["side"]
+    orig_obj = ilos.get("original_primary_objective") or ilos["primary_liquidity_objective"]
+    scen_obj = ilos.get("scenario_objective") or ilos["current_dol"]
+    obj_col_req = ilos.get("objective_collection_required")
+    transition_ast = ilos.get("objective_transition_conditions")
+
+    # Check both closed M1 and M5 bars so objective collection is recognized immediately on finalized M1
+    # without waiting for an enclosing M5 candle to close!
+    m_bars = sorted(
+        list(bars_by_tf.get("M1") or []) + list(bars_by_tf.get("M5") or []),
+        key=lambda x: x.close_ms,
+    )
+
+    def _check_level_swept(obj: dict | None) -> int | None:
+        if not obj:
+            return None
+        lvl = to_decimal(obj["level"])
+        oside = obj["side"]
+        for b in m_bars:
+            if b.close_ms < ident["created_at_ms"]:
+                continue
+            if (b.high >= lvl) if oside == "BSL" else (b.low <= lvl):
+                return b.close_ms
+        return None
+
+    scen_obj_hit_ts = _check_level_swept(scen_obj)
+    orig_obj_hit_ts = _check_level_swept(orig_obj)
+    req_col_hit_ts = _check_level_swept(obj_col_req) if obj_col_req else None
+
+    # Use LIVE broker HTF bias when available. Per-timeframe alignment is tri-state
+    # (True = available & aligned, False = available & opposed, None = unavailable): pass the
+    # producer's values through unchanged. An unavailable timeframe is UNKNOWN — it must never
+    # be forced to False, or missing data would satisfy equals:false thesis-invalidation
+    # conditions as if it were genuine opposing evidence.
+    d1_ok = live_htf.get("d1_aligned")

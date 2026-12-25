@@ -1,0 +1,150 @@
+        for title, key in (("Simboli", lambda e: e["symbol"]), ("Drejtimi", lambda e: e["side"].upper()),
+                           ("Hyrja", lambda e: {"plan": "HYR", "qm": "QM"}.get(e["kind"], "CONFIRMED")),
+                           ("Zona", lambda e: e["zone_tf"]), ("Lloji", lambda e: e["zone_type"]),
+                           ("Sesioni", lambda e: session_of(e["entered"])), ("Conviction", lambda e: e["conviction"] or "—")):
+            groups = {}
+            for e in trades:
+                groups.setdefault(key(e), []).append(e)
+            out.append(f"{title}: " + " | ".join(
+                f"{name} {len(es)} · TP1 {sum(r_at(e, 0) > 0 for e in es)}/{len(es)} · {sum(r_at(e, 0) for e in es):+.1f}R"
+                for name, es in sorted(groups.items(), key=lambda kv: -len(kv[1]))))
+    nt = [e for e in entries if e["kind"] == "no_trade" and e.get("dol")]
+    if nt:
+        out.append(f"NO TRADE me DOL: {len(nt)} · çmimi e arriti DOL-in pa ne: {sum(e['dol_hit'] is not None for e in nt)}")
+    out.append("(R me dalje te TP1 = sikur çdo hyrje të mbyllej e gjitha te TP1; po kështu TP2 dhe TP3.)")
+    return "\n".join(out)
+
+
+def report_due(now):
+    """The last Sunday 21:00 in Tirana at or before `now`: the weekly report's moment."""
+    t = datetime.fromtimestamp(now / 1000, TIRANA)
+    d = (t - timedelta(days=(t.weekday() + 1) % 7)).replace(hour=21, minute=0, second=0, microsecond=0)
+    return int((d if d <= t else d - timedelta(days=7)).timestamp() * 1000)
+
+
+async def weekly_report(now):
+    due = report_due(now)
+    if state.setdefault("last_report", due) >= due:  # the first start does not send last week's report
+        return
+    start = due - 7 * DAY
+    entries = [e for e in state["journal"] if start <= e["created"] < due]
+    if entries and not await telegram(week_report(entries, start, due)):
+        return  # Telegram failed: try again at the next look
+    state["last_report"] = due
+    state["journal"] = [e for e in state["journal"]
+                        if e["created"] > due - 180 * DAY or e["status"] in ("waiting", "entered", "watching")]
+    save()
+
+
+async def watch():
+    """Every 10 s the v6 scenarios, the waiting plans, the open trades and the pending limits; every 30 s V11 alarms;
+    every minute the NO TRADE checks and the Sunday-evening report."""
+    tick = 0
+    while True:
+        await asyncio.sleep(10)
+        tick += 1
+        if not ct.ready.is_set():
+            continue
+        now = now_ms()
+        if tick % 3 == 0:
+            try:
+                await v11_alarm_step(now)
+            except Exception as e:
+                log.warning("V11 alarms: %s", e)
+        if state["v6"]["watches"]:
+            try:
+                await v6_step(now)
+            except Exception as e:
+                log.warning("v6: %s", e)
+        if state["v13"]["setups"] or state["v13"]["outbox"]:
+            try:
+                await v13_step(now)
+            except Exception as e:
+                log.warning("v13: %s", e)
+        await step_plans(now)
+        for e in state["journal"]:
+            if e["status"] in ("entered", "pending") or (e["status"] == "watching" and tick % 6 == 0):
+                before = (e["status"], e.get("checked"))
+                try:
+                    await follow(e, now)
+                except Exception as ex:
+                    log.warning("journal %s %s failed: %s", e["symbol"], e["kind"], ex)
+                if (e["status"], e.get("checked")) != before:
+                    save()
+        if tick % 6 == 0:
+            await weekly_report(now)
+
+
+async def telegram_check():
+    """One message when the Telegram settings are new, so a wrong token shows up now, not at the first entry."""
+    key = hashlib.sha256(f"{env('TELEGRAM_BOT_TOKEN', '')}|{env('TELEGRAM_CHAT_ID', '')}".encode()).hexdigest()[:16]
+    if env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID") and state.get("telegram_checked") != key:
+        if await telegram("✅ IC Markets Live Data: Telegram-i u lidh. Këtu vijnë njoftimet e v6 (zona u prek, "
+                          "HYR TANI me momentum), HYR TANI (ILOS) dhe alarmet e V11."):
+            state["telegram_checked"] = key
+            save()
+
+
+async def warm_up():
+    """Subscribe both assets once connected, so the first answer already has the forming candles."""
+    await ct.ready.wait()
+    for s in SYMBOLS:
+        try:
+            await ct.symbol(s)
+        except Exception as e:
+            log.warning("warm-up %s: %s", s, e)
+
+
+RAW_SYMBOL = Annotated[str, Field(description="Any symbol of the user's IC Markets account, named as there, "
+                                               "e.g. XAUUSD, BTCUSD, EURJPY, US30")]
+
+
+def account_symbol(name):
+    """The account's own name for `name` ("us 30" -> US30, "eur/jpy" -> EURJPY), or a ValueError naming the closest
+    ones, so the model can retry."""
+    key = name.strip().upper().replace("/", "").replace(" ", "")
+    if key in ct.symbols:
+        return key
+    if not ct.symbols:
+        raise ValueError("The IC Markets connection is starting; try again in a minute")
+    close = difflib.get_close_matches(key, list(ct.symbols), n=8, cutoff=0.5)
+    raise ValueError(f"{name} is not a symbol on this IC Markets account" + (f"; closest: {', '.join(close)}" if close else ""))
+
+
+async def resolve_symbol(name):
+    """Wait briefly if cTrader is still completing handshake right after a Railway restart, then resolve `name`."""
+    if not ct.symbols and not ct.ready.is_set():
+        try:
+            await asyncio.wait_for(ct.ready.wait(), 5.0)
+        except TimeoutError:
+            pass
+    return account_symbol(name)
+
+
+@tool(on=raw, name="get_prices")
+async def raw_prices(
+    symbols: Annotated[str, Field(description="Comma list of symbols of the user's IC Markets account")] = "XAUUSD,BTCUSD",
+) -> str:
+    """Live quotes right now from the user's IC Markets account: bid, ask and spread of each symbol, with the
+    current time in UTC, Tirana, New York and MT5 server time."""
+    names = [await resolve_symbol(x) for x in symbols.split(",") if x.strip()]
+    return "\n".join([f"IC Markets live quotes · {clock(now_ms())}"] + [quote_line(n, *await quote(n)) for n in names])
+
+
+@tool(on=raw, name="get_market_data")
+async def raw_market_data(
+    symbol: RAW_SYMBOL,
+    timeframes: Annotated[str, Field(description="Comma list from MN1,W1,D1,H4,H1,M30,M15,M5,M1")] = "D1,H4,H1,M15,M5,M1",
+    bars: Annotated[int, Field(ge=0, le=2000, description="Candles per timeframe; 0 = MN1 12, W1 26, D1 40, H4 60, H1 72, M30 96, M15 96, M5 144, M1 90")] = 0,
+    time_zone: Annotated[Literal["new_york", "mt5_server", "utc", "tirana"], Field(description="Clock of the candle times; mt5_server = the time axis of the MT5 charts")] = "new_york",
+) -> str:
+    """Live candles (Bid OHLC + tick volume) and the current quote of any symbol of the user's IC Markets account
+    (gold, crypto, forex, indices...), the same candles as its MT5 charts. The newest candle of each timeframe is
+    the one still forming, marked *."""
+    return await market_data(await resolve_symbol(symbol), timeframes, bars, time_zone, levels=False)
+
+
+ATH = {}  # symbol -> (fetched at, all-time high from the whole monthly history): refetched every 6 h
+WEEK_FVG = {}  # (symbol, Monday 9:30 ET) -> the First Presented FVG of the week (V11 3.8), once its hour is over
+
+

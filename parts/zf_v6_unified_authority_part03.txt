@@ -1,0 +1,150 @@
+    engine_status: str
+    setup_valid: bool
+    confirmation_complete: bool
+    execution_valid: bool
+    zero_float_status: str      # PASS | PENDING | DENIED | CONFLICT_UNRESOLVED | UNSUPPORTED
+    should_enqueue_outbox: bool
+    should_emit_live: bool
+    telegram_text: str | None
+    outbox_item: dict | None
+    gate_matrix: dict[str, dict]
+    blocking_reasons: list[str]
+    inspector_result: dict
+    agent_summary: dict
+    technical_confirmation_ts_ms: int | None
+    first_eligible_event_ts_ms: int | None
+    alert_dispatch_ts_ms: int | None
+    paper_only_assumptions: list[str]
+    evidence: dict
+    trace_event: dict
+
+
+class UnifiedV6Pipeline:
+    """ONE unified MULTISNIPER07 v6.0 pipeline integrating all 32 agents + Supervisor + Zero Float engine."""
+
+    def __init__(self, db: ZFDatabase, config: ZFConfig):
+        self.db = db
+        self.config = config
+        self.db.migrate()
+
+    def register_contract(self, execution_json: str | dict, spec: SymbolSpec, now_ms: int,
+                          *, supersede_older: bool = False) -> dict:
+        """Strictly validate & register a v6.1 contract (rejects deprecated 6.0 IDs & conflicts)."""
+        contract = parse_and_validate_contract(execution_json, spec)
+        ident = contract["identity"]
+        sid, ver = ident["setup_id"], ident["setup_version"]
+        canon_json = json.dumps(contract, ensure_ascii=False, sort_keys=True)
+        existing = self.db.get_setup(sid, ver)
+        if existing is not None:
+            if existing["contract_json"] == canon_json:
+                return contract
+            raise ValueError(
+                f"Setup {sid} v{ver} already exists with different contract contents; "
+                "increment setup_version instead of overwriting history."
+            )
+        if supersede_older:
+            self.db.supersede_older_versions(sid, ver, now_ms)
+        state = {
+            "symbol": ident["symbol"],
+            "permanent_invalidation": False,
+            "invalidation_ts_ms": None,
+            "invalidation_reason": None,
+            "technical_confirmation_ts_ms": None,
+            "first_eligible_event_ts_ms": None,
+            "alert_dispatch_ts_ms": None,
+            "alerted_dedup_key": None,
+            "gate_matrix": {},
+            "blocking_reasons": [],
+            "last_trap_phase": contract["trap_context"]["trap_phase"],
+            # Task 21: contracts registered by notification-aware code may generate Unified
+            # lifecycle notifications on their first genuinely observed transitions (old
+            # contracts never replay current states as historical notifications).
+            "lifecycle_notify_new_contract": True,
+        }
+        self.db.upsert_setup({
+            "setup_id": sid,
+            "setup_version": ver,
+            "strategy_version": STRATEGY_VERSION,
+            "contract_version": CONTRACT_VERSION,
+            "symbol": ident["symbol"],
+            "side": ident["side"],
+            "scenario_priority": ident["scenario_priority"],
+            "scenario_status": ident["scenario_status"],
+            "engine_status": "WATCHING",
+            "setup_valid": 0,
+            "confirmation_complete": 0,
+            "execution_valid": 0,
+            "zero_float_status": "PENDING",
+            "permanent_invalidation": 0,
+            "invalidation_reason": None,
+            "invalidation_ts_ms": None,
+            "needs_reanalysis_reason": None,
+            "objective_status": contract["ilos_context"]["objective_lock_status"],
+            "created_at_ms": ident["created_at_ms"],
+            "valid_until_ms": ident["valid_until_ms"],
+            "last_tick_ms": None,
+            "last_tick_seq": None,
+            "last_closed_bar_ms_json": "{}",
+            "contract_json": canon_json,
+            "state_json": json.dumps(state, ensure_ascii=False, sort_keys=True),
+            "updated_at_ms": now_ms,
+        })
+        self.db.record_event(
+            f"{sid}:v{ver}:REGISTERED", sid, ver, "SETUP_REGISTERED", now_ms,
+            {"symbol": ident["symbol"], "side": ident["side"],
+             "contract_version": CONTRACT_VERSION,
+             "model_id": contract["execution_model"]["primary_entry_model"]},
+            now_ms,
+        )
+        return contract
+
+    def evaluate(
+        self,
+        setup_id: str,
+        setup_version: int,
+        *,
+        tick: Tick | None,
+        raw_bars_by_tf: dict[str, list[Bar]],
+        connected: bool,
+        now_ms: int,
+        queue_fault: str | None = None,
+        reconnect_uncertain: bool = False,
+        news_events: list[dict] | None = None,
+        spread_baseline: float | None = None,
+        partner_bars: dict[str, list[Bar]] | None = None,
+        daily_losses_today: int = 0,
+        external_facts: dict | None = None,
+        persist: bool = True,
+        for_dispatch_revalidation: bool = False,
+    ) -> UnifiedOutcome:
+        row = self.db.get_setup(setup_id, setup_version)
+        if row is None:
+            raise KeyError(f"Setup not found: {setup_id} v{setup_version}")
+
+        contract = json.loads(row["contract_json"])
+        state = json.loads(row["state_json"])
+        ident = contract["identity"]
+        spec = SymbolSpec.from_dict(contract["symbol_spec"])
+        side, symbol = ident["side"], ident["symbol"]
+        # Task 21 transition capture (before this evaluation mutates state): lifecycle
+        # notifications fire only on genuinely observed transitions, never on replayed
+        # current states (no backfill of old setups merely because the code was deployed).
+        prev_engine_status = row["engine_status"]
+        prev_zone_obs = state.get("zone_touch_last_observed")
+        new_contract = bool(state.get("lifecycle_notify_new_contract"))
+
+        if is_legacy_contract(contract):
+            return self._terminal(setup_id, setup_version, symbol, side, "CANCELLED", "LEGACY_NON_EXECUTABLE",
+                                  ["legacy/incompatible contract version cannot emit ENTER NOW"], state)
+
+        if row["permanent_invalidation"] or row["engine_status"] == "INVALIDATED":
+            return self._terminal(setup_id, setup_version, symbol, side, "INVALIDATED", "INVALIDATED",
+                                  [row["invalidation_reason"] or "permanently invalidated"], state)
+        if row["engine_status"] == "CANCELLED":
+            return self._terminal(setup_id, setup_version, symbol, side, "CANCELLED", "CANCELLED",
+                                  ["setup cancelled"], state)
+        if row["engine_status"] == "EXECUTABLE_ALERTED" and not for_dispatch_revalidation:
+            # Monitor post-confirmation invalidation cleanly without re-alerting
+            from .market_feed import closed_only as _co
+            from .shared_facts import _effective_resolutions, evaluate_invalidation_v2
+            eff_res, _ = _effective_resolutions(contract, self.config.mode, self.config.paper_dev_profile)

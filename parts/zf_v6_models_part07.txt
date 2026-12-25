@@ -1,0 +1,15 @@
+            "name": m.name,
+            "support_status": m.support_status,
+            "default_method": m.default_method,
+            "execution_timing": m.execution_timing,
+            "required_context": list(m.required_context),
+            "chronological_events": list(m.chronological_events),
+            "confirmation_trigger": m.confirmation_trigger,
+            "execution_anchor": m.execution_anchor,
+            "price_calculation": m.price_calculation,
+            "invalidation_rule": m.invalidation_rule,
+            "expiration_rule": m.expiration_rule,
+            "notes": m.notes,
+        }
+        for m in ENTRY_MODEL_REGISTRY.values()
+    ]

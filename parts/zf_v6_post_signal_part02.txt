@@ -1,0 +1,150 @@
+    def record_signal_emitted(
+        self,
+        *,
+        setup_id: str,
+        setup_version: int,
+        symbol: str,
+        side: str,
+        mode: str,
+        reference_alert_price: str,
+        sl: str,
+        tp1: str,
+        tp2: str | None,
+        tp3: str | None,
+        now_ms: int,
+        zone_low: str | None = None,
+        zone_high: str | None = None,
+        invalidation_level: str | None = None,
+        delivery_acked: bool = False,
+    ) -> dict:
+        """Backward-safe wrapper enforcing strict delivery semantics:
+        - paper mode -> PAPER_SIMULATED_ENTRY (never SIGNAL_SENT / delivered!)
+        - live mode with delivery_acked=False -> CANDIDATE_ELIGIBLE (never SIGNAL_SENT!)
+        - live mode with delivery_acked=True -> DELIVERY_ACKNOWLEDGED (still NOT a user fill!)
+        """
+        if mode == "paper":
+            st = "PAPER_SIMULATED_ENTRY"
+            note = "PAPER_SIMULATION_SUPPRESSED_NO_TELEGRAM"
+        elif delivery_acked:
+            st = "DELIVERY_ACKNOWLEDGED"
+            note = "ALERT_DELIVERED_ACK_NO_USER_FILL_CONFIRMED"
+        else:
+            st = "CANDIDATE_ELIGIBLE"
+            note = "CANDIDATE_NOT_YET_DELIVERED"
+        return self.record_lifecycle_event(
+            setup_id=setup_id, setup_version=setup_version, symbol=symbol, side=side,
+            status=st, reference_alert_price=reference_alert_price,
+            sl=sl, tp1=tp1, tp2=tp2, tp3=tp3, now_ms=now_ms,
+            zone_low=zone_low, zone_high=zone_high, invalidation_level=invalidation_level,
+            note=note, is_real_trade=False,
+        )
+
+    def acknowledge_manual_entry(self, setup_id: str, setup_version: int,
+                                 actual_entry_price: str, actual_entry_ts_ms: int, now_ms: int) -> dict:
+        """User explicitly acknowledges a manual MT5 fill (actual entry price & timestamp)."""
+        rid = f"PS:{setup_id}:v{setup_version}"
+        row = self.db.get_post_signal(rid)
+        if row is None:
+            raise KeyError(f"Post-signal record not found: {rid}")
+        notes = json.loads(row["notes_json"])
+        notes["is_real_trade"] = True
+        notes["label"] = "USER_CONFIRMED_MANUAL_MT5_FILL"
+        row.update({
+            "status": "USER_CONFIRMED_ENTRY",
+            "actual_entry_price": str(to_decimal(actual_entry_price)),
+            "actual_entry_ts_ms": actual_entry_ts_ms,
+            "notes_json": json.dumps(notes),
+            "updated_at_ms": now_ms,
+        })
+        self.db.upsert_post_signal(row)
+        return row
+
+    def acknowledge_manual_exit(self, setup_id: str, setup_version: int,
+                                actual_exit_price: str, actual_exit_ts_ms: int, now_ms: int,
+                                *, worked: bool | None = None) -> dict:
+        """User explicitly acknowledges closing their manual MT5 position; updates user_confirmed ledger ONLY."""
+        rid = f"PS:{setup_id}:v{setup_version}"
+        row = self.db.get_post_signal(rid)
+        if row is None:
+            raise KeyError(f"Post-signal record not found: {rid}")
+        if row["status"] != "USER_CONFIRMED_ENTRY":
+            raise ValueError("Cannot record ACTUAL_CONFIRMED_EXIT without prior USER_CONFIRMED_ENTRY")
+        notes = json.loads(row["notes_json"])
+        notes["label"] = "USER_CONFIRMED_MANUAL_MT5_EXIT"
+        row.update({
+            "status": "ACTUAL_CONFIRMED_EXIT",
+            "actual_exit_price": str(to_decimal(actual_exit_price)),
+            "actual_exit_ts_ms": actual_exit_ts_ms,
+            "notes_json": json.dumps(notes),
+            "updated_at_ms": now_ms,
+        })
+        self.db.upsert_post_signal(row)
+        if worked is not None:
+            self.record_accountant_outcome(
+                ledger_kind="user_confirmed",
+                setup_id=setup_id, setup_version=setup_version,
+                worked=worked, entered=True, now_ms=now_ms,
+            )
+        return row
+
+    def run_trade_health_manager(
+        self,
+        setup_id: str,
+        setup_version: int,
+        *,
+        bars_m1: list[Bar],
+        bars_m5: list[Bar],
+        bid: float | None,
+        ask: float | None,
+        now_ms: int,
+        digits: int = 2,
+    ) -> dict:
+        """Actually invoke confirmation/agents/manager.py::run() on real subsequent bars."""
+        row = self.db.get_post_signal(f"PS:{setup_id}:v{setup_version}")
+        if row is None:
+            raise KeyError(f"Post-signal record not found: {setup_id} v{setup_version}")
+        st = _make_conf_setup(row, digits=digits)
+        g = geo(st)
+        entry_px = float(row.get("actual_entry_price") or row.get("reference_alert_price"))
+        entry_t = int(row.get("actual_entry_ts_ms") or row["created_at_ms"])
+        post_m5 = [b for b in bars_m5 if b.close_ms > entry_t]
+        s = g.s
+        if post_m5:
+            best = max(float(b.high) for b in post_m5) if s > 0 else min(float(b.low) for b in post_m5)
+        else:
+            best = entry_px
+        trade = {
+            "entry": {"px": entry_px, "t": entry_t, "sl": float(row["sl"])},
+            "stop": float(row["sl"]),
+            "hit": 0,
+            "best": best,
+            "tps": st["takeProfits"],
+        }
+        ctx = {
+            "setup": st, "geo": g, "trade": trade,
+            "m1": [flip(b, g.s) for b in _bars_to_tuples(bars_m1)],
+            "m5": _bars_to_tuples(bars_m5),  # manager.py mirrors m5 internally!
+            "bid": bid, "ask": ask, "now": now_ms,
+        }
+        self.invocations["manager"] += 1
+        rep = call(manager, ctx)
+        rep["ledger_scope"] = "REAL_USER_TRADE" if row["status"] == "USER_CONFIRMED_ENTRY" else "HYPOTHETICAL_OR_PAPER"
+        return rep
+
+    def run_first30_guard(
+        self,
+        setup_id: str,
+        setup_version: int,
+        *,
+        bars_m5: list[Bar],
+        now_ms: int,
+        digits: int = 2,
+    ) -> dict:
+        """Actually invoke confirmation/agents/first30.py::run() during the first 30m post-entry."""
+        row = self.db.get_post_signal(f"PS:{setup_id}:v{setup_version}")
+        if row is None:
+            raise KeyError(f"Post-signal record not found: {setup_id} v{setup_version}")
+        st = _make_conf_setup(row, digits=digits)
+        g = geo(st)
+        entry_px = float(row.get("actual_entry_price") or row.get("reference_alert_price"))
+        entry_t = int(row.get("actual_entry_ts_ms") or row["created_at_ms"])

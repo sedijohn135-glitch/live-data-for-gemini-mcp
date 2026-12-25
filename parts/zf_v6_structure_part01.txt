@@ -1,0 +1,150 @@
+"""Phase 8: Module 05 non-repainting dynamic market structure engine.
+
+Zero repainting. Zero future candles. Zero look-ahead bias.
+- Confirmed swing pivot at index `i` is ONLY visible at index `i + k` (never earlier).
+- Bid OHLC only.
+- Body-close breaks strictly require candle close beyond the swing level (wicks never count).
+- Pre-collection breaks are tagged MANIPULATION_ARTIFACT and CANNOT authorize reversal.
+- Every confirmed shift preserves full 7-field provenance:
+  reference_swing_id, reference_swing_level, reference_timeframe,
+  break_candle_id, break_candle_close, displacement_evidence, confirmation_timestamp.
+"""
+from dataclasses import dataclass
+from decimal import Decimal
+
+from .decimal_utils import fmt_price
+from .market_feed import Bar
+
+
+@dataclass(frozen=True)
+class SwingPivot:
+    swing_id: str
+    tf: str
+    kind: str  # "HIGH" | "LOW"
+    level: Decimal
+    candle_index: int
+    candle_open_ms: int
+    confirmed_at_index: int
+    confirmed_at_ms: int
+
+
+@dataclass(frozen=True)
+class StructureBreak:
+    break_type: str  # "BOS" | "MSS" | "CHOCH" | "CISD"
+    direction: str   # "BULLISH" | "BEARISH"
+    reference_swing_id: str
+    reference_swing_level: Decimal
+    reference_timeframe: str
+    break_candle_id: str
+    break_candle_close: Decimal
+    displacement_evidence: dict | None
+    confirmation_timestamp: int
+    post_collection: bool
+    validity: str    # "VALID" | "INVALID" | "MANIPULATION_ARTIFACT"
+
+    def to_dict(self, digits: int = 2) -> dict:
+        return {
+            "break_type": self.break_type,
+            "direction": self.direction,
+            "reference_swing_id": self.reference_swing_id,
+            "reference_swing_level": fmt_price(self.reference_swing_level, digits),
+            "reference_timeframe": self.reference_timeframe,
+            "break_candle_id": self.break_candle_id,
+            "break_candle_close": fmt_price(self.break_candle_close, digits),
+            "displacement_evidence": self.displacement_evidence,
+            "confirmation_timestamp": self.confirmation_timestamp,
+            "post_collection": self.post_collection,
+            "validity": self.validity,
+        }
+
+
+def compute_atr(bars: list[Bar], end_idx: int, period: int) -> Decimal | None:
+    """Mean True Range strictly over bars[end_idx - period : end_idx] (no look-ahead)."""
+    if period <= 0 or end_idx < period:
+        return None
+    total = Decimal("0")
+    for i in range(end_idx - period, end_idx):
+        b = bars[i]
+        hi, lo = b.high, b.low
+        if i > 0:
+            pc = bars[i - 1].close
+            hi = max(hi, pc)
+            lo = min(lo, pc)
+        total += hi - lo
+    return total / Decimal(period)
+
+
+def check_displacement_candle(bars: list[Bar], idx: int, direction: str, disp_def: dict) -> dict | None:
+    """Evaluate candle `idx` strictly against explicit contract displacement parameters.
+
+    Returns evidence dict if qualified, None if not. Never invents unapproved defaults:
+    caller must verify required keys exist before relying on result.
+    """
+    if idx < 0 or idx >= len(bars):
+        return None
+    atr_period = int(disp_def["atr_period"])
+    min_atr_mult = Decimal(str(disp_def["min_atr_multiple"]))
+    min_body_ratio = Decimal(str(disp_def["min_body_ratio"]))
+    atr_val = compute_atr(bars, idx, atr_period)
+    if atr_val is None or atr_val <= 0:
+        return None
+    b = bars[idx]
+    if b.range <= 0:
+        return None
+    want_bull = direction.upper() in ("BULLISH", "LONG", "BUY")
+    if want_bull and not b.is_bullish:
+        return None
+    if not want_bull and not b.is_bearish:
+        return None
+    body_ratio = b.body / b.range
+    atr_mult = b.range / atr_val
+    if atr_mult >= min_atr_mult and body_ratio >= min_body_ratio:
+        return {
+            "candle_id": b.bar_id,
+            "tf": b.tf,
+            "direction": "BULLISH" if want_bull else "BEARISH",
+            "atr_period": atr_period,
+            "atr_value": str(atr_val),
+            "range_over_atr": str(atr_mult.quantize(Decimal("0.01"))),
+            "body_ratio": str(body_ratio.quantize(Decimal("0.01"))),
+            "close_ms": b.close_ms,
+        }
+    return None
+
+
+def confirmed_swings(bars: list[Bar], k: int = 2) -> list[SwingPivot]:
+    """Non-repainting fractal swings. Pivot at index i is confirmed strictly at i + k (all bars closed)."""
+    if k < 1 or len(bars) < 2 * k + 1:
+        return []
+    out: list[SwingPivot] = []
+    for i in range(k, len(bars) - k):
+        conf = i + k
+        left = bars[i - k:i]
+        right = bars[i + 1:i + k + 1]
+        b = bars[i]
+        if all(x.high < b.high for x in left) and all(x.high <= b.high for x in right):
+            out.append(SwingPivot(
+                swing_id=f"{b.tf}:{b.open_ms}:H",
+                tf=b.tf,
+                kind="HIGH",
+                level=b.high,
+                candle_index=i,
+                candle_open_ms=b.open_ms,
+                confirmed_at_index=conf,
+                confirmed_at_ms=bars[conf].close_ms,
+            ))
+        if all(x.low > b.low for x in left) and all(x.low >= b.low for x in right):
+            out.append(SwingPivot(
+                swing_id=f"{b.tf}:{b.open_ms}:L",
+                tf=b.tf,
+                kind="LOW",
+                level=b.low,
+                candle_index=i,
+                candle_open_ms=b.open_ms,
+                confirmed_at_index=conf,
+                confirmed_at_ms=bars[conf].close_ms,
+            ))
+    return out
+
+
+def find_approach_swing(

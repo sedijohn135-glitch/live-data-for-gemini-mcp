@@ -1,0 +1,150 @@
+    del box["outbox"][:-state.OUTBOX]
+
+
+def muted(send, source="v6"):
+    """A bot's own Telegram while this system runs live: its single-rule HYR TANI would bypass the multi-agent decision
+    (no single agent may decide an entry). In simulation mode the bot keeps sending, as before."""
+    cfg = settings()
+    if not (cfg.enabled and cfg.mode == "live"):
+        return send
+
+    async def off(text):
+        log.info("%s message kept off Telegram (multi-agent confirmation is live): %s", source, text.splitlines()[0])
+        JOURNAL.write(f"{source}_muted", text=text)  # kept whole, to compare with the agents later
+        return True
+    return off
+
+
+def step(box, snaps, cfg, now):
+    """One evaluation of every active setup whose symbol has a snapshot (the live loop and the simulation).
+    -> True when the stored state changed."""
+    changed, stuck = False, {}
+    report = accountant.month_end(box, now, cfg)
+    if report:  # the month changed in Tirana: the closed month's report, once
+        box["outbox"].append([now, report])
+        del box["outbox"][:-state.OUTBOX]
+        changed = True
+    staff = supervisor.sheet(box, cfg.bench, now)
+    daily = accountant.losses_today(box, now)  # a losing day tightens the next entry (the cool-down gate)
+    for note in supervisor.discipline(box, staff):  # probation, a removal proposal, back from probation
+        box["outbox"].append([now, note])
+        del box["outbox"][:-state.OUTBOX]
+        changed = True
+    for rec in [r for r in box["records"].values() if r["state"] not in state.TERMINAL]:
+        snap = snaps.get(rec["setup"]["pair"])
+        if snap is None:
+            if rec.get("gateSince") is not None:
+                rec.update(gateSince=None, gateBar=None, gateLast=None)
+                changed = True
+            continue
+        try:
+            ev = orchestrator.evaluate(rec, snap, cfg, now, staff, daily)
+            stuck.update(supervisor.stuck(ev))
+            defects = supervisor.spot_check(box, rec, ev, snap, cfg, now, staff, orchestrator.LINE, orchestrator.rerun)
+            if defects:
+                changed = True
+                JOURNAL.write("spot_check", setupId=rec["id"], defects=defects)
+            out = state.apply(box, rec, ev, now, cfg)
+            if out and rec["state"] in state.TERMINAL:  # the decision ended the setup: what the agents follow now
+                act(box, rec, after.begin(box, rec, ev, snap, now), now, cfg)
+        except Exception:
+            if rec.get("gateSince") is not None:
+                rec.update(gateSince=None, gateBar=None, gateLast=None)
+                changed = True
+            log.exception("confirmation %s", rec["id"])
+            stuck[rec["id"]] = "vlerësimi u rrëzua (shih log-un)"
+            continue
+        fin = ev["final"]
+        LAST[rec["id"]] = {"t": now, "verdicts": state.verdicts(ev), "failed": fin["failedGates"]}
+        if out:
+            changed = True
+            inv = ev["reports"]["invalidation"]
+            JOURNAL.write(
+                "decision", setupId=rec["id"], **out, reasons=fin["mainReasons"], failed=fin["failedGates"],
+                agents=state.verdicts(ev), inspector=ev["inspection"]["summary"],
+                invalidationInput=rec["setup"].get("invalidationInput"),
+                invalidationStored=rec["setup"].get("invalidation"),
+                invalidationSource=rec["setup"].get("invalidationSource"),
+                invalidationEvent={k: inv.get(k) for k in
+                                   ("invalidated", "invalidationType", "invalidationTs", "invalidationTimeframe", "reason",
+                                    "preEntrySLTouched", "preEntrySLTs")},
+                message=ev["message"] if out["notified"] else None,
+            )
+    for rec in [r for r in box["records"].values() if r.get("follow")]:
+        snap = snaps.get(rec["setup"]["pair"])
+        if snap is None:
+            continue
+        mark = (rec["follow"].get("seen"), rec["follow"].get("m5"))
+        try:
+            acts = after.advance(box, rec, snap, now)
+        except Exception:
+            log.exception("confirmation follow-up %s", rec["id"])
+            stuck[rec["id"]] = "ndjekja pas vendimit u rrëzua (shih log-un)"
+            continue
+        act(box, rec, acts, now, cfg)
+        changed = changed or bool(acts) or not rec.get("follow") \
+            or mark != (rec["follow"].get("seen"), rec["follow"].get("m5"))
+    halt = supervisor.line(box, stuck, now)
+    if halt:  # the Përgjegjësi stops the line, or starts it again
+        box["outbox"].append([now, halt])
+        del box["outbox"][:-state.OUTBOX]
+        changed = True
+    return state.prune(box, now) or changed
+
+
+async def send_loop(deps, cfg, box):
+    """The outbox, oldest first, every 2 s; Telegram failures are retried and a late message says how late
+    (old.flush). Simulation mode: messages only go to the log."""
+    async def logged(text):
+        log.info("[simulation mode] not sent to Telegram:\n%s", text)
+        JOURNAL.write("message", mode="simulation", text=text)
+        return True
+    send = deps.telegram if cfg.mode == "live" else logged
+    while True:
+        await asyncio.sleep(2)
+        if box["outbox"]:
+            try:
+                await flush(box, deps.now(), send, deps.save)
+            except Exception:
+                log.exception("confirmation telegram")
+
+
+async def run(deps):
+    """The background task: every CONFIRMATION_AGENT_INTERVAL_MS, a snapshot per symbol and an evaluation per active
+    setup. deps: state, save, quote, history, trend, news, telegram, ready, now, log_path."""
+    global JOURNAL
+    cfg = settings()
+    if not cfg.enabled:
+        log.info("multi-agent confirmation off (CONFIRMATION_SYSTEM_ENABLED is not true)")
+        return
+    JOURNAL = state.Journal(deps.log_path)
+    box = ensure_state(deps.state)
+    market = Market(deps, cfg.max_age_min, cfg.smt_pairs)
+    log.info("multi-agent confirmation on: %s mode, ENTER >= %d, WAIT >= %d, confidence >= %d, core >= %d/5, "
+             "conflict <= %s, every %d ms, setups expire after %d min", cfg.mode, cfg.enter_score, cfg.wait_score,
+             cfg.min_confidence, cfg.min_core_supporters, cfg.max_conflict, cfg.interval_ms, cfg.max_age_min)
+    if announce(box, deps.now(), cfg):
+        deps.save()
+    sender = asyncio.create_task(send_loop(deps, cfg, box))
+    try:
+        while True:
+            await asyncio.sleep(cfg.interval_ms / 1000)
+            if not deps.ready():
+                continue
+            try:
+                now = deps.now()
+                active = {r["setup"]["pair"] for r in box["records"].values()
+                          if r["state"] not in state.TERMINAL or r.get("follow")}
+                snaps = {s: await market.snapshot(s, now) for s in sorted(active)}
+                if step(box, snaps, cfg, now):
+                    deps.save()
+            except Exception:
+                log.exception("confirmation tick")
+    finally:
+        sender.cancel()
+
+
+def status_text(root):
+    """Read-only: every setup, its state and decision, and each agent's verdict now."""
+    cfg = settings()
+    if not cfg.enabled:

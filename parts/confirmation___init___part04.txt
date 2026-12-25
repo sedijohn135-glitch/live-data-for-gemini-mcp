@@ -1,0 +1,76 @@
+        return ("Multi-agent confirmation is OFF. No setups are being evaluated and no confirmation alerts can be sent. "
+                "Set CONFIRMATION_SYSTEM_ENABLED=true and CONFIRMATION_MODE=live in Railway, redeploy, then call "
+                "watch_v6 or watch_v13 again.")
+    box = ensure_state(root)
+    lines = [f"Multi-agent confirmation ({cfg.mode}; ENTER >= {cfg.enter_score} or >= {cfg.enter_score - 10} with "
+             f"critical confluence + LOW conflict, WAIT >= {cfg.wait_score}, confidence >= {cfg.min_confidence}, "
+             f"core support >= {cfg.min_core_supporters}/5; real confirmation: chop veto "
+             f"{'on' if cfg.no_chop_entry else 'off'}, false-proof veto {'on' if cfg.no_false_proof else 'off'}, "
+             f"HTF room >= {cfg.min_obstacle_r:g}R, live RR >= {cfg.min_live_rr:g}R to the last TP, "
+             f"institutional weight >= {cfg.min_footprints}, "
+             f"history edge +{cfg.min_hist_edge:.0%} on {cfg.min_analogs}+ turns, "
+             f"cool-down after {cfg.cool_down_after} modeled alert paths hit SL today):"]
+    for rec in box["records"].values():
+        st, d = rec["setup"], rec["setup"]["digits"]
+        line = f"- {rec['id']} {st['direction']} zone {st['zoneLow']:.{d}f}-{st['zoneHigh']:.{d}f}: {rec['state']}"
+        if rec["decision"]:
+            line += f" · {rec['decision']} · score {rec['score']} · confidence {rec['confidence']}"
+        last = LAST.get(rec["id"])
+        if last and rec["state"] not in state.TERMINAL:
+            line += " · " + ", ".join(f"{k} {v[0]} {v[1]}" for k, v in last["verdicts"].items() if k in AGENT_KEYS)
+            if last["failed"]:
+                line += " · missing: " + "; ".join(last["failed"][:3])
+        fol = rec.get("follow")
+        if fol:
+            tr = fol.get("trade") or {}
+            line += " · following: " + {"trade": f"modeled alert-price path ({tr.get('status')}, {tr.get('hit')} TP hit, "
+                                                 f"stop {tr.get('stop')}; broker fill unknown)",
+                                        "hunt": f"stop-hunt watch until {stamp(fol['until'])}",
+                                        "outcome": "hypothetical post-decision price path (TP1/SL; not trade/P&L)"}[fol["mode"]]
+        lines.append(line)
+    sc = box["score"]
+    (won, lost), (missed, avoided) = sc["entered"], sc["skipped"]
+    if won + lost + missed + avoided:
+        lines.append("Results (closed-candle price paths from alert quotes; broker fills/real P&L unknown): "
+                     f"ENTER NOW alerts {won + lost}: modeled TP1-before-SL {won}, SL-first {lost}"
+                     + (f" ({won / (won + lost):.0%} modeled hit-rate)" if won + lost else "")
+                     + f"; {sc['closed']} alert paths closed, modeled {sc['r']:+.2f}R. "
+                     + f"No-entry paths {missed + avoided}: hypothetical TP1 {missed}, SL {avoided}; "
+                     "these do not prove entry eligibility or make WAIT wrong.")
+    if box["ledger"]:
+        lines.append("Agent record (only dispatched ENTER NOW alerts vs modeled price paths, right/total): " + ", ".join(
+            f"{k} {r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())))
+    if box.get("gates"):
+        lines.append("Verified gates' counterfactual costs against modeled paths (winners/losers blocked): " + ", ".join(
+            f"{k} {w}/{lo}" for k, (w, lo) in sorted(box["gates"].items(), key=lambda x: -x[1][0])))
+    odd = {k: f for k, f in supervisor.sheet(box, cfg.bench).items()
+           if f["status"] != "ACTIVE" or f["weight"] != 1 or f["warnings"]}
+    if odd:
+        def _fmt_staff(k, f):
+            acc = f" {f['accuracy']}%" if f["accuracy"] is not None else ""
+            warn = f" ({f['warnings']} warn)" if f["warnings"] else ""
+            return f"{k} ×{f['weight']:g} {f['status']}{acc}{warn}"
+
+        lines.append("Staff sheet (earned weight, status, accuracy): " + ", ".join(
+            _fmt_staff(k, f) for k, f in sorted(odd.items())))
+    month = max({**box["monthly"], **box.get("made", {})}, default=None)
+    if month:
+        lines.append("Monthly report so far:\n" + accountant.month_report(box, month, cfg.money_per_r,
+                                                                          cfg.monthly_costs, cfg.bench))
+    return "\n".join(lines if len(lines) > 1 else lines + ["- no setups"])
+
+
+def health(root):
+    cfg = settings()
+    box = ensure_state(root)
+    return {"enabled": cfg.enabled, "mode": cfg.mode, "outbox": len(box["outbox"]),
+            "active": sum(r["state"] not in state.TERMINAL for r in box["records"].values()),
+            "finished": sum(r["state"] in state.TERMINAL for r in box["records"].values()),
+            "following": sum(bool(r.get("follow")) for r in box["records"].values()),
+            "ledger": {k: f"{r}/{r + w}" for k, (r, w) in sorted(box["ledger"].items())}, "score": box["score"],
+            "daily": box["daily"], "monthly": box["monthly"], "made": box.get("made", {}),
+            "gates": box.get("gates", {}),
+            "warnings": {k: len(v.get("warnings") or []) for k, v in sorted(box["files"].items())
+                         if v.get("warnings")},
+            "proposals": sorted(k for k, n in (box.get("staffNotes") or {}).items()
+                                if isinstance(n, dict) and n.get("proposed") and k not in cfg.bench)}

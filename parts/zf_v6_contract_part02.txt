@@ -1,0 +1,150 @@
+    validate_condition(val, f"{path}.{key}")
+    return val
+
+
+def _req_condition(obj: dict, key: str, path: str) -> dict:
+    val = _req(obj, key, path)
+    validate_condition(val, f"{path}.{key}")
+    return val
+
+
+def _opt_price(obj: dict, key: str, spec: SymbolSpec, path: str) -> str | None:
+    val = obj.get(key)
+    if val is None or val == "" or val == 0 or val == "0":
+        return None
+    d = validate_tick_price(val, spec, f"{path}.{key}", require_positive=True)
+    return fmt_price(d, spec.digits)
+
+
+def _req_price(obj: dict, key: str, spec: SymbolSpec, path: str) -> tuple[Decimal, str]:
+    d = validate_tick_price(_req(obj, key, path), spec, f"{path}.{key}", require_positive=True)
+    return d, fmt_price(d, spec.digits)
+
+
+def parse_and_validate_contract(execution_json: str | dict, spec: SymbolSpec) -> dict:
+    """Strictly parse and validate a versioned MULTISNIPER07 v6.0 execution contract.
+
+    Returns a normalized JSON-serializable dict with all prices validated & formatted to
+    broker tick precision. Raises ValueError on ANY missing, invalid, ambiguous, or unsafe field.
+    """
+    if isinstance(execution_json, str):
+        try:
+            raw = json.loads(execution_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"execution_json is not valid JSON: {exc}") from exc
+    elif isinstance(execution_json, dict):
+        raw = execution_json
+    else:
+        raise ValueError("execution_json must be a JSON string or dict")
+
+    if not isinstance(raw, dict):
+        raise ValueError("execution_json root must be a JSON object")
+
+    for section in REQUIRED_SECTIONS:
+        if section not in raw or not isinstance(raw[section], dict):
+            raise ValueError(f"Missing or invalid required section: {section}")
+
+    # --- 1. IDENTITY ---
+    ident = raw["identity"]
+    setup_id = str(_req(ident, "setup_id", "identity")).strip()
+    if not setup_id or len(setup_id) > 120:
+        raise ValueError("identity.setup_id: must be non-empty string <= 120 chars")
+    setup_version = _req(ident, "setup_version", "identity")
+    if isinstance(setup_version, bool) or not isinstance(setup_version, int) or setup_version < 1:
+        raise ValueError("identity.setup_version: must be integer >= 1")
+    strategy_version = _req(ident, "strategy_version", "identity")
+    if strategy_version != STRATEGY_VERSION:
+        raise ValueError(f"identity.strategy_version must be {STRATEGY_VERSION!r}, got {strategy_version!r}")
+    contract_version = str(ident.get("contract_version", ""))
+    if contract_version in DEPRECATED_CONTRACT_VERSIONS:
+        raise ValueError(
+            f"identity.contract_version {contract_version!r} is DEPRECATED and incompatible: "
+            "v6.0 used misnumbered model IDs. Remap to canonical SKILL.md §07.B IDs and submit contract_version='6.1'."
+        )
+    if not contract_version:
+        raise ValueError(
+            f"identity.contract_version is required (must be {CONTRACT_VERSION!r} with canonical SKILL.md §07.B model IDs)."
+        )
+    if contract_version != CONTRACT_VERSION:
+        raise ValueError(f"identity.contract_version must be {CONTRACT_VERSION!r}, got {contract_version!r}")
+    symbol = str(_req(ident, "symbol", "identity")).strip().upper().replace("/", "")
+    if symbol != spec.symbol:
+        raise ValueError(f"identity.symbol {symbol!r} does not match broker symbol {spec.symbol!r}")
+    side = _req_enum(ident, "side", ("LONG", "SHORT"), "identity")
+    prio = _req(ident, "scenario_priority", "identity")
+    if isinstance(prio, bool) or not isinstance(prio, int) or prio < 1:
+        raise ValueError("identity.scenario_priority: must be integer >= 1")
+    created_ms = parse_iso_tz_ms(_req(ident, "created_at", "identity"), "identity.created_at")
+    valid_until_raw = _req(ident, "valid_until", "identity")
+    valid_until_ms = None if valid_until_raw is None else parse_iso_tz_ms(valid_until_raw, "identity.valid_until")
+    if valid_until_ms is not None and valid_until_ms <= created_ms:
+        raise ValueError("identity.valid_until must be strictly after identity.created_at")
+    scenario_status = ident.get("scenario_status", "WATCH")
+    if scenario_status not in ("WATCH", "NO_TRADE_CONDITIONAL", "ZERO_FLOAT"):
+        raise ValueError(f"identity.scenario_status invalid: {scenario_status!r}")
+    orig_conviction = ident.get("original_conviction", "C")
+    if orig_conviction not in ("A", "B", "C"):
+        raise ValueError(f"identity.original_conviction invalid: {orig_conviction!r}")
+    failed_orig = ident.get("failed_original_gates", [])
+    if not isinstance(failed_orig, list) or not all(isinstance(x, str) for x in failed_orig):
+        raise ValueError("identity.failed_original_gates must be a list of gate key strings")
+
+    # --- 2. ORIGINAL LEVELS ---
+    lv = raw["original_levels"]
+    s = 1 if side == "LONG" else -1
+    zl, zl_s = _req_price(lv, "real_zone_low", spec, "original_levels")
+    zh, zh_s = _req_price(lv, "real_zone_high", spec, "original_levels")
+    if zl >= zh:
+        raise ValueError("original_levels: real_zone_low must be strictly < real_zone_high")
+    pe, pe_s = _req_price(lv, "projected_entry", spec, "original_levels")
+    sl, sl_s = _req_price(lv, "structural_sl", spec, "original_levels")
+    tp1, tp1_s = _req_price(lv, "tp1", spec, "original_levels")
+    tp2_s = _opt_price(lv, "tp2", spec, "original_levels")
+    tp3_s = _opt_price(lv, "tp3", spec, "original_levels")
+    inv, inv_s = _req_price(lv, "invalidation_level", spec, "original_levels")
+    inv_tfs = _req_list(lv, "invalidation_timeframes", "original_levels", allow_empty=False)
+    for tf in inv_tfs:
+        if tf not in VALID_TFS:
+            raise ValueError(f"original_levels.invalidation_timeframes: invalid TF {tf!r}")
+    inv_op = _req_enum(lv, "invalidation_operator", INVAL_OPS, "original_levels")
+
+    chain = [sl, pe, tp1]
+    if tp2_s is not None:
+        chain.append(Decimal(tp2_s))
+    if tp3_s is not None:
+        chain.append(Decimal(tp3_s))
+    if any((b - a) * s <= 0 for a, b in zip(chain, chain[1:])):
+        raise ValueError(
+            f"original_levels: {side} requires "
+            + ("SL < projected_entry < TP1 < TP2 < TP3" if s > 0 else "SL > projected_entry > TP1 > TP2 > TP3")
+        )
+    if not (sl < zl if s > 0 else sl > zh):
+        raise ValueError("original_levels: structural_sl must be beyond the real zone")
+    if (pe - inv) * s <= 0:
+        raise ValueError("original_levels: invalidation_level must be on the SL side of projected_entry")
+
+    # --- 3. ILOS CONTEXT ---
+    ilos = raw["ilos_context"]
+    prim_obj = _req_dict(ilos, "primary_liquidity_objective", "ilos_context")
+    prim_level = validate_tick_price(_req(prim_obj, "level", "ilos_context.primary_liquidity_objective"),
+                                     spec, "ilos_context.primary_liquidity_objective.level")
+    _req_enum(prim_obj, "side", ("BSL", "SSL"), "ilos_context.primary_liquidity_objective")
+    sec_obj = ilos.get("secondary_liquidity_objective")
+    sec_norm = None
+    if sec_obj is not None:
+        if not isinstance(sec_obj, dict):
+            raise ValueError("ilos_context.secondary_liquidity_objective must be object or null")
+        sec_lvl = validate_tick_price(_req(sec_obj, "level", "ilos_context.secondary_liquidity_objective"),
+                                      spec, "ilos_context.secondary_liquidity_objective.level")
+        _req_enum(sec_obj, "side", ("BSL", "SSL"), "ilos_context.secondary_liquidity_objective")
+        sec_norm = {**sec_obj, "level": fmt_price(sec_lvl, spec.digits)}
+    dol_obj = _req_dict(ilos, "current_dol", "ilos_context")
+    dol_lvl = validate_tick_price(_req(dol_obj, "level", "ilos_context.current_dol"),
+                                  spec, "ilos_context.current_dol.level")
+    _req_enum(dol_obj, "side", ("BSL", "SSL"), "ilos_context.current_dol")
+    lock_status = _req_enum(ilos, "objective_lock_status", OBJECTIVE_LOCK_STATUSES, "ilos_context")
+    thesis_dir = _req_enum(ilos, "thesis_direction", ("LONG", "SHORT"), "ilos_context")
+    d1_bias = _req_enum(ilos, "d1_bias", BIAS_VALUES, "ilos_context")
+    h4_bias = _req_enum(ilos, "h4_bias", BIAS_VALUES, "ilos_context")
+    h1_bias = _req_enum(ilos, "h1_bias", BIAS_VALUES, "ilos_context")
+    rel_htf = _req_condition(ilos, "relevant_htf_conditions", "ilos_context")

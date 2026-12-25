@@ -1,0 +1,150 @@
+        out.append(f"Sessions {key:%m-%d} (New York time): " + " · ".join(ranges))
+    return out
+
+
+def tf_levels(tf, rows, price, num):
+    """Untouched swings (BSL/SSL, equal highs/lows), open FVGs and the last liquidity events of one timeframe.
+    rows: (label, open, high, low, close, volume, forming), oldest first."""
+    closed = [r for r in rows if not r[6]][-14:]
+    if len(rows) < 5 or not closed:
+        return []
+    n, size = len(rows), sum(r[2] - r[3] for r in closed) / len(closed)  # ATR14 as the average range
+    lo_after, hi_after, lo, hi = [0.0] * n, [0.0] * n, float("inf"), float("-inf")
+    for i in range(n - 1, -1, -1):  # lowest low / highest high of the candles after i
+        lo_after[i], hi_after[i] = lo, hi
+        lo, hi = min(lo, rows[i][3]), max(hi, rows[i][2])
+    pools, events, breaks = {"BSL": [], "SSL": []}, [], []
+    for i in range(2, n - 2):
+        for kind, up, p in (("BSL", True, rows[i][2]), ("SSL", False, rows[i][3])):
+            near = [r[2] if up else r[3] for r in rows[i - 2:i + 3]]
+            if p != (max(near) if up else min(near)) or p in near[:2]:
+                continue  # not a swing; of equal extremes only the first counts
+            j = next((j for j in range(i + 1, n) if (rows[j][2] > p if up else rows[j][3] < p)), None)
+            if j is None:
+                pools[kind].append((p, rows[i][0]))
+            else:
+                beyond = rows[j][4] > p if up else rows[j][4] < p
+                events.append((j, f"{rows[j][0]} {'BREAK' if beyond else 'SWEEP'} {'up' if up else 'down'} through "
+                                  f"{kind} {num(p)} (swing {rows[i][0]})" + (" — candle still forming" if rows[j][6] else "")))
+                if beyond and not rows[j][6]:
+                    breaks.append((i, j, up))
+
+    def dist(bottom, top):
+        return 0 if bottom <= price <= top else min(abs(price - bottom), abs(price - top))
+
+    def zone_state(bottom, top, support, start):
+        """How a zone held from candle `start` on: (status, index of the first close through it or None)."""
+        end = next((x for x in range(start, n) if (rows[x][4] < bottom if support else rows[x][4] > top)), None)
+        seen = rows[start:end] if end is not None else rows[start:]
+        if support:
+            reach = min((r[3] for r in seen), default=float("inf"))
+            return (f"tapped to {num(max(reach, bottom))}" if reach <= top else "untouched"), end
+        reach = max((r[2] for r in seen), default=float("-inf"))
+        return (f"tapped to {num(min(reach, top))}" if reach >= bottom else "untouched"), end
+
+    origin = {}  # order block candle -> (first break it led to, bullish?)
+    for i, j, up in breaks:  # the leg that broke the swing: its extreme, then the last opposite candle up to it
+        span = range(i + 1, j + 1)
+        m = min(span, key=lambda x: rows[x][3]) if up else max(span, key=lambda x: rows[x][2])
+        k = next((x for x in range(m, i, -1) if (rows[x][4] < rows[x][1] if up else rows[x][4] > rows[x][1])), None)
+        if k is not None and (k not in origin or j < origin[k][0]):
+            origin[k] = (j, up)
+    blocks, breakers = [], []
+    for k, (j, up) in sorted(origin.items()):
+        bottom, top, side = rows[k][3], rows[k][2], "bullish" if up else "bearish"
+        status, end = zone_state(bottom, top, up, j + 1)  # a bullish order block is support
+        if end is None:
+            blocks.append((dist(bottom, top), f"{side} {num(bottom)}–{num(top)} open {num(rows[k][1])} [{rows[k][0]}] {status}"))
+            continue
+        status, gone = zone_state(bottom, top, not up, end + 1)  # closed through: it now works the other way
+        if gone is None:
+            breakers.append((dist(bottom, top), f"{'bearish' if up else 'bullish'} {num(bottom)}–{num(top)} "
+                             f"[{side} OB {rows[k][0]}, closed through {rows[end][0]}] {status}"
+                             + (" — candle still forming" if rows[end][6] else "")))
+
+    def show(levels, below):  # nearest first; neighbours within 0.1 ATR are one equal-highs/lows cluster
+        groups = []
+        for p, t in sorted(levels, reverse=below):
+            if groups and abs(p - groups[-1][-1][0]) <= 0.1 * size:
+                groups[-1].append((p, t))
+            else:
+                groups.append([(p, t)])
+        return " · ".join("/".join(num(p) for p, _ in g) + (f" EQ×{len(g)}" if len(g) > 1 else "")
+                          + f" [{', '.join(t for _, t in g)}]" for g in groups[:5]) or "none"
+
+    gaps = []
+    for i in range(2, n - (1 if rows[-1][6] else 0)):  # the third candle must be closed
+        a, c = rows[i - 2], rows[i]
+        for side, bottom, top, fill in (("bullish", a[2], c[3], lo_after[i]), ("bearish", c[2], a[3], hi_after[i])):
+            if top - bottom < 0.1 * size or top <= bottom:
+                continue
+            bull = side == "bullish"
+            if fill <= bottom if bull else fill >= top:
+                continue  # fully filled since
+            status = f"partly filled to {num(fill)}" if (fill < top if bull else fill > bottom) else "untouched"
+            gaps.append((dist(bottom, top), f"{side} {num(bottom)}–{num(top)} CE {num((bottom + top) / 2)} "
+                                            f"[{rows[i - 1][0]}] {status}"))
+    nearest = lambda items, count: " · ".join(g for _, g in sorted(items)[:count]) or "none"  # noqa: E731
+    return [f"{tf} (ATR14 {num(size)})",
+            f"  BSL above — untouched swing highs: {show(pools['BSL'], False)}",
+            f"  SSL below — untouched swing lows: {show(pools['SSL'], True)}",
+            f"  Open FVGs, nearest first: {nearest(gaps, 4)}",
+            f"  Order blocks, nearest first: {nearest(blocks, 3)}",
+            f"  Breakers, nearest first: {nearest(breakers, 3)}",
+            "  Last liquidity events: " + (" · ".join(e for _, e in sorted(events)[-5:]) or "none")]
+
+
+async def quote(symbol):
+    """-> (digits, bid, ask). Subscribing is instant, the first spot event follows right after."""
+    sid, digits = await ct.symbol(symbol)
+    for _ in range(30):
+        price = ct.prices.get(sid, {})
+        if "bid" in price and "ask" in price:
+            break
+        await asyncio.sleep(0.1)
+    return digits, price.get("bid"), price.get("ask")
+
+
+def quote_line(symbol, digits, bid, ask):
+    if not (bid and ask):
+        return f"{symbol}: no quote received yet"
+    num = lambda x: f"{x:.{digits}f}"  # noqa: E731
+    return f"{symbol}: Bid {num(bid)} · Ask {num(ask)} · Spread {num(ask - bid)} ({(ask - bid) / bid * 100:.3f}%)"
+
+
+async def market_data(symbol, timeframes, bars, zone, levels=True):
+    tfs = [t.strip().upper() for t in timeframes.split(",") if t.strip()]
+    if bad := [t for t in tfs if t not in DEFAULT_BARS]:
+        raise ValueError(f"Unknown timeframe {bad}. Use {','.join(DEFAULT_BARS)}")
+    want = {t: bars or DEFAULT_BARS[t] for t in tfs}
+    digits, bid, ask = await quote(symbol)
+    now = now_ms()
+    num = lambda x: f"{x:.{digits}f}"  # noqa: E731
+    out = [
+        f"{symbol} — IC Markets live data (cTrader {'live' if ct.live else 'demo'} account {ct.account.get('traderLogin')})",
+        f"Now: {clock(now)}",
+        quote_line(symbol, digits, bid, ask),
+        f"Rows: Bid OHLC + tick volume, oldest → newest; time = candle OPEN time in {ZONES[zone][0]}. "
+        "A row ending with * is the candle still forming (not closed yet).",
+        "H4/D1/W1/MN1 follow the IC Markets MT5 charts: New-York-close days (the day opens 17:00 New York, "
+        "the week Sunday 17:00 New York); D1 is labelled with its trading day.",
+    ]
+    h1, found = [], {}
+    if need := max([want[t] * BUILT[t] + BUILT[t] for t in want if t in BUILT] + [want.get("H1", 0)]):
+        h1 = live_close(await ct.bars(symbol, "H1", need), 60, bid, now)
+    for tf in tfs:
+        if tf in BUILT:
+            current = bucket(now, tf)
+            rows = [(label(k, tf, zone), *ohlcv, k == current) for k, *ohlcv in aggregate(h1, tf)[-want[tf]:]]
+        else:
+            raw = h1 if tf == "H1" else live_close(await ct.bars(symbol, tf, want[tf]), PERIOD_MIN[tf], bid, now)
+            rows = [(stamp(t, zone), *ohlcv, t + PERIOD_MIN[tf] * 60_000 > now) for t, *ohlcv in raw[-want[tf]:]]
+        found[tf] = rows
+        out += ["", f"## {tf} — {len(rows)} candles", "time,open,high,low,close,volume"]
+        out += [f"{k},{num(o)},{num(h)},{num(l)},{num(c)},{v}{'*' if live else ''}" for k, o, h, l, c, v, live in rows]
+    if not levels:
+        return "\n".join(out)
+    levels = day_levels(h1, now, num) if h1 else []
+    for tf in LEVEL_TFS:
+        if found.get(tf):
+            levels += tf_levels(tf, found[tf], bid or found[tf][-1][4], num)

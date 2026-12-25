@@ -1,0 +1,125 @@
+        if mss_op == "ALL_OF":
+            shift_confirmed = (tf_passes == len(mss_tfs) and tf_passes > 0)
+        elif mss_op == "ANY_OF":
+            shift_confirmed = (tf_passes > 0)
+        else:
+            shift_confirmed = False
+
+        if shift_confirmed:
+            winning_break = max(tf_hits, key=lambda e: e.confirmation_timestamp)
+            shift_ts = winning_break.confirmation_timestamp
+            shift_status = "PASS"
+            shift_detail = (
+                f"post-sweep {winning_break.break_type} on {winning_break.reference_timeframe} "
+                f"closed @ {winning_break.break_candle_close} beyond {winning_break.reference_swing_id}"
+            )
+        else:
+            winning_break = None
+            shift_ts = None
+            shift_status = "PENDING"
+            shift_detail = f"awaiting post-sweep MSS ({mss_op} across {mss_tfs})"
+
+    # Strict chronological ordering guard: Step 1 -> Step 2 -> Step 3
+    steps_met = sum((
+        1 if sweep_res["confirmed"] else 0,
+        1 if disp_res["confirmed"] else 0,
+        1 if shift_confirmed else 0,
+    ))
+    order_ok = True
+    if steps_met == 3:
+        order_ok = sweep_res["sweep_ts_ms"] <= disp_res["displacement_ts_ms"] <= shift_ts
+        if mss_op == "ALL_OF" and not all(
+            hit.confirmation_timestamp >= disp_res["displacement_ts_ms"] for hit in tf_hits
+        ):
+            order_ok = False
+
+    # Grade classification (A/B/C/D)
+    c09_res = resolve_conflict(resolutions, "C09_CONVICTION_B_HTF_ALIGNMENT")
+    if steps_met == 3 and order_ok:
+        grade = "A" if htf_aligned else "B"
+    elif steps_met == 2:
+        grade = "C"
+    else:
+        grade = "D"
+
+    any_conflict = c14_error is not None or any(
+        s == "CONFLICT_UNRESOLVED" for s in (sweep_res["status"], disp_res["status"], shift_status)
+    )
+    if any_conflict:
+        overall = "CONFLICT_UNRESOLVED"
+        authorized = False
+        policy_errors = [c03_error, c06_error, c14_error]
+        reason = next((detail for detail in policy_errors if detail), None) or next(
+            d for s, d in (
+                (sweep_res["status"], sweep_res["detail"]),
+                (disp_res["status"], disp_res["detail"]),
+                (shift_status, shift_detail),
+            ) if s == "CONFLICT_UNRESOLVED"
+        )
+    elif grade == "A":
+        overall = "PASS"
+        authorized = True
+        reason = "Collection Grade A (3/3 ordered + HTF aligned)"
+    elif grade == "B":
+        if c09_res == "ALLOW_CONFLICTED_HTF_WITH_GRADE_B":
+            overall = "PASS"
+            authorized = True
+            reason = "Collection Grade B (3/3 ordered; HTF non-aligned explicitly allowed via C09)"
+        elif c09_res == "REQUIRE_HTF_ALIGNMENT_FOR_B":
+            overall = "FAIL"
+            authorized = False
+            reason = "Collection Grade B blocked: C09 requires HTF alignment"
+        else:
+            overall = "CONFLICT_UNRESOLVED"
+            authorized = False
+            reason = "C09_CONVICTION_B_HTF_ALIGNMENT unresolved: Grade B without HTF alignment is fail-closed"
+    elif not order_ok:
+        overall = "FAIL"
+        authorized = False
+        reason = "Collection elements occurred out of required Sweep -> Displacement -> Shift order"
+    else:
+        overall = "PENDING" if steps_met < 3 else "FAIL"
+        authorized = False
+        reason = f"Collection Grade {grade} ({steps_met}/3) — only A/B with 3/3 are authorized"
+
+    collection_ts = None
+    if authorized and shift_ts is not None:
+        collection_ts = max(sweep_res["sweep_ts_ms"], disp_res["displacement_ts_ms"], shift_ts)
+
+    return {
+        "status": overall,
+        "authorized": authorized,
+        "grade": grade,
+        "steps_met": steps_met,
+        "order_ok": order_ok,
+        "order_policy": {
+            "conflict_id": "C14_MODULE_03_VS_05_ORDER",
+            "resolution": c14_res,
+            "status": "CONFLICT_UNRESOLVED" if c14_error else (
+                "FAIL" if steps_met == 3 and not order_ok else ("PENDING" if steps_met < 3 else "PASS")
+            ),
+            "detail": c14_error or (
+                "awaiting required Sweep -> Displacement -> post-sweep Shift sequence"
+                if steps_met < 3 else (
+                    "observed order violates Sweep -> Displacement -> post-sweep Shift"
+                    if not order_ok else "required order confirmed: Sweep -> Displacement -> post-sweep Shift"
+                )
+            ),
+        },
+        "reason": reason,
+        "collection_ts_ms": collection_ts,
+        "sweep_extreme": str(sweep_extreme) if sweep_extreme is not None else None,
+        "sweep": {
+            k: (str(v) if isinstance(v, Decimal) else v)
+            for k, v in sweep_res.items() if k != "sweep_bar"
+        },
+        "displacement": disp_res,
+        "structure_shift": {
+            "status": shift_status,
+            "confirmed": shift_confirmed,
+            "timestamp_ms": shift_ts,
+            "detail": shift_detail,
+            "by_tf": shift_by_tf,
+            "winning_break": winning_break.to_dict(digits) if winning_break else None,
+        },
+    }

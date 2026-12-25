@@ -1,0 +1,150 @@
+    """
+    require_close_back = bool(rej_def.get("require_close_back", True))
+    sd_tf_check = sd_req.get("timeframe") if isinstance(sd_req, dict) else None
+    sd_config_error = _shadow_delta_config_error(sd_req)
+    if sd_config_error:
+        return {
+            "status": "CONFLICT_UNRESOLVED", "confirmed": False,
+            "wick_penetration_confirmed": False, "wick_penetration_bar_id": None,
+            "rejection_close_back_confirmed": False, "rejection_bar_id": None,
+            "sweep_idx": None, "sweep_bar": None, "sweep_level": None,
+            "sweep_extreme": None, "sweep_ts_ms": None,
+            "shadow_delta": {"status": "CONFLICT_UNRESOLVED", "detail": sd_config_error},
+            "detail": sd_config_error,
+        }
+    if sd_req.get("required", True) and sd_tf_check != sweep_timeframe:
+        detail = (
+            f"C08_SHADOW_DELTA_TIMEFRAME: declared timeframe {sd_tf_check!r} must match "
+            f"sweep_timeframe {sweep_timeframe!r}; cross-timeframe shadow-delta validation is unsupported"
+        )
+        return {
+            "status": "CONFLICT_UNRESOLVED", "confirmed": False,
+            "wick_penetration_confirmed": False, "wick_penetration_bar_id": None,
+            "rejection_close_back_confirmed": False, "rejection_bar_id": None,
+            "sweep_idx": None, "sweep_bar": None, "sweep_level": None,
+            "sweep_extreme": None, "sweep_ts_ms": None,
+            "shadow_delta": {"status": "CONFLICT_UNRESOLVED", "detail": detail},
+            "detail": detail,
+        }
+    if sd_req.get("required", True) and any(b.tf != sd_tf_check for b in bars):
+        detail = f"C08_SHADOW_DELTA_TIMEFRAME: sweep bars do not match declared timeframe {sd_tf_check!r}"
+        return {
+            "status": "CONFLICT_UNRESOLVED", "confirmed": False,
+            "wick_penetration_confirmed": False, "wick_penetration_bar_id": None,
+            "rejection_close_back_confirmed": False, "rejection_bar_id": None,
+            "sweep_idx": None, "sweep_bar": None, "sweep_level": None,
+            "sweep_extreme": None, "sweep_ts_ms": None,
+            "shadow_delta": {"status": "CONFLICT_UNRESOLVED", "detail": detail},
+            "detail": detail,
+        }
+    saw_wick_only: tuple[Bar, Decimal] | None = None
+    saw_close_back: tuple[Bar, Decimal, dict] | None = None
+    for idx, b in enumerate(bars):
+        if b.close_ms < min_ts_ms:
+            continue
+        for lvl in levels:
+            if side == "SHORT":
+                swept = b.high > lvl
+                closed_back = (b.close < lvl) if require_close_back else True
+            else:
+                swept = b.low < lvl
+                closed_back = (b.close > lvl) if require_close_back else True
+            if not swept:
+                continue
+            if saw_wick_only is None:
+                saw_wick_only = (b, lvl)
+            if not closed_back:
+                continue
+            sd = evaluate_shadow_delta(b, side, sd_req)
+            if saw_close_back is None:
+                saw_close_back = (b, lvl, sd)
+            if sd["status"] == "CONFLICT_UNRESOLVED":
+                return {
+                    "status": "CONFLICT_UNRESOLVED",
+                    "confirmed": False,
+                    "wick_penetration_confirmed": True,
+                    "wick_penetration_bar_id": b.bar_id,
+                    "rejection_close_back_confirmed": bool(require_close_back),
+                    "rejection_bar_id": b.bar_id if require_close_back else None,
+                    "sweep_idx": idx,
+                    "sweep_bar": b,
+                    "sweep_level": lvl,
+                    "sweep_extreme": b.high if side == "SHORT" else b.low,
+                    "sweep_ts_ms": b.close_ms,
+                    "shadow_delta": sd,
+                    "detail": sd["detail"],
+                }
+            if sd["status"] in ("PASS", "NOT_APPLICABLE"):
+                return {
+                    "status": "PASS",
+                    "confirmed": True,
+                    "wick_penetration_confirmed": True,
+                    "wick_penetration_bar_id": b.bar_id,
+                    "rejection_close_back_confirmed": bool(require_close_back),
+                    "rejection_bar_id": b.bar_id if require_close_back else None,
+                    "sweep_idx": idx,
+                    "sweep_bar": b,
+                    "sweep_level": lvl,
+                    "sweep_extreme": b.high if side == "SHORT" else b.low,
+                    "sweep_ts_ms": b.close_ms,
+                    "shadow_delta": sd,
+                    "detail": f"{'BSL' if side == 'SHORT' else 'SSL'} swept @ {lvl} ({b.bar_id}), {sd['detail']}"
+                              + (f" [sd_tf={sd_tf_check}]" if sd_tf_check else ""),
+                }
+    if saw_close_back is not None:
+        sb, slvl, ssd = saw_close_back
+        return {
+            "status": "PENDING",
+            "confirmed": False,
+            "wick_penetration_confirmed": True,
+            "wick_penetration_bar_id": sb.bar_id,
+            "rejection_close_back_confirmed": bool(require_close_back),
+            "rejection_bar_id": sb.bar_id if require_close_back else None,
+            "sweep_idx": None,
+            "sweep_bar": None,
+            "sweep_level": slvl,
+            "sweep_extreme": sb.high if side == "SHORT" else sb.low,
+            "sweep_ts_ms": None,
+            "shadow_delta": ssd,
+            "detail": f"wick + close-back observed ({sb.bar_id}), Shadow Delta failed: {ssd.get('detail')}",
+        }
+    if saw_wick_only is not None:
+        wb, wlvl = saw_wick_only
+        return {
+            "status": "PENDING",
+            "confirmed": False,
+            "wick_penetration_confirmed": True,
+            "wick_penetration_bar_id": wb.bar_id,
+            "rejection_close_back_confirmed": False,
+            "rejection_bar_id": None,
+            "sweep_idx": None,
+            "sweep_bar": None,
+            "sweep_level": wlvl,
+            "sweep_extreme": wb.high if side == "SHORT" else wb.low,
+            "sweep_ts_ms": None,
+            "shadow_delta": {"status": "PENDING", "detail": "wick breached pool without close-back rejection"},
+            "detail": f"wick penetration only @ {wlvl} ({wb.bar_id}); awaiting close-back rejection",
+        }
+    return {
+        "status": "PENDING",
+        "confirmed": False,
+        "wick_penetration_confirmed": False,
+        "wick_penetration_bar_id": None,
+        "rejection_close_back_confirmed": False,
+        "rejection_bar_id": None,
+        "sweep_idx": None,
+        "sweep_bar": None,
+        "sweep_level": None,
+        "sweep_extreme": None,
+        "sweep_ts_ms": None,
+        "shadow_delta": {"status": "PENDING", "detail": "awaiting qualifying sweep + rejection candle"},
+        "detail": f"no qualifying {'BSL' if side == 'SHORT' else 'SSL'} sweep yet",
+    }
+
+
+BODY_REQUIRED_MODELS = (1, 6, 7, 8)  # User Decision 2: master-skill BODY FVG rule overrides contract WICK!
+_C03_MSS_POLICIES = {
+    "M1_OR_M5": ({"M1", "M5"}, "ANY_OF"),
+    "M1_AND_M5": ({"M1", "M5"}, "ALL_OF"),
+    "M1_ONLY": ({"M1"}, "ANY_OF"),
+    "M5_ONLY": ({"M5"}, "ANY_OF"),

@@ -1,0 +1,3 @@
+    out["consensus"] = [ev["consensus"]["confidenceAdjustedScore"], ev["consensus"]["conflictLevel"],
+                        ev["consensus"]["majorRisks"]]
+    return out

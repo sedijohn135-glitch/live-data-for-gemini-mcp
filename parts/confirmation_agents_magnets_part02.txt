@@ -1,0 +1,66 @@
+            continue
+        if (pol > 0) == (r > 0):
+            continue  # a support above the price (or a resistance below it) is not a magnet any more
+        kept.append(level)
+        item = {"price": g.px(level), "kind": kind, "tf": tf, "strength": strength, "r": round(abs(r), 2),
+                "side": "forward" if r > 0 else "return"}
+        (fwd if r > 0 else ret).append(item)
+    fwd.sort(key=lambda x: x["r"])
+    ret.sort(key=lambda x: x["r"])
+    obst = [x for x in fwd if target_r is None or target_r <= 0 or x["r"] <= target_r]
+    free = not any(x["strength"] >= FREE_STRENGTH for x in obst)
+    near_f = min((x["r"] for x in obst), default=None)
+    start = since(m1, t["visitStart"])
+    w = m1[start:] if len(m1[start:]) >= 8 else m1[-60:]
+    leg = _leg(g, w, cfg)
+    consumed = bool(leg and leg["consumed"])
+    held = bool(leg and leg["held"])
+    vol_ok = bool(leg and (leg["vol"] is None or leg["vol"] >= cfg.min_resumption_vol))
+    resumed = bool(leg and leg["resumed"] and vol_ok)
+    depth_pct = None if not leg else round(100 * leg["depth"])
+    if leg is None:
+        pull = "price is still at the extreme of the last push: no pull-back to consume yet"
+    elif not leg["consumed"]:
+        pull = (f"the pull-back gave back only {depth_pct}% of the push: the pull-back is not consumed yet "
+                f"(need {cfg.min_retest_pct:.0%})")
+    elif not leg["held"]:
+        pull = f"the pull-back gave back {depth_pct}% of the push and lost the zone: the setup is over"
+    elif not resumed:
+        pull = (f"the pull-back gave back {depth_pct}% of the push and held: waiting for the second leg (an M1 close "
+                f"beyond the high of the pull-back's last two candles"
+                + (f" on >= {cfg.min_resumption_vol:.1f}x volume" if not vol_ok else " on volume") + ")")
+    else:
+        pull = (f"the pull-back gave back {depth_pct}% of the push and held, then the M1 closed beyond it"
+                + (f" on {leg['vol']:.1f}x the average volume" if leg["vol"] is not None else ""))
+    out = dict(base, magnets=(fwd + ret)[:8], forward=fwd[:4], returnLevels=ret[:4], freePath=free,
+               nearestForwardR=near_f, consumed=consumed, held=held, resumed=resumed, retestDepthPct=depth_pct,
+               resumptionVol=None if not leg else leg["vol"], pullback=pull,
+               facts={"freePath": free, "forward": len(fwd), "return": len(ret), "resumed": resumed,
+                      "consumed": consumed, "held": held, "depthPct": depth_pct,
+                      "resumptionVol": None if not leg else leg["vol"],
+                      "nearestForwardR": near_f, "targetR": target_r,
+                      "levels": [{"kind": x["kind"], "tf": x["tf"], "r": x["r"], "side": x["side"]}
+                                 for x in (fwd + ret)[:8]]})
+    pro, con = [], []
+    lvl = lambda x: f"{fmt(x['price'], d)} ({x['kind']} {x['tf']}, {x['r']:.2f}R)"  # noqa: E731
+    if free:
+        pro.append("the way to TP1 is free: no M5+ magnet in it")
+    elif obst:
+        con.append(f"{len(obst)} magnet(s) before TP1: " + "; ".join(lvl(x) for x in obst[:3]))
+    if ret:
+        pro.append("a normal pull-back returns to " + "; ".join(lvl(x) for x in ret[:2]))
+    if consumed:
+        pro.append(f"the pull-back took {depth_pct}% of the push")
+    if not held and leg is not None:
+        con.append("the pull-back went beyond the plan's SL or an M5 closed through the zone")
+    if resumed:
+        pro.append("the second leg closed beyond the pull-back"
+                   + (f" on {leg['vol']:.1f}x the average volume" if leg["vol"] is not None else ""))
+    ok = free or (consumed and held and resumed)
+    status = "PASS" if ok else "CAUTION"
+    summary = ("the way to the target is free" if free else
+               f"{len(obst)} magnet(s) before the target, nearest {near_f:.2f}R") + f"; {pull}"
+    return report(SPEC, status, 75 if free else 70 if ok else 55, 75 if m5 else 50,
+                  evidence_for=pro, evidence_against=con, needs_more_data=not m5,
+                  flags=[] if (free or ok) else ["MAGNETS_IN_THE_WAY"], summary=summary,
+                  recommendation="SUPPORT_ENTRY" if ok else "WAIT", **out)

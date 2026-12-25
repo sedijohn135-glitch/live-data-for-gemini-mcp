@@ -1,0 +1,150 @@
+"""Phase 9: Fair Value Gap detection, opposing FVG lifecycle, and Inversion FVG (IFVG) gate.
+
+- Respects explicit contract boundary mode: 'WICK' vs 'BODY' (conflict C07 — never guessed silently).
+- Tracks full lifecycle: FRESH, PARTIALLY_MITIGATED, FULLY_MITIGATED, INVERTED, FAILED_INVERSION, RECLAIMED.
+- Monitors M5 and M15 opposing FVGs created during the approach into the real zone (plus pre-existing ones).
+- Body-close inversion ONLY (wick penetration NEVER counts).
+- Marks gate NOT_APPLICABLE when no qualifying opposing FVG exists.
+- Keeps IFVG_CONFIRMATION separate from IFVG_RETEST_ENTRY.
+- Flags Type 4 CHoCH Trap when a break stays on the wrong side of an opposing FVG's 50% CE.
+"""
+from dataclasses import dataclass
+from decimal import Decimal
+
+from .decimal_utils import fmt_price, midpoint, to_decimal
+from .market_feed import Bar
+
+
+@dataclass
+class FVG:
+    fvg_id: str
+    tf: str
+    side: str          # "BULL" | "BEAR"
+    lower: Decimal
+    upper: Decimal
+    ce: Decimal        # 50% Consequent Encroachment
+    created_candle_id: str
+    created_at_ms: int
+    status: str = "FRESH"  # FRESH | PARTIALLY_MITIGATED | FULLY_MITIGATED | INVERTED | FAILED_INVERSION | RECLAIMED
+    opposing_to_setup: bool = False
+    approach_created: bool = False
+    boundary_mode: str = "WICK"
+    inversion_candle_id: str | None = None
+    inversion_close: Decimal | None = None
+    inversion_ts_ms: int | None = None
+    reclaim_ts_ms: int | None = None
+
+    def to_dict(self, digits: int = 2) -> dict:
+        return {
+            "fvg_id": self.fvg_id,
+            "tf": self.tf,
+            "side": self.side,
+            "lower": fmt_price(self.lower, digits),
+            "upper": fmt_price(self.upper, digits),
+            "ce": fmt_price(self.ce, digits),
+            "created_candle_id": self.created_candle_id,
+            "created_at_ms": self.created_at_ms,
+            "status": self.status,
+            "opposing_to_setup": self.opposing_to_setup,
+            "approach_created": self.approach_created,
+            "boundary_mode": self.boundary_mode,
+            "inversion_candle_id": self.inversion_candle_id,
+            "inversion_close": fmt_price(self.inversion_close, digits) if self.inversion_close is not None else None,
+            "inversion_ts_ms": self.inversion_ts_ms,
+            "reclaim_ts_ms": self.reclaim_ts_ms,
+        }
+
+
+def detect_fvg_at(bars: list[Bar], k: int, boundary_mode: str, min_gap: Decimal = Decimal("0")) -> FVG | None:
+    """Detect a 3-candle FVG completed at finalized bar index k (c1=k-2, c2=k-1, c3=k)."""
+    if k < 2 or k >= len(bars):
+        return None
+    a, mid, c = bars[k - 2], bars[k - 1], bars[k]
+    if boundary_mode == "WICK":
+        a_hi, a_lo = a.high, a.low
+        c_hi, c_lo = c.high, c.low
+    elif boundary_mode == "BODY":
+        a_hi, a_lo = max(a.open, a.close), min(a.open, a.close)
+        c_hi, c_lo = max(c.open, c.close), min(c.open, c.close)
+    else:
+        raise ValueError(f"Unsupported FVG boundary_mode: {boundary_mode!r}")
+
+    if a_hi < c_lo and (c_lo - a_hi) >= min_gap and (c_lo - a_hi) > 0:
+        lo, hi = a_hi, c_lo
+        return FVG(
+            fvg_id=f"{c.tf}:BULL:{mid.open_ms}:{boundary_mode}",
+            tf=c.tf, side="BULL", lower=lo, upper=hi, ce=midpoint(lo, hi),
+            created_candle_id=c.bar_id, created_at_ms=c.close_ms,
+            boundary_mode=boundary_mode,
+        )
+    if a_lo > c_hi and (a_lo - c_hi) >= min_gap and (a_lo - c_hi) > 0:
+        lo, hi = c_hi, a_lo
+        return FVG(
+            fvg_id=f"{c.tf}:BEAR:{mid.open_ms}:{boundary_mode}",
+            tf=c.tf, side="BEAR", lower=lo, upper=hi, ce=midpoint(lo, hi),
+            created_candle_id=c.bar_id, created_at_ms=c.close_ms,
+            boundary_mode=boundary_mode,
+        )
+    return None
+
+
+def update_fvg_lifecycle(fvg: FVG, bars_after: list[Bar]) -> FVG:
+    """Advance FVG lifecycle strictly on finalized bars after creation (no forming bars, no wick inversion)."""
+    is_bull = fvg.side == "BULL"
+    for b in bars_after:
+        if b.close_ms <= fvg.created_at_ms:
+            continue
+        if fvg.status == "INVERTED":
+            # A close back strictly inside/beyond the original direction fails the inversion & reclaims
+            reclaimed = (b.close > fvg.upper) if is_bull else (b.close < fvg.lower)
+            if reclaimed:
+                fvg.status = "RECLAIMED"
+                fvg.reclaim_ts_ms = b.close_ms
+            elif (b.close > fvg.ce) if is_bull else (b.close < fvg.ce):
+                fvg.status = "FAILED_INVERSION"
+            continue
+
+        # Body-close inversion check FIRST (strictly body close beyond far boundary)
+        inverted = (b.close < fvg.lower) if is_bull else (b.close > fvg.upper)
+        if inverted:
+            fvg.status = "INVERTED"
+            fvg.inversion_candle_id = b.bar_id
+            fvg.inversion_close = b.close
+            fvg.inversion_ts_ms = b.close_ms
+            continue
+
+        if fvg.status in ("FAILED_INVERSION", "RECLAIMED"):
+            continue
+
+        # Mitigation check (wick or price entering the gap)
+        if is_bull:
+            if b.low <= fvg.lower:
+                fvg.status = "FULLY_MITIGATED"
+            elif b.low < fvg.upper and fvg.status == "FRESH":
+                fvg.status = "PARTIALLY_MITIGATED"
+        else:
+            if b.high >= fvg.upper:
+                fvg.status = "FULLY_MITIGATED"
+            elif b.high > fvg.lower and fvg.status == "FRESH":
+                fvg.status = "PARTIALLY_MITIGATED"
+    return fvg
+
+
+def load_existing_opposing_fvgs(contract_fvgs: list[dict], setup_side: str) -> list[FVG]:
+    """Load pre-existing opposing FVGs supplied by Gemini in pda_context.existing_opposing_fvgs."""
+    opp_side = "BULL" if setup_side.upper() == "SHORT" else "BEAR"
+    out: list[FVG] = []
+    for idx, item in enumerate(contract_fvgs):
+        lo, hi = to_decimal(item["lower"]), to_decimal(item["upper"])
+        side = str(item.get("side", opp_side)).upper()
+        tf = str(item.get("tf", "M15")).upper()
+        created_ms = int(item.get("created_at_ms", 0))
+        out.append(FVG(
+            fvg_id=str(item.get("fvg_id", f"{tf}:EXISTING:{idx}")),
+            tf=tf,
+            side=side,
+            lower=lo,
+            upper=hi,
+            ce=midpoint(lo, hi),
+            created_candle_id=str(item.get("created_candle_id", f"EXISTING:{idx}")),
+            created_at_ms=created_ms,

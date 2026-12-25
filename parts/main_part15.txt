@@ -1,0 +1,150 @@
+    return json.dumps(report, ensure_ascii=False)
+
+
+async def _run_watch_v6(
+    symbol: RAW_SYMBOL,
+    a_side: Annotated[V6_SIDE, Field(description="Legacy Scenario A side (optional when execution_json is provided)")] = "",
+    a_zone_low: Annotated[float, Field(ge=0, description="Legacy Scenario A zone (Zona Reale) low, Bid")] = 0.0,
+    a_zone_high: Annotated[float, Field(ge=0, description="Legacy Scenario A zone high, Bid")] = 0.0,
+    a_entry: Annotated[float, Field(ge=0, description="Legacy Scenario A projected entry")] = 0.0,
+    a_sl: Annotated[float, Field(ge=0, description="Legacy Scenario A SL, beyond the zone")] = 0.0,
+    a_tp1: Annotated[float, Field(ge=0, description="Legacy Scenario A TP1")] = 0.0,
+    a_tp2: Annotated[float, Field(ge=0, description="Legacy Scenario A TP2; 0 = none")] = 0.0,
+    a_tp3: Annotated[float, Field(ge=0, description="Legacy Scenario A TP3; 0 = none")] = 0.0,
+    a_invalidation: Annotated[float | None, Field(ge=0, description="Legacy Scenario A invalidation; explicitly pass 0 to use the SL. Omission is rejected.")] = None,
+    a_name: Annotated[str, Field(max_length=80, description="Legacy Scenario A display label (never parsed)")] = "",
+    b_side: Annotated[V6_SIDE, Field(description="Legacy Scenario B side; '' when none")] = "",
+    b_zone_low: Annotated[float, Field(ge=0)] = 0.0,
+    b_zone_high: Annotated[float, Field(ge=0)] = 0.0,
+    b_entry: Annotated[float, Field(ge=0)] = 0.0,
+    b_sl: Annotated[float, Field(ge=0)] = 0.0,
+    b_tp1: Annotated[float, Field(ge=0)] = 0.0,
+    b_tp2: Annotated[float, Field(ge=0)] = 0.0,
+    b_tp3: Annotated[float, Field(ge=0)] = 0.0,
+    b_invalidation: Annotated[float | None, Field(ge=0, description="Explicitly pass 0 to use Scenario B's SL. Omission is rejected.")] = None,
+    b_name: Annotated[str, Field(max_length=80)] = "",
+    a_not_before: Annotated[str, Field(max_length=40, description="Optional earliest valid entry time, ISO-8601 with NY UTC offset")]= "",
+    a_not_after: Annotated[str, Field(max_length=40, description="Optional latest valid entry time, ISO-8601 with NY UTC offset")]= "",
+    a_require_mss: Annotated[bool, Field(description="Legacy flag (use execution_json for v6.0 Zero Float)")]= False,
+    a_required_sweep: Annotated[float, Field(ge=0, description="Legacy flag (use execution_json for v6.0 Zero Float)")]= 0.0,
+    a_required_ifvg_level: Annotated[float, Field(ge=0, description="Legacy flag (use execution_json for v6.0 Zero Float)")]= 0.0,
+    b_not_before: Annotated[str, Field(max_length=40, description="Optional earliest valid entry time, ISO-8601 with NY UTC offset")]= "",
+    b_not_after: Annotated[str, Field(max_length=40, description="Optional latest valid entry time, ISO-8601 with NY UTC offset")]= "",
+    b_require_mss: Annotated[bool, Field(description="Legacy flag (use execution_json for v6.0 Zero Float)")]= False,
+    b_required_sweep: Annotated[float, Field(ge=0, description="Legacy flag (use execution_json for v6.0 Zero Float)")]= 0.0,
+    b_required_ifvg_level: Annotated[float, Field(ge=0, description="Legacy flag (use execution_json for v6.0 Zero Float)")]= 0.0,
+    execution_json: Annotated[str, Field(description="Structured MULTISNIPER07 v6.0 Zero Float Execution Contract JSON (call get_v6_contract_schema first). Required for executable REAL CONFIRMATION — ENTER NOW.")] = "",
+) -> str:
+    """MULTISNIPER07 v6.0 Zero Float Live Execution Engine registration (manual MT5 execution only; zero order code).
+
+    Pass `execution_json` conforming to `get_v6_contract_schema` for full Zero Float execution monitoring
+    (ILOS, Trap Cycle, 3/3 Collection, non-repainting MSS, Opposing FVG/IFVG, single real PDA, 22-model registry,
+    exact Decimal ASK/BID live RR, ADDITIONS 3 Rule 4 permanent invalidation).
+    Legacy payloads without `execution_json` are tracked as `legacy_v0` (non-executable) and NEVER emit
+    `HYR TANI` or `REAL CONFIRMATION — ENTER NOW` (fixed 0.5R and H4-only logic have been removed)."""
+    if execution_json.strip():
+        # Reject mixed legacy flat arguments + execution_json immediately (prevents silent disagreement!)
+        mixed = any([
+            bool(a_side), a_zone_low > 0, a_zone_high > 0, a_entry > 0, a_sl > 0, a_tp1 > 0,
+            bool(b_side), b_zone_low > 0, b_zone_high > 0, b_entry > 0, b_sl > 0, b_tp1 > 0,
+            a_require_mss, a_required_sweep > 0, a_required_ifvg_level > 0,
+            b_require_mss, b_required_sweep > 0, b_required_ifvg_level > 0,
+        ])
+        if mixed:
+            raise ValueError(
+                "Ambiguous watch_v6 call: do NOT mix legacy flat a_*/b_* arguments with execution_json. "
+                "Provide execution_json alone (contract_version='6.1')."
+            )
+    name = await resolve_symbol(symbol)
+    digits, bid, ask = await quote(name)
+    if not (bid and ask):
+        raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
+    now = now_ms()
+    if execution_json.strip():
+        # Task 22A: every failure in the structured branch returns a concise structured,
+        # actionable error (exact dotted field path(s) + actual message(s) + truthful
+        # registration status) instead of the MCP SDK's masked generic INVALID_REQUEST.
+        try:
+            db, engine = _get_zf()
+            spec = _zf_symbol_spec(name, digits)
+        except Exception as exc:
+            raise ToolError(_watch_v6_rejection_text(execution_json, exc, db=None, stage="runtime")) from exc
+        # Task 23: record whether this setup_id/version was ALREADY committed before this attempt,
+        # so a later failure can truthfully distinguish "this request created the row" from
+        # "the row already existed". Never fatal: an unreadable DB simply leaves it unknown.
+        existed_before: bool | None = None
+        try:
+            _pre = json.loads(execution_json)
+            _ident = _pre.get("identity") if isinstance(_pre, dict) else None
+            if isinstance(_ident, dict) and isinstance(_ident.get("setup_id"), str) \
+                    and isinstance(_ident.get("setup_version"), int):
+                try:
+                    existed_before = db.get_setup(_ident["setup_id"], _ident["setup_version"]) is not None
+                except Exception:
+                    existed_before = None
+        except Exception:
+            existed_before = None
+        try:
+            contract = engine.register_contract(execution_json, spec, now)
+        except Exception as exc:
+            # Task 23: log storage/unexpected failures WITH the traceback (that is what the
+            # production log is for); an ordinary contract rejection is a normal user-facing
+            # validation answer and is logged compactly without a traceback.
+            if _is_storage_failure(exc) or not isinstance(exc, ValueError):
+                log.exception("watch_v6 structured registration failed (storage_failure=%s)",
+                              _is_storage_failure(exc))
+            else:
+                log.info("watch_v6 structured registration rejected: %s", exc)
+            raise ToolError(_watch_v6_rejection_text(execution_json, exc, db=db,
+                                                      stage="contract_validation",
+                                                      existed_before=existed_before)) from exc
+        # Unified owns the single authoritative registration acknowledgement: exactly one
+        # "SETUP REGISTERED — WATCHING" message per setup_id + setup_version, enqueued through
+        # the existing outbox AFTER durable registration and AFTER the stored row is confirmed
+        # actively monitored (WATCHING, not invalidated). Informational only — it never
+        # authorizes entry, and repeated registrations / status reads / reevaluations never
+        # produce another one (deterministic outbox_id, INSERT OR IGNORE).
+        ack_note = ""
+        try:
+            if maybe_enqueue_registration_ack(db, contract, now, mode=engine.config.mode):
+                _zf_notify_dispatch()
+                ack_note = " Telegram registration acknowledgement queued: SETUP REGISTERED — WATCHING."
+        except Exception as e:
+            log.warning("zf_v6 registration acknowledgement enqueue failed for %s: %s",
+                        contract["identity"]["setup_id"], e)
+        try:
+            submitted = json.loads(execution_json)
+            submitted_levels = submitted.get("original_levels") if isinstance(submitted, dict) else {}
+            stored_levels = contract["original_levels"]
+            log.info(
+                "watch_v6 structured registration setup=%s version=%s invalidation_input=%s invalidation_stored=%s "
+                "timeframes=%s operator=%s",
+                contract["identity"]["setup_id"], contract["identity"]["setup_version"],
+                (submitted_levels or {}).get("invalidation_level"), stored_levels["invalidation_level"],
+                stored_levels["invalidation_timeframes"], stored_levels["invalidation_operator"],
+            )
+            try:
+                await _zf_warm_symbol_cache(name, bid, now)
+            except Exception as e:
+                log.warning("zf_v6 initial cache warm %s: %s", name, e)
+            ident = contract["identity"]
+            corr_id = f"{ident['setup_id']}:v{ident['setup_version']}"
+            # The persisted Unified contract's correlation id is recorded for the legacy
+            # notification-authority cutover (Task 21): Unified is the sole Telegram authority.
+            try:
+                box_ids = confirmation.ensure_state(state).get("unifiedCorrelationIds")
+                if isinstance(box_ids, list) and corr_id not in box_ids:
+                    box_ids.append(corr_id)
+            except Exception as e:
+                log.warning("zf_v6 correlation id persist failed for %s: %s", corr_id, e)
+            shadow_note = ""
+            # UNIFIED_SHADOW: ALSO register a 1:1 correlated legacy confirmation record using the
+            # contract's EXACT unmodified original levels (zero fabricated rules!) so the existing
+            # production confirmation keeps its evaluation, Supervisor processing and persisted
+            # shadow comparison - while Unified v6.1 is the sole user-facing Telegram authority for
+            # correlated contracts (legacy Telegram output for them is suppressed).
+            if engine.config.operating_mode == "UNIFIED_SHADOW":
+                c_cfg = confirmation.settings()
+                if c_cfg.enabled:
+                    box = confirmation.ensure_state(state)
+                    raw_corr = zf_legacy_raw_from_contract(contract, digits)

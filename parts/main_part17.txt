@@ -1,0 +1,150 @@
+    tool(_run_v6_contract_schema, annotations=READ, on=_server, name="get_v6_contract_schema")
+    tool(_run_confirmation_status, annotations=READ, on=_server, name="get_confirmation_status")
+
+
+LEVELS = list[Annotated[float, Field(gt=0)]]
+
+
+async def v13_step(now):
+    await v13.step(state, now, quote, history, telegram, save, confirmation.muted(telegram, "v13"))
+
+
+async def _run_watch_v13(
+    symbol: RAW_SYMBOL,
+    side: Annotated[Literal["LONG", "SHORT"], Field(description="DIRECTION: LONG or SHORT")],
+    kurthi_extreme: Annotated[float, Field(gt=0, description="The kurthi (trap) wick extreme, predicted or fired")],
+    entry_zone_low: Annotated[float, Field(gt=0, description="ENTRY ZONE low, Bid")],
+    entry_zone_high: Annotated[float, Field(gt=0, description="ENTRY ZONE high, Bid")],
+    sl: Annotated[float, Field(gt=0, description="STOP LOSS, beyond the zone and the kurthi extreme")],
+    tp1: Annotated[float, Field(gt=0, description="TARGET 1")],
+    tp2: Annotated[float, Field(ge=0, description="TARGET 2; 0 = none")],
+    tp3: Annotated[float, Field(ge=0, description="TARGET 3; 0 = none")],
+    invalidation: Annotated[float, Field(gt=0, description=(
+        "The level of '⛔ INVALIDATION: M5 close above / below [level]', at or beyond the zone's far edge"))],
+    bsl_levels: Annotated[LEVELS, Field(max_length=20, description=(
+        "Every unswept BSL of the BSL/SSL CHECK (24 h H1/M15 highs, PDH, session highs, EQH, kurthi wick); [] = none"))],
+    ssl_levels: Annotated[LEVELS, Field(max_length=20, description=(
+        "Every unswept SSL of the BSL/SSL CHECK (24 h H1/M15 lows, PDL, session lows, EQL, kurthi wick); [] = none"))],
+) -> str:
+    """Only for the V13 Zero Float Sniper skill, after a Zero Float setup (V13 is Zero Float only: a Turtle Soup
+    Deferred or momentum setup goes to watch_v6). Exact levels from the analysis, Bid prices; the server
+    never changes them and never places orders. Telegram: the registration with the BSL/SSL pre-check (unswept BSL
+    above a SHORT's entry, SSL below a LONG's: where a Stage 2 sweep goes); ZONA U PREK -> HYR TANI at the FIRST touch
+    of the zone's near edge (a wick is enough, no close is awaited; the entry is that edge, where a LIMIT fills); then
+    STAGE 2 SWEEP when a wick goes beyond the zone short of the SL, INVALIDATION when an M5 candle closes beyond the
+    invalidation (close the trade), TP1-TP3 / SL / BE. ANULUA when the zone is not touched within 3 h. Replaces the
+    symbol's V13 setups not entered yet."""
+    name = await resolve_symbol(symbol)
+    digits, bid, ask = await quote(name)
+    if not (bid and ask):
+        raise ValueError(f"No live quote for {name} yet (market closed?); try again in a minute")
+    now = now_ms()
+    out = v13.register(state, name, digits, bid, now, side, kurthi_extreme, entry_zone_low, entry_zone_high, sl,
+                       [tp1, tp2, tp3], invalidation, bsl_levels, ssl_levels)
+    out += confirmation.on_register_v13(state, name, old.ensure_state(state, "v13")["setups"][-1], now)
+    save()
+    return out + telegram_note()
+
+
+async def _run_clear_v13(symbol: RAW_SYMBOL) -> str:
+    """Only for V13: stop following the symbol's Zero Float setups, an open trade included."""
+    name = await resolve_symbol(symbol)
+    box = old.ensure_state(state, "v13")
+    gone = [x for x in box["setups"] if x["symbol"] == name]
+    box["setups"] = [x for x in box["setups"] if x["symbol"] != name]
+    note = confirmation.on_clear_v13(state, name, now_ms())
+    save()
+    return (f"{name}: {len(gone)} V13 setup(s) cleared." if gone else f"{name}: no V13 setups were watched.") + note
+
+
+async def _run_v13_status() -> str:
+    """Read-only: the V13 Zero Float setups the server follows now, with their status."""
+    out = "\n".join(v13.summary(x) for x in old.ensure_state(state, "v13")["setups"]) or "No V13 setups watched."
+    extra = confirmation.status_text(state)
+    return out + ("\n\n" + extra if extra else "")
+
+
+tool(_run_watch_v13, annotations=ALARM, on=raw, name="watch_v13")
+tool(_run_clear_v13, annotations=ALARM, on=raw, name="clear_v13")
+tool(_run_v13_status, annotations=READ, on=raw, name="get_v13_status")
+
+
+HISTORY = {}  # (symbol, tf) -> closed candles, oldest first: a call only fetches the candles closed since the last one
+ZERO_FLOAT = {}  # (symbol, lookback_days) -> (last closed M5 start, zero_float block): it changes once per M5 candle
+NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"  # ForexFactory's public weekly calendar export
+news_cache = {"at": 0, "events": None}
+
+
+async def history(symbol, tf, count, bid, now):
+    """The newest `count` candles of a cTrader timeframe (the forming one last, close = bid), from the cache plus
+    only the candles that closed since."""
+    period = PERIOD_MIN[tf] * 60_000
+    have = HISTORY.get((symbol, tf), [])
+    if len(have) >= count:
+        new = await ct.bars(symbol, tf, min(count, (now - have[-1][0]) // period + 2))
+        # no overlap with the cache (a gap) -> fetch it all again
+        have = [b for b in have if b[0] < new[0][0]] + new if new and new[0][0] <= have[-1][0] else await ct.bars(symbol, tf, count)
+    else:
+        have = await ct.bars(symbol, tf, count)
+    HISTORY[(symbol, tf)] = [b for b in have if b[0] + period <= now][-20_000:]
+    return live_close(have[-count:], PERIOD_MIN[tf], bid, now)
+
+
+def fetch_json(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (market-data-client)"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.loads(response.read())
+
+
+async def news(now):
+    """High-impact USD events from 60 min ago to 180 min ahead. The calendar is fetched at most once an hour
+    (every 5 minutes after a failure); NEWS_URL=off turns it off. Never an empty list when the source failed."""
+    url = env("NEWS_URL", NEWS_URL)
+    if url.lower() == "off":
+        return {"news_status": "unavailable", "reason": "NEWS_URL=off"}
+    if now - news_cache["at"] > (3_600_000 if news_cache["events"] is not None else 300_000):
+        news_cache["at"] = now
+        try:
+            items = await asyncio.to_thread(fetch_json, url)
+            news_cache["events"] = [(int(datetime.fromisoformat(x["date"]).timestamp() * 1000), x["title"], x["impact"])
+                                    for x in items if x.get("country") == "USD" and x.get("impact") == "High"]
+        except Exception as e:
+            log.warning("news calendar: %s", e)
+            news_cache["events"] = None
+    if news_cache["events"] is None:
+        return {"news_status": "unavailable", "reason": "the calendar could not be read: check the news elsewhere"}
+    return {"news_status": "ok", "source": urllib.parse.urlparse(url).hostname,
+            "events": [{"t": core.when(t), "title": title, "impact": impact} for t, title, impact in news_cache["events"]
+                       if now - 3_600_000 <= t <= now + 3 * 3_600_000]}
+
+
+async def sniper_json(name, lookback_days=20, range_atr_mult=3.0, order=None):
+    """The get_sniper_context JSON as a dict, for the hybrid mode's snapshot (the bot, now stopped)."""
+    digits, bid, ask = await quote(name)
+    now = now_ms()
+    m1 = await history(name, "M1", 2000, bid, now)
+    m5 = await history(name, "M5", lookback_days * 288 + 300, bid, now)
+    m15 = await history(name, "M15", max(500, lookback_days * 96 + 100), bid, now)
+    h1 = await history(name, "H1", 1500, bid, now)
+    if not (m1 and m5 and m15 and h1):
+        raise ValueError(f"No candles for {name} yet; try again in a minute")
+    last_m5 = next((b[0] for b in reversed(m5) if b[0] + 300_000 <= now), None)
+    cached = ZERO_FLOAT.get((name, lookback_days))
+    out = core.context(m1, m5, m15, h1, bid, ask, now, digits=digits, lookback_days=lookback_days,
+                       range_mult=range_atr_mult, symbol=name, order=order, news=await news(now),
+                       zf=cached[1] if cached and cached[0] == last_m5 else None)
+    ZERO_FLOAT[(name, lookback_days)] = (last_m5, out["zero_float"])
+    return out
+
+
+HYBRID_LOG = DATA / "hybrid.jsonl"
+
+
+async def hybrid_news(now):
+    """news() with each event's ms, for the hybrid pre-filter."""
+    out = await news(now)
+    if out.get("news_status") != "ok":
+        return out
+    return {**out, "events": [{"ms": t, "title": title} for t, title, _ in news_cache["events"]]}
+
+

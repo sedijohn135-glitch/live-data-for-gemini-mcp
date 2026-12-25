@@ -1,0 +1,150 @@
+                        break
+            if fvg_found is None:
+                continue
+        return {
+            "status": "PASS",
+            "confirmed": True,
+            "evidence": ev,
+            "displacement_ts_ms": bars[idx].close_ms,
+            "fvg_created": fvg_found.to_dict() if fvg_found else None,
+            "contract_fvg_boundary_mode": contract_fvg_mode,
+            "effective_fvg_boundary_mode": fvg_mode,
+            "contract_wick_override_blocked": wick_override_blocked,
+            "detail": f"displacement confirmed on {bars[idx].bar_id}"
+                      + (f" with {fvg_found.fvg_id} (mode={fvg_mode})" if fvg_found else "")
+                      + ("; contract WICK override blocked per master-skill BODY rule" if wick_override_blocked else ""),
+        }
+    return {
+        "status": "PENDING", "confirmed": False, "evidence": None,
+        "displacement_ts_ms": None, "fvg_created": None,
+        "detail": f"no qualifying {w_min}-{w_max} candle post-sweep displacement"
+                  + (" leaving FVG" if require_fvg else ""),
+    }
+
+
+def evaluate_collection(
+    contract: dict,
+    bars_by_tf: dict[str, list[Bar]],
+    *,
+    htf_aligned: bool,
+    lure_bar_ids: set[str] | None = None,
+    type4_trap_active: bool = False,
+) -> dict:
+    """Evaluate the 3/3 ordered Collection Gate + Grade A/B/C/D classification."""
+    col = contract["collection_requirements"]
+    ident = contract["identity"]
+    lv = contract["original_levels"]
+    resolutions = contract.get("conflict_resolutions")
+    side = ident["side"]
+    lures = lure_bar_ids or set()
+    digits = int(contract.get("symbol_spec", {}).get("digits", 2))
+
+    # --- Step 1: SWEEP + REJECTION / SHADOW DELTA ---
+    sweep_tf = col["sweep_timeframe"]
+    sweep_bars = bars_by_tf.get(sweep_tf) or []
+    sweep_levels = [to_decimal(x) for x in col["required_sweep_levels"]]
+    sweep_res = _check_sweep(
+        sweep_bars, side, sweep_levels, ident["created_at_ms"],
+        col["shadow_delta_requirement"], col["rejection_definition"], sweep_tf,
+    )
+
+    # Track max favorable sweep extreme across bars after sweep confirmation for SL checks
+    sweep_extreme = sweep_res["sweep_extreme"]
+    if sweep_res["confirmed"] and sweep_res["sweep_ts_ms"] is not None:
+        for b in sweep_bars:
+            if b.close_ms >= sweep_res["sweep_ts_ms"]:
+                if side == "SHORT":
+                    sweep_extreme = max(sweep_extreme, b.high)
+                else:
+                    sweep_extreme = min(sweep_extreme, b.low)
+
+    # --- Step 2: DISPLACEMENT (1-3 candles after sweep leaving FVG) ---
+    disp_tf = col["displacement_timeframe"]
+    disp_bars = bars_by_tf.get(disp_tf) or []
+    if sweep_res["confirmed"]:
+        disp_res = _check_displacement(
+            disp_bars, side, sweep_res["sweep_ts_ms"],
+            col["displacement_definition"],
+            tuple(col["displacement_candle_window"]),
+            lures,
+            primary_model_id=contract.get("execution_model", {}).get("primary_entry_model"),
+        )
+    else:
+        disp_res = {
+            "status": "PENDING", "confirmed": False, "evidence": None,
+            "displacement_ts_ms": None, "fvg_created": None,
+            "detail": "waiting for Step 1 SWEEP before displacement",
+        }
+
+    # --- Step 3: POST-SWEEP STRUCTURE SHIFT (non-circular, C03/C06/C14 protected) ---
+    mss_op = col["mss_timeframe_operator"]
+    mss_tfs = list(col["mss_timeframes"])
+    mss_rule = col["mss_reference_rule"]
+    c03_res = resolve_conflict(resolutions, "C03_MSS_TIMEFRAME_OP")
+    mss_op, c03_error = _effective_mss_timeframe_policy(mss_tfs, mss_op, c03_res)
+    c06_error, pivot_k, explicit_lvl, explicit_id = _mss_reference_config(mss_rule)
+    c14_res = resolve_conflict(resolutions, "C14_MODULE_03_VS_05_ORDER")
+    c14_error = None if c14_res == "NON_CIRCULAR_SHIFT_COMPLETES_COLLECTION_THEN_VALIDATES_DELIVERY" else (
+        "C14_MODULE_03_VS_05_ORDER unresolved: explicit Sweep -> Displacement -> post-sweep Shift policy required"
+    )
+
+    shift_by_tf: dict[str, dict] = {}
+    if c03_error:
+        shift_status = "CONFLICT_UNRESOLVED"
+        shift_confirmed = False
+        shift_ts = None
+        winning_break = None
+        shift_detail = c03_error
+    elif c06_error:
+        shift_status = "CONFLICT_UNRESOLVED"
+        shift_confirmed = False
+        shift_ts = None
+        winning_break = None
+        shift_detail = c06_error
+    elif type4_trap_active:
+        shift_status = "FAIL"
+        shift_confirmed = False
+        shift_ts = None
+        winning_break = None
+        shift_detail = "Type 4 CHoCH Trap rejected as valid MSS"
+    elif not sweep_res["confirmed"]:
+        shift_status = "PENDING"
+        shift_confirmed = False
+        shift_ts = None
+        winning_break = None
+        shift_detail = "waiting for Step 1 SWEEP before evaluating post-sweep shift"
+    else:
+        z_lo = to_decimal(lv["real_zone_low"])
+        z_hi = to_decimal(lv["real_zone_high"])
+        raw_disp_def = col["displacement_definition"]
+        disp_def = raw_disp_def if _displacement_config_error(raw_disp_def) is None else None
+        req_disp = bool(col["structure_shift_definition"].get("require_displacement", True))
+
+        tf_hits = []
+        tf_passes = 0
+        for tf in mss_tfs:
+            tb = bars_by_tf.get(tf) or []
+            ref_lvl, ref_id = explicit_lvl, explicit_id
+            if ref_lvl is None and mss_rule.get("swing_mode") == "APPROACH_EXTREME_SWING":
+                ap = find_approach_swing(tb, side, z_lo, z_hi, k=pivot_k, since_ms=ident["created_at_ms"],
+                                         before_ms=sweep_res["sweep_ts_ms"])
+                if ap is not None:
+                    ref_lvl, ref_id = ap.level, ap.swing_id
+            st = detect_structure_events(
+                tb, k=pivot_k, setup_side=side,
+                collection_ts_ms=sweep_res["sweep_ts_ms"],
+                disp_def=disp_def,
+                explicit_reference_level=ref_lvl,
+                explicit_reference_id=ref_id,
+                require_displacement=req_disp,
+                lure_bar_ids=lures,
+            )
+            valid = st["valid_mss"]
+            if valid:
+                tf_passes += 1
+                chosen = valid[-1]
+                tf_hits.append(chosen)
+                shift_by_tf[tf] = {"passed": True, "break": chosen.to_dict(digits)}
+            else:
+                shift_by_tf[tf] = {"passed": False, "break": None}
+

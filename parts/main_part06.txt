@@ -1,0 +1,150 @@
+    if any(b[2] > head for b in bars[i + 1:]):
+        return "void"  # price took the head
+    sh = next((x for x in range(i - 1, 0, -1) if bars[x - 1][2] < bars[x][2] > bars[x + 1][2] and bars[x][2] < head),
+              None)
+    if sh is None:
+        return "void"
+    low1 = min(b[3] for b in bars[sh:i + 1])  # the low between the shoulder and the head
+    if not any(bars[x][0] + period <= now and bars[x][4] < low1 for x in range(i + 1, len(bars))):
+        return None  # no MSS yet
+    limit = max(bars[sh][1], bars[sh][4])  # the shoulder's body top
+    digits, bid, ask = await quote(symbol)
+    if not bid or f * (bid if sell else ask) >= limit:
+        return "void"  # already back at the shoulder
+    m5, m30 = await ct.bars(symbol, "M5", ORIGIN_BARS), await ct.bars(symbol, "M30", 200)
+    if not sell:
+        m5, m30 = ([(t, -o, -lo, -hi, -c, v) for t, o, hi, lo, c, v in rows] for rows in (m5, m30))
+    support = confluence([b for b in m5 if b[0] + p5 <= now], [b for b in m30 if b[0] + p30 <= now], limit)
+    near = sorted({low1, support} - {None}, reverse=True)
+    beyond = [f * x for x in q["plan_tps"] if f * x < near[-1]]
+    num = lambda x: round(f * x, digits)  # noqa: E731
+    tps, stop = [num(t) for t in [*near, *beyond]], num(head + ask - bid)
+    plan = journal_entry(q.get("journal")) or {}
+    journal_add("qm", symbol, q["side"], zone_tf=plan.get("zone_tf", ""), zone_type=plan.get("zone_type", ""),
+                conviction=plan.get("conviction", ""), sl=stop, tps=tps, limit=num(limit), spread=ask - bid,
+                status="pending", checked=(now // 60_000 + 1) * 60_000)
+    save()
+    await send_hyr(symbol, q["side"], num(limit), stop, tps, digits, limit=True,
+                   why=f"{tf}: QM — supi {num(bars[sh][2]):.{digits}f}, koka {q['head']:.{digits}f}, "
+                       f"MSS {'nën' if sell else 'mbi'} {num(low1):.{digits}f}")
+    return "armed"
+
+
+async def step_plans(now):
+    """Each waiting plan (or the QM watch after its entry) once; a finished plan leaves the watch list and its
+    outcome goes to the journal; an entry starts the watch for its Quasimodo."""
+    for symbol, s in list(state["setups"].items()):
+        try:
+            outcome = await (check_qm if s.get("stage") == "qm" else check_setup)(symbol, s, now)
+        except Exception as ex:
+            log.warning("plan %s failed: %s", symbol, ex)
+            continue
+        if outcome and state["setups"].get(symbol) is s:
+            del state["setups"][symbol]
+            if s.get("stage") != "qm" and (e := journal_entry(s.get("journal"))):
+                e["status"] = outcome
+                if outcome == "entered":  # the trade's own stop and targets, set at HYR TANI
+                    e.update(sl=s["sl"], tps=s["tps"])
+                    enter(e, s["entry"], s["spread"], s["entered"])
+            if outcome == "entered" and "head" in s:
+                state["setups"][symbol] = {"stage": "qm", "side": s["side"], "head": s["head"], "head_t": s["head_t"],
+                                           "plan_tps": s["plan_tps"], "journal": s.get("journal"), "created": now}
+            save()
+
+
+async def follow(e, now):
+    """A logged trade (or a NO TRADE's DOL check, or a pending QM limit) over the M1 candles closed since its last
+    look, with a Telegram message at each event: the limit filled (or cancelled after QM_LIMIT_HOURS), each TP (at
+    TP1 the stop moves to break-even), the stop, break-even. A candle that reaches both the stop and a TP counts
+    the stop: the report errs on the safe side."""
+    start, sell = e["checked"], e["side"] == "sell"
+    side, sym = e["side"].upper(), e["symbol"]
+    if now - start >= 60_000:
+        digits = (await quote(sym))[0] if e["kind"] != "no_trade" else 2
+        num = lambda x: f"{x:.{digits}f}"  # noqa: E731
+        for t, _, h, low, _, _ in await ct.bars(sym, "M1", min((now - start) // 60_000 + 2, 1500)):
+            if t < start or t + 60_000 > now:
+                continue
+            if e["kind"] == "no_trade":
+                if low <= e["dol"] if sell else h >= e["dol"]:
+                    e.update(dol_hit=t, status="done")
+                    break
+            elif e["status"] == "pending":  # a SELL LIMIT fills at the Bid, a BUY LIMIT at the Ask
+                if h >= e["limit"] if sell else low + e["spread"] <= e["limit"]:
+                    enter(e, e["limit"], e["spread"], t)
+                    await telegram(f"✅ {side} LIMIT u mbush — {sym} @ {num(e['limit'])}")
+                    break  # the QM leg often runs past its targets before the retest: only time cancels it
+            else:  # a SELL closes at the Ask (Bid + spread), a BUY at the Bid
+                stop = e["entry"] if e.get("be") else e["sl"]
+                if h + e["spread"] >= stop if sell else low <= stop:
+                    if e.get("be"):
+                        e.update(be_hit=t, status="closed")
+                        await telegram(f"⚖️ BE u prek — {side} {sym}\nTrade-i u mbyll te hyrja {num(e['entry'])}, pa humbje.")
+                    else:
+                        e.update(sl_hit=t, status="closed")
+                        await telegram(f"🛑 SL u prek — {side} {sym}\nSL: {num(e['sl'])}")
+                    break
+                for k, tp in enumerate(e["tps"]):
+                    if e["hits"][k] is None and (low + e["spread"] <= tp if sell else h >= tp):
+                        e["hits"][k] = t
+                        last = all(e["hits"])
+                        if k == 0 and not last:
+                            e["be"] = t
+                        await telegram(f"✅ TP{k + 1} u arrit — {side} {sym}\nÇmimi: {num(tp)}"
+                                       + (f"\nLëvize SL-në në BE: {num(e['entry'])}" if k == 0 and e.get("be") else "")
+                                       + ("\nTrade-i mbaroi." if last else ""))
+                if all(e["hits"]):
+                    e["status"] = "closed"
+                    break
+            e["checked"] = t + 60_000
+    if e["status"] == "pending" and now - e["created"] > QM_LIMIT_HOURS * 3_600_000:
+        e["status"] = "cancelled"
+        await telegram(f"❌ Anuloje {side} LIMIT {e['limit']} — {sym}\n(kaluan {QM_LIMIT_HOURS} orë pa u mbushur)")
+    if e["status"] in ("entered", "watching") and now - e.get("entered", e["created"]) > (
+            DAY if e["kind"] == "no_trade" else TRADE_DAYS * DAY):
+        e["status"] = "done" if e["kind"] == "no_trade" else "closed"
+
+
+def r_at(e, k):
+    """R of a logged trade had it closed at TP k+1: that TP's R if it came before the stop, -1 if the stop came
+    first, 0 if neither (break-even after TP1, still open, or timed out); None when the trade has no such TP."""
+    if k >= len(e["tps"]):
+        return None
+    hit, stop = e["hits"][k], e.get("sl_hit")
+    if hit is not None and (stop is None or hit < stop) and (e.get("be_hit") is None or hit < e["be_hit"]):
+        return abs(e["tps"][k] - e["entry"]) / abs(e["entry"] - e["sl"])
+    return -1.0 if stop is not None else 0.0
+
+
+def session_of(ms):
+    t = datetime.fromtimestamp(ms / 1000, NY)
+    h = t.hour + t.minute / 60
+    if t.weekday() == 5 or (t.weekday() == 6 and h < 17) or (t.weekday() == 4 and h >= 17):
+        return "Fundjavë"
+    return ("Asia" if h >= 20 else "London" if 2 <= h < 5 else "NY AM" if 7 <= h < 10 else "NY PM" if 13.5 <= h < 16
+            else "Jashtë kill zone")
+
+
+def week_report(entries, start, end):
+    """The Sunday-evening Telegram report: what ILOS planned, what entered, and what each choice earned."""
+    kinds = Counter(e["kind"] for e in entries)
+    trades = [e for e in entries if "entry" in e]
+    out = [f"📊 ILOS — java {at(start, TIRANA, '%d.%m')}–{at(end, TIRANA, '%d.%m')}",
+           f"Analiza: {len(entries) - kinds['qm']} · PLAN {kinds['plan']} · CONFIRMED {kinds['confirmed']} · "
+           f"NO TRADE {kinds['no_trade']}" + (f" · QM limit {kinds['qm']}" if kinds["qm"] else "")]
+    if kinds["plan"]:
+        st = Counter(e["status"] for e in entries if e["kind"] == "plan")
+        hyr = sum(1 for e in entries if e["kind"] == "plan" and "entry" in e)
+        out.append(f"PLAN-et: HYR {hyr} · SL para hyrjes {st['failed_sl']} · TP1 para zonës {st['missed_tp1']} · "
+                   f"vonë {st['late']} · skaduan {st['expired']} · zëvendësuar {st['replaced']}"
+                   + (f" · ende në pritje {st['waiting']}" if st["waiting"] else ""))
+    if not trades:
+        out.append("Asnjë hyrje këtë javë.")
+    else:
+        depth = max(len(e["tps"]) for e in trades)
+        out.append(f"Hyrjet ({len(trades)}): " + " · ".join(
+            f"TP{k + 1} {sum((r_at(e, k) or 0) > 0 for e in trades)}/{sum(len(e['tps']) > k for e in trades)}"
+            for k in range(depth)) + f" · SL para TP1 {sum(r_at(e, 0) < 0 for e in trades)}"
+            + f" · ende hapur {sum(e['status'] == 'entered' for e in trades)}")
+        out.append("R me dalje te " + " · ".join(
+            f"TP{k + 1}: {sum(r_at(e, k) for e in trades if r_at(e, k) is not None):+.1f}R" for k in range(depth)))

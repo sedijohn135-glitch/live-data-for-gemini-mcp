@@ -1,0 +1,150 @@
+"""Phase 3 / 5B.4 / 5B.7: Post-Signal Lifecycle Monitor Executing Real Confirmation Agents.
+
+ACTUALLY INVOKES the real original modules:
+- TradeHealthManagerAgent (confirmation/agents/manager.py::run)
+- First30MinAgent (confirmation/agents/first30.py::run)
+- StopHuntAgent (confirmation/agents/hunter.py::run)
+- AccountantAgent (confirmation/agents/accountant.py::day_key, month_key, pay)
+
+Explicitly separates delivery/lifecycle states (NEVER records SIGNAL_SENT before ACK!):
+  - CANDIDATE_ELIGIBLE
+  - OUTBOX_PENDING
+  - DISPATCH_REVALIDATING
+  - DISPATCH_ABORTED
+  - DISPATCH_ATTEMPTED
+  - DELIVERY_ACKNOWLEDGED
+  - DELIVERY_AMBIGUOUS
+  - SUPPRESSED_PAPER
+  - PAPER_SIMULATED_ENTRY
+  - USER_CONFIRMED_ENTRY
+  - ACTUAL_CONFIRMED_EXIT
+  - HYPOTHETICAL_OUTCOME
+  - ADVISORY_CANDIDATE (-SH / -RT; NEVER auto-authorizes real entry!)
+
+Separate Accountant ledgers:
+  - hypothetical (alerts/skipped/unconfirmed)
+  - paper_simulated (paper-mode signals)
+  - user_confirmed (real manual MT5 fills ONLY — feeds production risk-policy loss limits!)
+  - unknown_unconfirmed (sent alerts where user fill was never confirmed)
+"""
+import json
+from decimal import Decimal
+
+from confirmation.agents import accountant, first30, hunter, manager, supervisor
+from confirmation.contract import MIN, geo
+from confirmation.orchestrator import call
+from old import flip
+
+from .db import ZFDatabase
+from .decimal_utils import to_decimal
+from .market_feed import Bar
+
+
+def _bars_to_tuples(bars: list[Bar]) -> list[tuple]:
+    return [(b.open_ms, float(b.open), float(b.high), float(b.low), float(b.close), float(b.volume)) for b in bars]
+
+
+def _make_conf_setup(row: dict, digits: int = 2) -> dict:
+    side = str(row["side"]).upper()
+    direction = "BUY" if side in ("LONG", "BUY") else "SELL"
+    ref = float(row.get("actual_entry_price") or row.get("reference_alert_price") or 0.0)
+    sl = float(row.get("sl") or 0.0)
+    tps = [float(x) for x in (row.get("tp1"), row.get("tp2"), row.get("tp3")) if x is not None]
+    notes = json.loads(row.get("notes_json") or "{}")
+    zlo = float(notes.get("zone_low", min(ref, sl)))
+    zhi = float(notes.get("zone_high", max(ref, sl)))
+    return {
+        "setupId": f"{row['setup_id']}:v{row['setup_version']}",
+        "symbol": row["symbol"],
+        "direction": direction,
+        "digits": digits,
+        "timestamp": int(row["created_at_ms"]),
+        "source": "WATCH_V6_UNIFIED",
+        "zoneLow": zlo,
+        "zoneHigh": zhi,
+        "entry": ref,
+        "stopLoss": sl,
+        "takeProfits": tps or [ref],
+        "invalidation": float(notes.get("invalidation_level", sl)),
+        "timeframe": "M5",
+    }
+
+
+class PostSignalMonitor:
+    def __init__(self, db: ZFDatabase):
+        self.db = db
+        self.invocations: dict[str, int] = {
+            "manager": 0,
+            "first30": 0,
+            "hunter": 0,
+            "accountant": 0,
+            "supervisor": 0,
+        }
+        # Four strictly segregated Accountant ledgers (manual MT5 execution boundary!)
+        self.ledgers: dict[str, dict] = {
+            "hypothetical": {"score": accountant.new_score(), "daily": {}, "monthly": {}, "ledger": {}},
+            "paper_simulated": {"score": accountant.new_score(), "daily": {}, "monthly": {}, "ledger": {}},
+            "user_confirmed": {"score": accountant.new_score(), "daily": {}, "monthly": {}, "ledger": {}},
+            "unknown_unconfirmed": {"score": accountant.new_score(), "daily": {}, "monthly": {}, "ledger": {}},
+        }
+
+    def record_lifecycle_event(
+        self,
+        *,
+        setup_id: str,
+        setup_version: int,
+        symbol: str,
+        side: str,
+        status: str,
+        reference_alert_price: str | None,
+        sl: str | None,
+        tp1: str | None,
+        tp2: str | None,
+        tp3: str | None,
+        now_ms: int,
+        zone_low: str | None = None,
+        zone_high: str | None = None,
+        invalidation_level: str | None = None,
+        note: str = "",
+        is_real_trade: bool = False,
+    ) -> dict:
+        """Record an explicit delivery/lifecycle state.
+        NEVER writes DELIVERY_ACKNOWLEDGED/SIGNAL_SENT until actual transport ACK!
+        NEVER writes USER_CONFIRMED_ENTRY on alert send!
+        """
+        rid = f"PS:{setup_id}:v{setup_version}"
+        existing = self.db.get_post_signal(rid)
+        if existing and existing["status"] in ("USER_CONFIRMED_ENTRY", "ACTUAL_CONFIRMED_EXIT") and not is_real_trade:
+            return existing  # never downgrade real manual fill state
+        notes = json.loads(existing["notes_json"]) if existing else {}
+        notes.update({
+            "is_real_trade": is_real_trade,
+            "label": note or status,
+            "zone_low": zone_low or notes.get("zone_low"),
+            "zone_high": zone_high or notes.get("zone_high"),
+            "invalidation_level": invalidation_level or notes.get("invalidation_level"),
+        })
+        row = {
+            "record_id": rid,
+            "setup_id": setup_id,
+            "setup_version": setup_version,
+            "parent_setup_id": None,
+            "symbol": symbol.upper(),
+            "side": side.upper(),
+            "status": status,
+            "reference_alert_price": reference_alert_price,
+            "actual_entry_price": existing["actual_entry_price"] if existing else None,
+            "actual_entry_ts_ms": existing["actual_entry_ts_ms"] if existing else None,
+            "actual_exit_price": existing["actual_exit_price"] if existing else None,
+            "actual_exit_ts_ms": existing["actual_exit_ts_ms"] if existing else None,
+            "hypothetical_outcome": existing["hypothetical_outcome"] if existing else None,
+            "hypothetical_mae_r": existing["hypothetical_mae_r"] if existing else None,
+            "hypothetical_mfe_r": existing["hypothetical_mfe_r"] if existing else None,
+            "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+            "notes_json": json.dumps(notes),
+            "created_at_ms": existing["created_at_ms"] if existing else now_ms,
+            "updated_at_ms": now_ms,
+        }
+        self.db.upsert_post_signal(row)
+        return row
+

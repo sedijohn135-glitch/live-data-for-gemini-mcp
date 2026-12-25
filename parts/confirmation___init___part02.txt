@@ -1,0 +1,150 @@
+        for rec in recs:
+            s, d = rec["setup"], rec["setup"]["digits"]
+            tps = " · ".join(f"TP{i} {t:.{d}f}" for i, t in enumerate(s["takeProfits"], 1))
+            slot = rec["id"].rsplit(":", 1)[1] if ":" in rec["id"] else "V13"
+            lines.append(f"{slot} {s['direction']} · zona {s['zoneLow']:.{d}f}–"
+                         f"{s['zoneHigh']:.{d}f} · SL {s['stopLoss']:.{d}f} · {tps} · Setup ID: {rec['id']}")
+            rec["announced"] = True
+        lines += [note] if note else []
+        lines += [f"Ndiqen deri: {stamp(st['timestamp'] + cfg.max_age_min * MIN, day=True)}", "",
+                  ("Mesazhi tjetër vjen kur çmimi prek një zonë. ENTER NOW vjen vetëm kur agjentët e konfirmojnë; "
+                   "hyrja është manuale në MT5 (bot-i nuk hap trade).")]
+        box["outbox"].append([now, "\n".join(lines)])
+        JOURNAL.write("announced", setupIds=[r["id"] for r in recs])
+    del box["outbox"][:-state.OUTBOX]
+    return bool(groups)
+
+
+def on_register(root, symbol, watch, now):
+    """After watch_v6: the symbol's v6 scenarios replace its earlier v6 ones in the confirmation, and Telegram hears
+    that the agents follow the new ones. -> text for the AI."""
+    cfg = settings()
+    box = ensure_state(root)
+    old_records = [r for r in box["records"].values() if r["setup"]["pair"] == symbol and not is_v13(r)
+                   and (r["state"] not in state.TERMINAL or
+                        (r.get("follow") and r["follow"].get("mode") != "trade"))]
+    _drop_pending_for(box, old_records)
+    replaced = sum(_cancel(box, rec, "replaced by a new Master V6 analysis", now, notify=False)
+                   for rec in old_records if rec["state"] not in state.TERMINAL)
+    unfollow(box, symbol, v13=False)
+    if not cfg.enabled:
+        return ("\nMulti-agent confirmation is OFF; no confirmation alerts will be generated. "
+                "Enable CONFIRMATION_SYSTEM_ENABLED=true in Railway Variables, set CONFIRMATION_MODE=live, "
+                "and redeploy. The analysis tool must then call watch_v6 again to register scenarios.")
+    lines = [f"\nMulti-agent confirmation ({cfg.mode}): {len(ALL)} agents confirm each scenario on live data; "
+             "Telegram says ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places "
+             "no order)."
+             + (" v6's own Telegram messages are off while it runs live." if cfg.mode == "live" else "")]
+    for sc in watch["scenarios"]:
+        raw = from_v6(symbol, watch, sc)
+        if raw.get("legacyContract") and not getattr(cfg, "allow_legacy_v6", False):
+            lines.append(
+                f"- {sc['slot']} {sc['side']}: LEGACY_V0 NON-EXECUTABLE (missing structured execution_json contract; "
+                "cannot emit REAL CONFIRMATION — ENTER NOW)"
+            )
+            continue
+        rec, rep = register(box, raw, now, cfg)
+        lines.append(f"- {sc['slot']} {sc['side']}: " + (f"{rec['state']} (intake {rep['summary']})" if rec
+                                                         else f"REJECTED by the intake agent: {rep['summary']}"))
+    if announce(box, now, cfg, f"Zëvendëson analizën e mëparshme të {symbol}." if replaced else ""):
+        lines.append("Telegram: the agents' follow notice is queued.")
+    return "\n".join(lines)
+
+
+def on_register_v13(root, symbol, st, now):
+    """After watch_v13: the symbol's V13 setup replaces its earlier V13 ones in the confirmation (leaving v6 alone),
+    marks st as factory-tracked, and mutes V13's own registration message while live. -> text for the AI."""
+    cfg = settings()
+    box = ensure_state(root)
+    old_records = [r for r in box["records"].values() if r["setup"]["pair"] == symbol and is_v13(r)
+                   and (r["state"] not in state.TERMINAL or
+                        (r.get("follow") and r["follow"].get("mode") != "trade"))]
+    _drop_pending_for(box, old_records)
+    replaced = sum(_cancel(box, rec, "replaced by a new V13 analysis", now, notify=False)
+                   for rec in old_records if rec["state"] not in state.TERMINAL)
+    unfollow(box, symbol, v13=True)
+    if not cfg.enabled:
+        return ("\nMulti-agent confirmation is OFF; no confirmation alerts will be generated. "
+                "Enable CONFIRMATION_SYSTEM_ENABLED=true in Railway Variables, set CONFIRMATION_MODE=live, "
+                "and redeploy. The analysis tool must then call watch_v13 again to register setups.")
+    rec, rep = register(box, from_v13(symbol, st), now, cfg)
+    st["factory"] = True
+    if cfg.mode == "live":
+        outbox = (root.get("v13") or {}).get("outbox") or []
+        head = f"V13 · {st['symbol']} {st['side']} · Zero Float u regjistrua"
+        for i in range(len(outbox) - 1, -1, -1):
+            if outbox[i][0] == st.get("created") and head in outbox[i][1]:
+                _, text = outbox.pop(i)
+                log.info("v13 message kept off Telegram (multi-agent confirmation is live): %s", text.splitlines()[0])
+                JOURNAL.write("v13_muted", text=text)
+                break
+    lines = [f"\nMulti-agent confirmation ({cfg.mode}): {len(ALL)} agents confirm the V13 setup on live data; "
+             "Telegram says ENTER NOW only when the Final Decision Agent confirms (manual MT5 entry: the bot places "
+             "no order)."
+             + (" V13's own Telegram messages for this setup are off while it runs live."
+                if cfg.mode == "live" else ""),
+             f"- V13 {st['side']}: " + (f"{rec['state']} (intake {rep['summary']})" if rec
+                                        else f"REJECTED by the intake agent: {rep['summary']}")]
+    if announce(box, now, cfg, f"Zëvendëson analizën e mëparshme V13 të {symbol}." if replaced else ""):
+        lines.append("Telegram: the agents' follow notice is queued.")
+    return "\n".join(lines)
+
+
+def on_clear(root, symbol, now):
+    """After clear_v6: only the symbol's v6 setups are cancelled (V13 stays untouched). -> text for the AI."""
+    if not settings().enabled:
+        return ""
+    box = ensure_state(root)
+    pending = [r for r in box["records"].values() if r["setup"]["pair"] == symbol and not is_v13(r)
+               and r["state"] not in state.TERMINAL]
+    _drop_pending_for(box, pending)
+    n = sum(_cancel(box, r, "cleared with clear_v6", now) for r in pending)
+    unfollow(box, symbol, v13=False)
+    return f" Multi-agent confirmation: {n} setup(s) cancelled." if n else ""
+
+
+def on_clear_v13(root, symbol, now):
+    """After clear_v13: only the symbol's V13 setups are cancelled (v6 stays untouched). -> text for the AI."""
+    if not settings().enabled:
+        return ""
+    box = ensure_state(root)
+    pending = [r for r in box["records"].values() if r["setup"]["pair"] == symbol and is_v13(r)
+               and r["state"] not in state.TERMINAL]
+    _drop_pending_for(box, pending)
+    n = sum(_cancel(box, r, "cleared with clear_v13", now) for r in pending)
+    unfollow(box, symbol, v13=True)
+    return f" Multi-agent confirmation: {n} V13 setup(s) cancelled." if n else ""
+
+
+def unfollow(box, symbol, v13=False):
+    """A new analysis (or clear) ends that source's stop-hunt / outcome watches; a trade is followed to its end."""
+    for r in box["records"].values():
+        if r["setup"]["pair"] == symbol and is_v13(r) == v13 and r.get("follow") and r["follow"]["mode"] != "trade":
+            r["follow"] = None
+
+
+def act(box, rec, actions, now, cfg):
+    """The follow-up's actions: a message to queue, or a new setup born from it (a stop hunt, a retest)."""
+    correlated = state.is_unified_correlated(box, rec)
+    for a in actions:
+        if a[0] == "send":
+            if correlated:
+                # Task 21: follow-up/after messages (trade health, stop hunt, outcome, retest)
+                # for a Unified-correlated record stay internal - Unified owns every
+                # user-facing lifecycle notification. Evaluation/persistence is unchanged.
+                JOURNAL.write("follow_suppressed", setupId=rec["id"], text=a[1])
+                continue
+            box["outbox"].append([now, a[1]])
+            JOURNAL.write("follow", setupId=rec["id"], text=a[1])
+            continue
+        raw, text = a[1], a[2]
+        new, rep = register(box, raw, now, cfg)
+        if new:
+            new.update(announced=True, quietTouch=raw["source"] == "STOP_HUNT", origin=rec["id"])
+        elif text:
+            text += f"\n(Setup-i i ri u refuzua nga agjenti i hyrjes: {rep['summary']})"
+        if text and not correlated:
+            # The derived setup dict copies shadowCorrelationId, so the derived record itself
+            # is correlated too - Unified owns its notifications as well (Task 21).
+            box["outbox"].append([now, text])
+        JOURNAL.write("derived", setupId=raw["setupId"], origin=rec["id"], accepted=bool(new), text=text)

@@ -1,0 +1,7 @@
+                           "STOP_RUN": "stop run on both sides", "NONE": "no manipulation seen"}[kind]
+                  + (f"; {len(below)} untaken pool(s) before the SL" if below else ""),
+                  recommendation="AVOID" if trap or status == "FAIL" else "SUPPORT_ENTRY" if status == "PASS"
+                  else "WAIT" if con else "NO_OPINION",
+                  manipulation=kind, sweptLevel=swept_level,
+                  facts={"manipulation": kind, "sweptLevel": swept_level, "sweepTime": sweep_t,
+                         "newsNearSweep": near_news is not None})

@@ -1,0 +1,150 @@
+    "M5_OR_M15": ({"M5", "M15"}, "ANY_OF"),
+}
+
+
+def _effective_mss_timeframe_policy(timeframes: list[str], operator: str, resolution: str | None) -> tuple[str | None, str | None]:
+    """Apply an explicit C03 resolution and reject disagreement with the contract's timeframe fields."""
+    if not timeframes or len(set(timeframes)) != len(timeframes):
+        return None, "C03_MSS_TIMEFRAME_OP: mss_timeframes must be a non-empty unique list"
+    if resolution is None:
+        if operator == "UNRESOLVED":
+            return None, "C03_MSS_TIMEFRAME_OP unresolved: specify an operator or explicit conflict resolution"
+        if operator not in ("ANY_OF", "ALL_OF"):
+            return None, f"C03_MSS_TIMEFRAME_OP unsupported operator: {operator!r}"
+        return operator, None
+    policy = _C03_MSS_POLICIES.get(resolution)
+    if policy is None:
+        return None, f"C03_MSS_TIMEFRAME_OP unsupported resolution: {resolution}"
+    expected_tfs, expected_operator = policy
+    if len(timeframes) != len(expected_tfs) or set(timeframes) != expected_tfs:
+        return None, (
+            f"C03_MSS_TIMEFRAME_OP {resolution} requires mss_timeframes={sorted(expected_tfs)}, "
+            f"got {timeframes}"
+        )
+    if operator not in ("UNRESOLVED", expected_operator):
+        return None, f"C03_MSS_TIMEFRAME_OP {resolution} conflicts with mss_timeframe_operator={operator}"
+    return expected_operator, None
+
+
+def _mss_reference_config(mss_rule: dict) -> tuple[str | None, int, Decimal | None, str | None]:
+    """Resolve only reference modes actually implemented; never substitute the implicit pivot_k=2 default."""
+    if not isinstance(mss_rule, dict):
+        return "C06_MSS_SWING_DEFINITION: mss_reference_rule must be an object", 2, None, None
+    mode = mss_rule.get("swing_mode")
+    raw_k = mss_rule.get("pivot_k", 2)
+    if not isinstance(raw_k, int) or isinstance(raw_k, bool) or raw_k < 1:
+        return "C06_MSS_SWING_DEFINITION: pivot_k must be a positive explicit integer", 2, None, None
+    if mode == "EXPLICIT_LEVEL":
+        if mss_rule.get("explicit_level") is None:
+            return "C06_MSS_SWING_DEFINITION: EXPLICIT_LEVEL requires explicit_level", raw_k, None, None
+        try:
+            level = to_decimal(mss_rule["explicit_level"])
+        except ValueError as exc:
+            return f"C06_MSS_SWING_DEFINITION: invalid explicit_level: {exc}", raw_k, None, None
+        if level <= 0:
+            return "C06_MSS_SWING_DEFINITION: explicit_level must be > 0", raw_k, None, None
+        raw_id = mss_rule.get("explicit_swing_id", "EXPLICIT_CONTRACT_SWING")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return "C06_MSS_SWING_DEFINITION: explicit_swing_id must be a non-empty string", raw_k, None, None
+        return None, raw_k, level, raw_id.strip()
+    if mode == "APPROACH_EXTREME_SWING":
+        if "pivot_k" not in mss_rule:
+            return "C06_MSS_SWING_DEFINITION: APPROACH_EXTREME_SWING requires explicit pivot_k", 2, None, None
+        if mss_rule.get("explicit_level") is not None:
+            return "C06_MSS_SWING_DEFINITION: APPROACH_EXTREME_SWING cannot also set explicit_level", raw_k, None, None
+        return None, raw_k, None, None
+    return f"C06_MSS_SWING_DEFINITION: unsupported or missing swing_mode {mode!r}", raw_k, None, None
+
+
+def _displacement_config_error(disp_def: dict) -> str | None:
+    """C05 requires every quantitative displacement/FVG parameter to be explicitly supplied."""
+    if not isinstance(disp_def, dict):
+        return "C05_DISPLACEMENT_DEFINITION: displacement_definition must be an object"
+    required_keys = ("atr_period", "min_atr_multiple", "min_body_ratio", "require_fvg", "min_fvg_size")
+    missing = [key for key in required_keys if key not in disp_def or disp_def.get(key) is None]
+    if missing:
+        return "C05_DISPLACEMENT_DEFINITION: explicit parameters required: " + ", ".join(missing)
+    if not isinstance(disp_def["atr_period"], int) or isinstance(disp_def["atr_period"], bool) or disp_def["atr_period"] < 1:
+        return "C05_DISPLACEMENT_DEFINITION: atr_period must be a positive integer"
+    if not isinstance(disp_def["require_fvg"], bool):
+        return "C05_DISPLACEMENT_DEFINITION: require_fvg must be an explicit boolean"
+    try:
+        min_atr_multiple = to_decimal(disp_def["min_atr_multiple"])
+        min_body_ratio = to_decimal(disp_def["min_body_ratio"])
+        min_fvg = to_decimal(disp_def["min_fvg_size"])
+    except ValueError as exc:
+        return f"C05_DISPLACEMENT_DEFINITION: invalid numeric parameter: {exc}"
+    if min_atr_multiple <= 0 or not Decimal("0") <= min_body_ratio <= Decimal("1") or min_fvg < 0:
+        return "C05_DISPLACEMENT_DEFINITION: min_atr_multiple must be >0, min_body_ratio in 0..1, min_fvg_size >=0"
+    return None
+
+
+def _check_displacement(
+    bars: list[Bar],
+    side: str,
+    after_ms: int,
+    disp_def: dict,
+    window: tuple[int, int],
+    lure_bar_ids: set[str],
+    *,
+    primary_model_id: int | None = None,
+) -> dict:
+    """Step 2: 1-3 finalized candles after the sweep exhibiting displacement AND leaving an FVG.
+    User Decision 2: Models #1, #6, #7, #8 mandate BODY FVG boundaries; a contract 'WICK' config
+    MUST NOT silently override them!
+    """
+    config_error = _displacement_config_error(disp_def)
+    if config_error:
+        return {
+            "status": "CONFLICT_UNRESOLVED", "confirmed": False, "evidence": None,
+            "displacement_ts_ms": None, "fvg_created": None, "detail": config_error,
+        }
+    min_fvg = to_decimal(disp_def["min_fvg_size"])
+    require_fvg = disp_def["require_fvg"]
+    contract_fvg_mode = disp_def.get("fvg_boundary_mode")
+    fvg_mode = contract_fvg_mode
+    wick_override_blocked = False
+    if primary_model_id in BODY_REQUIRED_MODELS and require_fvg:
+        if contract_fvg_mode == "WICK":
+            wick_override_blocked = True
+        fvg_mode = "BODY"  # Master-skill BODY requirement strictly enforced!
+    if require_fvg and fvg_mode not in ("WICK", "BODY"):
+        return {
+            "status": "CONFLICT_UNRESOLVED",
+            "confirmed": False,
+            "evidence": None,
+            "displacement_ts_ms": None,
+            "fvg_created": None,
+            "detail": "C07_FVG_BOUNDARY_BODY_VS_WICK: displacement_definition.fvg_boundary_mode must be 'WICK' or 'BODY'",
+        }
+    want_dir = "BEARISH" if side == "SHORT" else "BULLISH"
+    want_fvg_side = "BEAR" if side == "SHORT" else "BULL"
+
+    # Find first candle closing strictly after the sweep candle
+    post_indices = [i for i, b in enumerate(bars) if b.close_ms > after_ms]
+    if not post_indices:
+        return {
+            "status": "PENDING", "confirmed": False, "evidence": None,
+            "displacement_ts_ms": None, "fvg_created": None,
+            "contract_fvg_boundary_mode": contract_fvg_mode,
+            "effective_fvg_boundary_mode": fvg_mode,
+            "contract_wick_override_blocked": wick_override_blocked,
+            "detail": "awaiting post-sweep candles for displacement",
+        }
+
+    w_min, w_max = window
+    for offset in range(w_min - 1, min(w_max, len(post_indices))):
+        idx = post_indices[offset]
+        if bars[idx].bar_id in lure_bar_ids:
+            continue
+        ev = check_displacement_candle(bars, idx, want_dir, disp_def)
+        if ev is None:
+            continue
+        fvg_found = None
+        if require_fvg:
+            # FVG completed on candle idx or idx+1 (3-candle pattern centered on displacement candle)
+            for fk in (idx, idx + 1):
+                if fk < len(bars):
+                    fg = detect_fvg_at(bars, fk, fvg_mode, min_fvg)
+                    if fg is not None and fg.side == want_fvg_side:
+                        fvg_found = fg

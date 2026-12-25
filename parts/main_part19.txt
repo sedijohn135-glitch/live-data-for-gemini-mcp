@@ -1,0 +1,150 @@
+            f"connected_at_ms={ct.connected_at_ms} | last_event_ms={ct.last_event_ms}",
+            f"Queue: {json.dumps(q.metrics(), ensure_ascii=False)}",
+        ]
+        for sym in SYMBOLS:
+            meta = ct.latest_tick_meta(sym)
+            spec = ct.symbol_spec(sym) or {}
+            verified = spec.get("tick_size_verified", False)
+            verification = (
+            f"tick_size_verified={verified} "
+            f"status={spec.get('tick_size_verification_status', 'UNKNOWN')} "
+            f"source={spec.get('tick_size_source', 'UNKNOWN')} "
+            f"reason={spec.get('tick_size_verification_reason', 'NOT_AVAILABLE')} "
+                f"raw_tick_size={spec.get('raw_tick_size')} "
+                f"digits={spec.get('digits')} "
+                f"pip_position={spec.get('pip_position')} "
+                f"pip_from_broker={spec.get('pip_position_from_broker')} "
+                f"samples={spec.get('tick_size_quote_samples', 0)} "
+                f"observed_gcd={spec.get('tick_size_observed_gcd')}"
+            )
+            if not meta:
+                lines.append(f"• {sym}: no tick received yet | {verification}")
+            else:
+                lines.append(
+                    f"• {sym}: bid={meta.get('bid')} ask={meta.get('ask')} "
+                    f"validity={meta.get('quote_validity')} "
+                    f"skew_ms={meta.get('quote_pair_skew_ms')} "
+                    f"broker_seq={meta.get('broker_sequence')} "
+                    f"local_seq={meta.get('local_ingress_sequence')} | {verification}"
+                )
+        return "\n".join(lines)
+
+    def _diag_shadow(symbol: str) -> str:
+        db, eng = _get_zf()
+        return zf_format_shadow_report(symbol, db, state, eng.config.operating_mode)
+
+    return {
+        "status": _diag_status,
+        "agents": _diag_agents,
+        "models": _diag_models,
+        "watch": _diag_watch,
+        "why": _diag_why,
+        "latency": _diag_latency,
+        "feed": _diag_feed,
+        "shadow": _diag_shadow,
+    }
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health(request):
+    confirm_health = confirmation.health(state)
+    cfg = confirmation.settings()
+    telegram_ready = bool(env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID"))
+    confirm_health.update(ctrader_connected=ct.ready.is_set(), telegram_configured=telegram_ready, allow_legacy_v6=cfg.allow_legacy_v6)
+    if not cfg.enabled:
+        confirm_health["next_step"] = "set CONFIRMATION_SYSTEM_ENABLED=true and CONFIRMATION_MODE=live, then redeploy"
+    elif not ct.ready.is_set():
+        confirm_health["next_step"] = "restore the cTrader connection; confirmations need live market data"
+    elif cfg.mode == "live" and not telegram_ready:
+        confirm_health["next_step"] = "configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, then redeploy"
+    elif not confirm_health["active"]:
+        confirm_health["next_step"] = "call watch_v6 or watch_v13 to register a setup"
+    else:
+        confirm_health["next_step"] = "evaluating registered setups"
+    zf_db, zf_engine, zf_err = _get_zf_safe()
+    if zf_err or zf_engine is None or zf_db is None:
+        cfg_fallback = _ZF_RUNTIME.get("config") or zf_load_config(DATA)
+        zf_health = {
+            "status": "UNIFIED_DB_DEGRADED",
+            "operating_mode": cfg_fallback.operating_mode,
+            "mode": "paper",
+            "live_enter_now_enabled": False,
+            "init_error": zf_err,
+            "live_readiness": {"ready": False, "blockers": [f"SQLite init/migration failed: {zf_err}"]},
+            "db_path_source": cfg_fallback.db_path_source,
+            "connected_at_ms": getattr(ct, "connected_at_ms", None),
+            "last_event_ms": getattr(ct, "last_event_ms", None),
+        }
+        return JSONResponse({
+            "status": "ok" if cfg_fallback.operating_mode in ("LEGACY_COMPATIBILITY", "UNIFIED_SHADOW") else "degraded",
+            "operating_mode": cfg_fallback.operating_mode,
+            "ctrader": "connected" if ct.ready.is_set() else "disconnected",
+            "trading": False,
+            "v6_watches": len(v6.ensure_state(state)["watches"]),
+            "v13_setups": len(old.ensure_state(state, "v13")["setups"]),
+            "confirmation": confirm_health,
+            "zf_v6": zf_health,
+        })
+    zf_sum = zf_engine.status_summary()
+    live_chk = zf_check_live_readiness(zf_engine.config, _zf_broker_specs())
+    return JSONResponse({
+        "status": "ok",
+        "operating_mode": zf_engine.config.operating_mode,
+        "ctrader": "connected" if ct.ready.is_set() else "disconnected",
+        "trading": False,
+        "v6_watches": len(v6.ensure_state(state)["watches"]),
+        "v13_setups": len(old.ensure_state(state, "v13")["setups"]),
+        "confirmation": confirm_health,
+        "zf_v6": {
+            "operating_mode": zf_engine.config.operating_mode,
+            "mode": zf_sum["mode"],
+            "policy_version": zf_sum["policy_version"],
+            "contract_version": zf_sum["contract_version"],
+            "live_enter_now_enabled": zf_sum["live_enter_now_enabled"],
+            "live_readiness": live_chk,
+            "db": zf_db.readiness_info(),
+            "db_path_source": zf_engine.config.db_path_source,
+            "db_schema_version": zf_sum["db_schema_version"],
+            "active_setups": sum(
+                1 for s in zf_sum["setups"] if s["engine_status"] in ("WATCHING", "CONFIRMED_AWAITING_ENTRY")
+            ),
+            "queue": _ZF_RUNTIME["queue"].metrics() if _ZF_RUNTIME.get("queue") else {},
+            "latency": _ZF_RUNTIME["latency"].summary() if _ZF_RUNTIME.get("latency") else {},
+            "connected_at_ms": getattr(ct, "connected_at_ms", None),
+            "last_event_ms": getattr(ct, "last_event_ms", None),
+        },
+    })
+
+
+TUNNEL = []  # the ngrok listener, kept referenced so the tunnel stays open
+
+
+async def tunnel(port):
+    """Hosts that give only http on IP:port (e.g. Wispbyte): an https address from ngrok when NGROK_AUTHTOKEN is set.
+    NGROK_DOMAIN = the free static domain of the ngrok account, so the connectors' address never changes; without
+    it ngrok picks a new address at every start, sent to Telegram (without the secret path)."""
+    token, domain = env("NGROK_AUTHTOKEN"), env("NGROK_DOMAIN")
+    if not token:
+        return
+    try:
+        import ngrok
+        listener = await ngrok.forward(port, authtoken=token, **({"domain": domain} if domain else {}))
+    except Exception as e:  # the server still runs on IP:port; only the https address is missing
+        log.warning("ngrok tunnel failed: %s", e)
+        await telegram(f"⚠️ IC Markets Live Data: tuneli https (ngrok) nuk u hap: {e}")
+        return
+    TUNNEL.append(listener)
+    log.info("ngrok tunnel: %s", listener.url())
+    if not domain:
+        await telegram(f"ℹ️ IC Markets Live Data: adresa https e re është {listener.url()} "
+                       "(shtoji /raw/ dhe MCP_SECRET te konektorët).")
+
+
+async def main():
+    required = ("MCP_SECRET", "CTRADER_CLIENT_ID", "CTRADER_CLIENT_SECRET", "CTRADER_ACCESS_TOKEN", "CTRADER_REFRESH_TOKEN")
+    if missing := [k for k in required if not env(k)]:
+        raise SystemExit("Missing environment variables: " + ", ".join(missing))
+    secret = env("MCP_SECRET")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,}", secret):
+        raise SystemExit("MCP_SECRET must be 20+ characters of letters, digits, - or _ (it is part of the URL)")
+    cid = env("CTRADER_CLIENT_ID")  # not a secret (it appears in OAuth links); the shape explains auth failures

@@ -1,0 +1,150 @@
+"""Task 23: READ-ONLY Unified v6.1 storage diagnostic and safe recovery helpers.
+
+WHY THIS EXISTS
+Railway reports the mounted volume at 99% of 500 MB while only ~12 Unified setups exist.
+Measured locally (docs/TASK23_STORAGE_REPORT.md) the cause was an unbounded, write-only
+`zf_agent_reports` producer. This module produces the MEASURED evidence from the real
+deployment instead of guessing, and provides explicitly-invoked, non-destructive recovery
+helpers.
+
+SAFETY CONTRACT
+- `storage_report()` is strictly READ-ONLY: only SELECT / PRAGMA / stat calls. It never writes,
+  never deletes, never checkpoints, never vacuums, never opens the database read-write
+  (it uses a read-only URI connection).
+- Nothing here runs automatically. Every mutating helper must be called explicitly by the
+  operator, and every one of them is dry-run by default.
+- No helper in this module can touch setup / contract / audit / dedup state:
+  `zf_setups`, `zf_events`, `zf_signals`, `zf_outbox`, `zf_shadow_comparisons`,
+  `zf_legacy_watches`, `zf_post_signal`, `zf_replay_runs` and `schema_migrations` are
+  explicitly protected. The only table any retention helper may prune is `zf_agent_reports`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+# Tables that hold setup / contract / audit / dedup state. NEVER pruned by this module.
+PROTECTED_TABLES = (
+    "zf_setups",
+    "zf_events",
+    "zf_signals",
+    "zf_outbox",
+    "zf_shadow_comparisons",
+    "zf_legacy_watches",
+    "zf_post_signal",
+    "zf_replay_runs",
+    "schema_migrations",
+)
+
+# The ONLY table retention may ever touch (write-only diagnostic snapshots, no readers).
+PRUNABLE_TABLES = ("zf_agent_reports",)
+
+
+def _ro_connect(db_path: str | Path) -> sqlite3.Connection:
+    """Open the database STRICTLY read-only (URI mode) - impossible to write by accident."""
+    uri = f"file:{Path(db_path).absolute()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=10, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _file_size(path: str | Path) -> int:
+    """File size in bytes; 0 when the file simply does not exist, -1 when it cannot be read."""
+    try:
+        return os.path.getsize(path)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return -1
+
+
+def _mb(n: int) -> float:
+    return round(n / 1024 / 1024, 3) if n is not None and n >= 0 else -1.0
+
+
+def list_large_files(directory: str | Path | None, limit: int = 25) -> list[dict[str, Any]]:
+    """Largest files under `directory` (typically the mounted volume), read-only."""
+    if directory is None:
+        return []
+    root = Path(directory)
+    if not root.exists():
+        return []
+    found: list[tuple[int, str]] = []
+    for p in root.rglob("*"):
+        try:
+            if p.is_file():
+                found.append((p.stat().st_size, str(p)))
+        except OSError:
+            continue
+    found.sort(reverse=True)
+    return [
+        {"path": path, "bytes": size, "mib": _mb(size)}
+        for size, path in found[:limit]
+    ]
+
+
+def volume_usage(directory: str | Path | None) -> dict[str, Any]:
+    """Free/total space of the filesystem holding `directory` (statvfs, read-only)."""
+    target = Path(directory) if directory else Path(".")
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    try:
+        st = os.statvfs(target)
+        total = st.f_frsize * st.f_blocks
+        free = st.f_frsize * st.f_bavail
+        used = total - st.f_frsize * st.f_bfree
+        return {
+            "path": str(target),
+            "total_bytes": total, "total_mib": _mb(total),
+            "used_bytes": used, "used_mib": _mb(used),
+            "free_bytes": free, "free_mib": _mb(free),
+            "used_percent": round(used / total * 100, 2) if total else None,
+        }
+    except OSError as exc:
+        return {"path": str(target), "error": f"{type(exc).__name__}: {exc}"}
+
+
+def storage_report(db_path: str | Path, *, data_dir: str | Path | None = None,
+                   top_objects: int = 15) -> dict[str, Any]:
+    """MEASURED, strictly read-only storage report for the Unified v6.1 database.
+
+    Safe to run against production at any time: it opens the file read-only and issues only
+    SELECT/PRAGMA statements. It never deletes, checkpoints or rewrites anything.
+    """
+    path = Path(db_path)
+    report: dict[str, Any] = {
+        "tool": "zf_v6.storage_report",
+        "generated_at_ms": int(time.time() * 1000),
+        "read_only": True,
+        "db_path": str(path.absolute()),
+        "exists": path.exists(),
+    }
+    for suffix, key in (("", "main"), ("-wal", "wal"), ("-shm", "shm"), ("-journal", "journal")):
+        report[f"{key}_bytes"] = _file_size(str(path) + suffix)
+        report[f"{key}_mib"] = _mb(report[f"{key}_bytes"])
+    report["sqlite_total_bytes"] = sum(
+        v for k, v in report.items() if k.endswith("_bytes") and isinstance(v, int) and v > 0
+    )
+    report["sqlite_total_mib"] = _mb(report["sqlite_total_bytes"])
+    report["volume"] = volume_usage(data_dir or path.parent)
+    report["largest_files"] = list_large_files(data_dir or path.parent)
+
+    if not path.exists():
+        report["error"] = "database file not found at the configured path"
+        return report
+
+    conn = _ro_connect(path)
+    try:
+        def one(sql: str, default=None):
+            try:
+                row = conn.execute(sql).fetchone()
+                return row[0] if row is not None else default
+            except sqlite3.Error:
+                return default
+
+        report["journal_mode"] = str(one("PRAGMA journal_mode", "unknown"))

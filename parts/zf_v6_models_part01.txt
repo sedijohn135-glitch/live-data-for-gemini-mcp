@@ -1,0 +1,150 @@
+"""Canonical Module 07.B Entry Model Registry (22 models from skill/master-v6/SKILL.md:906-932).
+
+Strict rules:
+- Canonical model numbering matches `skill/master-v6/SKILL.md` Module 07.B EXACTLY.
+- Exactly ONE primary_entry_model per setup (no blending).
+- Models 15 & 16 are general context/avoidance FILTERS, never standalone entry triggers.
+- Prioritized executable models with complete dedicated trigger + execution logic:
+    1  ICT 2022
+    4  Turtle Soup
+    5  Turtle Soup Deferred + Rejection
+    6  London Silver Bullet (03:00-04:00 NY)
+    7  AM Silver Bullet (10:00-11:00 NY)
+    8  PM Silver Bullet (14:00-15:00 NY)
+    9  OTE (0.618-0.790; preferred deep 0.705-0.790)
+    19 CISD (wired to structure.detect_cisd())
+    20 Breaker Block
+    22 PO3 (Accumulation -> Manipulation -> Distribution)
+- Unimplemented / under-specified models (2, 3, 10, 11, 12, 13, 14, 17, 18, 21) fail closed with explicit reason.
+- NEVER falls back to generic `authorized_execution_boundaries` to prove an unimplemented or missing trigger!
+"""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from .decimal_utils import fmt_price, midpoint, to_decimal
+from .market_feed import Bar, SessionState
+from .structure import confirmed_swings, detect_cisd
+
+_NY_TZ = ZoneInfo("America/New_York")
+BODY_REQUIRED_MODEL_IDS = (1, 6, 7, 8)  # User Decision 2: master-skill BODY FVG boundaries!
+_FX_SYMBOLS = {"EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDCAD", "USDCHF", "USDJPY", "EURGBP", "EURJPY", "GBPJPY"}
+
+
+def _ny_hm(ms: int) -> tuple[int, int]:
+    dt = datetime.fromtimestamp(ms / 1000, timezone.utc).astimezone(_NY_TZ)
+    return dt.hour, dt.minute
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    model_id: int
+    name: str
+    support_status: str              # "IMPLEMENTED" | "NEEDS_CLARIFICATION" | "FILTER_ONLY"
+    default_method: str
+    execution_timing: str            # "IMMEDIATE_ON_CONFIRMED_CLOSE" | "RETRACEMENT" | "FILTER"
+    required_context: tuple[str, ...]
+    chronological_events: tuple[str, ...]
+    confirmation_trigger: str
+    execution_anchor: str
+    price_calculation: str
+    invalidation_rule: str
+    expiration_rule: str
+    notes: str
+
+
+# Exact canonical 22-model inventory from skill/master-v6/SKILL.md §07.B (lines 906-932)
+ENTRY_MODEL_REGISTRY: dict[int, ModelSpec] = {
+    1: ModelSpec(
+        1, "ICT 2022", "IMPLEMENTED", "FVG_ENTRY", "RETRACEMENT",
+        ("active_kill_zone", "valid_pda", "htf_context"),
+        ("LIQUIDITY_SWEEP", "DISPLACEMENT_AND_BOS_OR_MSS", "POST_SWEEP_FVG_CREATED", "RETRACEMENT_INTO_FVG"),
+        "Closed-body BOS/MSS post-sweep creating a displacement FVG (boundary_mode explicit; SKILL #1 specifies BODY).",
+        "Post-sweep displacement FVG (edge or 50% CE per execution_method).",
+        "Target zone = FVG [lower, upper] (or CE ± ce_tolerance) intersected with authorized_execution_boundaries.",
+        "Explicit contract invalidation_level closed-body breach (M5/M15 per C04) or FVG invalidated/consumed.",
+        "Contract valid_until or kill-zone close / TP1 reached before fill.",
+        "NY KZ 07:00-09:00 or allowed contract KZ. SSL/BSL taken -> BOS/MSS -> FVG -> retracement entry inside FVG.",
+    ),
+    2: ModelSpec(
+        2, "Market Anchor Buy/Sell ATH", "NEEDS_CLARIFICATION", "MODEL_SPECIFIC_ENTRY", "RETRACEMENT",
+        ("ath_regime_verified", "ssl_swept", "inversion_fvg"),
+        ("ATH_CHECK", "SSL_SWEEP", "INVERSION_FVG_FORMED"),
+        "ATH-only model: SSL swept + Inv.FVG formed + body stays inside.",
+        "Inversion FVG edge/CE (ATH definition unquantified in SKILL.md).",
+        "Not executable until exact ATH lookback & body rule are approved.",
+        "Body close beyond Inversion FVG far edge or contract invalidation_level.",
+        "Contract valid_until.",
+        "Fail-closed: exact ATH lookback window and SELL-side symmetry not fully quantified in SKILL.md.",
+    ),
+    3: ModelSpec(
+        3, "ICT Price Action Model 2 Amplified", "NEEDS_CLARIFICATION", "OB_OPEN_ENTRY", "RETRACEMENT",
+        ("monthly_weekly_bullish", "untouched_discount_pda", "tue_wed_0600_et"),
+        ("HTF_BULLISH", "WEEKLY_REVERSAL_WINDOW", "DISCOUNT_PDA_TEST"),
+        "Monthly/Weekly bullish + untouched discount PDA, Tue-Wed 06:00 ET.",
+        "Untouched discount PDA (not quantified in SKILL.md).",
+        "Not executable until exact 06:00 ET trigger tolerance and SHORT symmetry are specified.",
+        "Contract invalidation_level.",
+        "Contract valid_until.",
+        "Fail-closed: Weekly/Monthly bias window and exact entry trigger candle rule unquantified.",
+    ),
+    4: ModelSpec(
+        4, "Turtle Soup", "IMPLEMENTED", "MARKET_ON_CONFIRMED_CLOSE", "IMMEDIATE_ON_CONFIRMED_CLOSE",
+        ("old_high_or_low_pool", "active_kill_zone"),
+        ("OLD_HL_BREACH", "CLOSE_BACK_INSIDE", "RAPID_DEPARTURE_DISPLACEMENT_AND_SHIFT"),
+        "Confirmed sweep breach beyond old H/L + close back inside + rapid departure (displacement + post-sweep shift).",
+        "Post-confirmation executable quote (BUY ASK / SELL BID) inside authorized_execution_boundaries.",
+        "Immediate execution on first eligible quote >= confirmation_ts_ms within authorized_execution_boundaries.",
+        "Contract invalidation_level breach or sweep extreme broken before dispatch.",
+        "Contract valid_until, max_chase_price, or TP1 reached before execution.",
+        "Immediate-entry model: MUST NOT wait for an arbitrary retracement after full confirmation.",
+    ),
+    5: ModelSpec(
+        5, "Turtle Soup Deferred + Rejection", "IMPLEMENTED", "FIRST_VALID_RETRACEMENT", "RETRACEMENT",
+        ("stop_hunt_completed", "valid_pda"),
+        ("STOP_HUNT_BREACH", "RETEST_INTO_PDA", "WICK_INSIDE_BODY_OUTSIDE_REJECTION"),
+        "Post-stop-hunt retest bar with wick penetrating PDA and closed body remaining outside PDA + shift.",
+        "PDA edge/retest zone after rejection close.",
+        "Target zone = [pda_low, pda_high] intersected with authorized_execution_boundaries; waits for post-rejection tick.",
+        "Body closes beyond far side of PDA/invalidation_level.",
+        "Contract valid_until or TP1 reached before retest.",
+        "Iron Rule #19: MUST wait for retest + wick-inside/body-outside rejection; never enter immediately on stop hunt.",
+    ),
+    6: ModelSpec(
+        6, "London Silver Bullet", "IMPLEMENTED", "FVG_ENTRY", "RETRACEMENT",
+        ("window_0300_0400_ny", "prior_bms_or_mss"),
+        ("PRIOR_BMS", "LONDON_SB_WINDOW_ACTIVE", "SB_FVG_CREATED_IN_WINDOW", "RETRACEMENT_INTO_FVG"),
+        "Active 03:00-04:00 NY Silver Bullet + prior BMS/MSS + FVG formed inside the 03:00-04:00 NY window.",
+        "Silver Bullet FVG formed inside 03:00-04:00 NY.",
+        "Target zone = window FVG [lower, upper] (or CE) intersected with authorized_execution_boundaries.",
+        "Contract invalidation_level or FVG closed-body failure.",
+        "Window ends at 04:00 NY or contract valid_until.",
+        "Iron Rule #9: Strictly 03:00-04:00 NY (DST automatic). Never 03:00-04:00 PM.",
+    ),
+    7: ModelSpec(
+        7, "AM Silver Bullet", "IMPLEMENTED", "FVG_ENTRY", "RETRACEMENT",
+        ("window_1000_1100_ny", "prior_bms_or_mss"),
+        ("PRIOR_BMS", "AM_SB_WINDOW_ACTIVE", "SB_FVG_CREATED_IN_WINDOW", "RETRACEMENT_INTO_FVG"),
+        "Active 10:00-11:00 NY Silver Bullet + prior BMS/MSS + FVG formed inside the 10:00-11:00 NY window.",
+        "Silver Bullet FVG formed inside 10:00-11:00 NY.",
+        "Target zone = window FVG [lower, upper] (or CE) intersected with authorized_execution_boundaries.",
+        "Contract invalidation_level or FVG closed-body failure.",
+        "Window ends at 11:00 NY or contract valid_until.",
+        "Iron Rule #9: Strictly 10:00-11:00 NY (DST automatic).",
+    ),
+    8: ModelSpec(
+        8, "PM Silver Bullet", "IMPLEMENTED", "FVG_ENTRY", "RETRACEMENT",
+        ("window_1400_1500_ny", "prior_bms_or_mss"),
+        ("PRIOR_BMS", "PM_SB_WINDOW_ACTIVE", "SB_FVG_CREATED_IN_WINDOW", "RETRACEMENT_INTO_FVG"),
+        "Active 14:00-15:00 NY Silver Bullet + prior BMS/MSS + FVG formed inside the 14:00-15:00 NY window.",
+        "Silver Bullet FVG formed inside 14:00-15:00 NY.",
+        "Target zone = window FVG [lower, upper] (or CE) intersected with authorized_execution_boundaries.",
+        "Contract invalidation_level or FVG closed-body failure.",
+        "Window ends at 15:00 NY or contract valid_until.",
+        "Iron Rule #9: Strictly 14:00-15:00 NY (DST automatic). 15:00-16:00 NY is NOT Silver Bullet.",
+    ),
+    9: ModelSpec(
+        9, "OTE", "IMPLEMENTED", "OTE_ENTRY", "RETRACEMENT",
+        ("post_bos_or_mss_impulse_leg", "validated_anchor_leg"),
+        ("SWEEP", "BOS_OR_MSS_IMPULSE_LEG", "RETRACEMENT_INTO_0618_0790"),

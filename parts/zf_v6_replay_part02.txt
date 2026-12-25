@@ -1,0 +1,83 @@
+    external_facts: dict | None = None,
+) -> dict:
+    """Deterministic tick-level replay with verified intrabar ordering."""
+    tmp_db = db or ZFDatabase(":memory:")
+    cfg = ZFConfig(mode="paper", live_enter_now_enabled=False, shadow_compare_legacy_05r=True)
+    engine = ZeroFloatEngine(tmp_db, cfg)
+
+    ordered = sorted(ticks, key=lambda t: (t.effective_ts_ms, t.sequence))
+    start_ms = ordered[0].effective_ts_ms if ordered else 0
+    contract = engine.register_contract(execution_json, spec, start_ms)
+    setup_id = contract["identity"]["setup_id"]
+    setup_ver = contract["identity"]["setup_version"]
+
+    first_valid_ts: int | None = None
+    signal_ts: int | None = None
+    exec_price: str | None = None
+    live_rr: str | None = None
+    final_status = "WATCHING"
+    created_ms = contract["identity"]["created_at_ms"]
+
+    for tick in ordered:
+        ts = tick.effective_ts_ms
+        if ts < created_ms:
+            continue
+        snap_bars = {tf: [b for b in bs if b.close_ms <= ts] for tf, bs in bars_by_tf.items()}
+        out = engine.evaluate_setup(
+            setup_id, setup_ver, tick=tick, raw_bars_by_tf=snap_bars,
+            connected=True, now_ms=ts, external_facts=external_facts,
+        )
+        final_status = out.engine_status
+        if out.signal_record is not None and signal_ts is None:
+            first_valid_ts = ts
+            signal_ts = ts
+            exec_price = out.signal_record["executable_price"]
+            live_rr = out.signal_record["live_rr"]
+
+    legacy_diff = _legacy_05r_first_trigger(contract, bars_by_tf.get("M1") or [])
+    metrics = {
+        "setup_id": setup_id,
+        "setup_version": setup_ver,
+        "source_type": "ticks",
+        "intrabar_ordering_verified": True,
+        "first_valid_ts_ms": first_valid_ts,
+        "signal_ts_ms": signal_ts,
+        "execution_price": exec_price,
+        "live_rr": live_rr,
+        "final_status": final_status,
+        "tick_count": len(ordered),
+        "legacy_05r_comparison": legacy_diff,
+    }
+    tmp_db.record_replay_run(
+        f"replay-{uuid.uuid4().hex[:12]}", setup_id, setup_ver, "ticks", True, metrics,
+        ordered[-1].effective_ts_ms if ordered else start_ms,
+    )
+    if db is None:
+        tmp_db.close()
+    return metrics
+
+
+def synthesize_bars_from_m1(m1_bars: list[Bar], target_tf: str) -> list[Bar]:
+    """Aggregate closed M1 Bid bars into higher TF bars using UTC alignment (zero look-ahead)."""
+    span = TF_MS[target_tf]
+    buckets: dict[int, list[Bar]] = {}
+    for b in m1_bars:
+        if not b.closed:
+            continue
+        op = (b.open_ms // span) * span
+        buckets.setdefault(op, []).append(b)
+    out: list[Bar] = []
+    for op in sorted(buckets):
+        grp = sorted(buckets[op], key=lambda x: x.open_ms)
+        out.append(Bar(
+            tf=target_tf,
+            open_ms=op,
+            close_ms=op + span,
+            open=grp[0].open,
+            high=max(x.high for x in grp),
+            low=min(x.low for x in grp),
+            close=grp[-1].close,
+            volume=sum((x.volume for x in grp), Decimal("0")),
+            closed=True,
+        ))
+    return out

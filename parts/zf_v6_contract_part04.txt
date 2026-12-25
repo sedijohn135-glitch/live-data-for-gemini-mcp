@@ -1,0 +1,150 @@
+    dyn_refine = _req_bool(em, "dynamic_entry_refinement_allowed", "execution_model")
+    auth_bounds = _req_dict(em, "authorized_execution_boundaries", "execution_model")
+    b_lo = validate_tick_price(_req(auth_bounds, "low", "execution_model.authorized_execution_boundaries"),
+                               spec, "execution_model.authorized_execution_boundaries.low")
+    b_hi = validate_tick_price(_req(auth_bounds, "high", "execution_model.authorized_execution_boundaries"),
+                               spec, "execution_model.authorized_execution_boundaries.high")
+    if b_lo > b_hi:
+        raise ValueError("execution_model.authorized_execution_boundaries: low must be <= high")
+    missed_cond = _req_dict(em, "missed_entry_condition", "execution_model")
+
+    # --- 8. FINAL GATES ---
+    fg = raw["final_gates"]
+    allowed_kzs = _req_list(fg, "allowed_kill_zones", "final_gates", allow_empty=False)
+    for kz in allowed_kzs:
+        if kz not in KILL_ZONE_ENUM:
+            raise ValueError(f"final_gates.allowed_kill_zones invalid: {kz!r}")
+    macro_cond = _req_condition(fg, "macro_conditions", "final_gates")
+    col_grade_req = _req_list(fg, "collection_grade_required", "final_gates", allow_empty=False)
+    if not all(g in ("A", "B") for g in col_grade_req):
+        raise ValueError("final_gates.collection_grade_required must contain only 'A' and/or 'B'")
+    conv_req = _req_list(fg, "conviction_required", "final_gates", allow_empty=False)
+    if not all(c in ("A", "B") for c in conv_req):
+        raise ValueError("final_gates.conviction_required must contain only 'A' and/or 'B'")
+    min_rr_raw = _req(fg, "minimum_rr", "final_gates")
+    if min_rr_raw is None:
+        min_rr = None
+    else:
+        # Never crash with decimal.InvalidOperation on a non-numeric string ("2:1", "2.0R", ...):
+        # every rejected field must report its exact dotted path as a ValueError (actionable!).
+        try:
+            min_rr = Decimal(str(min_rr_raw).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(
+                f"final_gates.minimum_rr: must be a plain positive decimal number or null "
+                f"(e.g. \"2.0\"), got {min_rr_raw!r} — ratio notation like \"2:1\" or \"2.0R\" is rejected"
+            ) from exc
+        if not min_rr.is_finite():
+            raise ValueError(f"final_gates.minimum_rr: must be a finite number, got {min_rr_raw!r}")
+    if min_rr is not None and min_rr <= 0:
+        raise ValueError("final_gates.minimum_rr must be > 0 or null")
+    min_rr_target = _req_enum(fg, "minimum_rr_target", ("TP1", "TP2", "TP3", "DOL", "UNRESOLVED"), "final_gates")
+    max_spread_val = validate_tick_price(_req(fg, "maximum_spread", "final_gates"),
+                                         spec, "final_gates.maximum_spread", require_positive=True)
+    reeval_cond = _req_condition(fg, "re_evaluation_conditions", "final_gates")
+    mandatory_gates = _req_condition(fg, "mandatory_gates", "final_gates")
+    forbidden_cond = _req_condition(fg, "forbidden_conditions", "final_gates")
+
+    # Store optional initial collection snapshot metadata (never used as live confirmation!)
+    init_col_grade = col.get("initial_collection_grade")
+    init_col_steps = col.get("initial_collection_steps")
+    # Optional C01 dual-target config (paper testing: TP1 >= 2.0 AND DOL >= 3.0)
+    dual_target_cfg = fg.get("dual_target_rr")
+    norm_dual = None
+    if dual_target_cfg is not None:
+        if not isinstance(dual_target_cfg, dict):
+            raise ValueError("final_gates.dual_target_rr must be an object or null")
+        try:
+            tp1_rr = Decimal(str(dual_target_cfg.get("tp1_min_rr", "2.0")).strip())
+            dol_rr = Decimal(str(dual_target_cfg.get("dol_min_rr", "3.0")).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(
+                "final_gates.dual_target_rr: tp1_min_rr and dol_min_rr must be plain decimal "
+                f"numbers (e.g. \"2.0\" / \"3.0\"), got {dual_target_cfg!r}"
+            ) from exc
+        if not tp1_rr.is_finite() or not dol_rr.is_finite() or tp1_rr <= 0 or dol_rr <= 0:
+            raise ValueError(
+                f"final_gates.dual_target_rr: tp1_min_rr and dol_min_rr must be finite and > 0, got {dual_target_cfg!r}"
+            )
+        norm_dual = {
+            "tp1_min_rr": str(tp1_rr),
+            "dol_min_rr": str(dol_rr),
+        }
+    # Optional list of secondary context/confluence models (display/audit only; NEVER executed as primary!)
+    confluence_models = em.get("confluence_models", [])
+    if not isinstance(confluence_models, list) or not all(
+        isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= 22 for x in confluence_models
+    ):
+        raise ValueError("execution_model.confluence_models must be a list of integers 1..22")
+    if prim_model in confluence_models:
+        confluence_models = [m for m in confluence_models if m != prim_model]
+    # Validate model_id exists in canonical registry
+    if prim_model not in ENTRY_MODEL_REGISTRY:
+        raise ValueError(f"execution_model.primary_entry_model {prim_model} not in canonical registry 1..22")
+    resolutions = raw.get("conflict_resolutions") or {}
+    if not isinstance(resolutions, dict):
+        raise ValueError("conflict_resolutions must be an object")
+    for cid, choice in resolutions.items():
+        if cid not in STRATEGY_CONFLICTS:
+            raise ValueError(f"conflict_resolutions: unknown conflict id {cid!r}")
+        if choice not in STRATEGY_CONFLICTS[cid].allowed_resolutions:
+            raise ValueError(
+                f"conflict_resolutions.{cid}: {choice!r} not in {STRATEGY_CONFLICTS[cid].allowed_resolutions}"
+            )
+
+    # Human-readable label is stored strictly as display metadata only, NEVER parsed
+    display_label = str(ident.get("display_label", ""))[:120]
+
+    return {
+        "symbol_spec": spec.to_dict(),
+        "identity": {
+            "setup_id": setup_id,
+            "setup_version": setup_version,
+            "strategy_version": strategy_version,
+            "contract_version": contract_version,
+            "symbol": symbol,
+            "side": side,
+            "scenario_priority": prio,
+            "created_at": ident["created_at"],
+            "created_at_ms": created_ms,
+            "valid_until": valid_until_raw,
+            "valid_until_ms": valid_until_ms,
+            "scenario_status": scenario_status,
+            "original_conviction": orig_conviction,
+            "failed_original_gates": failed_orig,
+            "display_label": display_label,
+        },
+        "original_levels": {
+            "real_zone_low": zl_s,
+            "real_zone_high": zh_s,
+            "projected_entry": pe_s,
+            "structural_sl": sl_s,
+            "tp1": tp1_s,
+            "tp2": tp2_s,
+            "tp3": tp3_s,
+            "invalidation_level": inv_s,
+            "invalidation_timeframes": inv_tfs,
+            "invalidation_operator": inv_op,
+            "sl_recalc_rule": lv.get("sl_recalc_rule"),
+            "sl_override_reason": lv.get("sl_override_reason"),
+        },
+        "ilos_context": {
+            "primary_liquidity_objective": {**prim_obj, "level": fmt_price(prim_level, spec.digits)},
+            "original_primary_objective": orig_prim_norm or {**prim_obj, "level": fmt_price(prim_level, spec.digits)},
+            "scenario_objective": scen_norm or {**dol_obj, "level": fmt_price(dol_lvl, spec.digits)},
+            "objective_collection_required": obj_col_norm,
+            "objective_transition_conditions": obj_transition_cond,
+            "secondary_liquidity_objective": sec_norm,
+            "current_dol": {**dol_obj, "level": fmt_price(dol_lvl, spec.digits)},
+            "objective_lock_status": lock_status,
+            "thesis_direction": thesis_dir,
+            "d1_bias": d1_bias,
+            "h4_bias": h4_bias,
+            "h1_bias": h1_bias,
+            "relevant_htf_conditions": rel_htf,
+            "thesis_invalidation_conditions": thesis_inv,
+        },
+        "trap_context": {
+            "trap_type": trap_type,
+            "trap_secondary_type": trap_sec,
+            "trap_location": {**trap_loc, "low": fmt_price(t_lo, spec.digits), "high": fmt_price(t_hi, spec.digits)},

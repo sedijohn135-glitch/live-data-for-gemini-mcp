@@ -1,0 +1,51 @@
+        "displacement_confirmed": {"value": collection_displacement_confirmed, "timestamp_ms": latest_liq_ts},
+        "structure_shift_confirmed": {"value": collection_shift_confirmed, "timestamp_ms": latest_liq_ts},
+        "type4_trap_active": {"value": type4_opposing_fvg_trap, "timestamp_ms": latest_liq_ts},
+        "type6_lure_present": {"value": bool(lure_bar_ids), "timestamp_ms": latest_liq_ts},
+        "trap_score": {"value": trap_score, "timestamp_ms": latest_liq_ts},
+    }
+    if extra_facts:
+        facts.update(extra_facts)
+
+    ast_res = evaluate_condition(tc["required_trap_completion"], facts)
+
+    # Phase determination: NEVER COMPLETE merely on zone touch!
+    if score_status == CONFLICT_UNRESOLVED:
+        phase = "ACTIVE" if (entered_trap_location or all_liq_met) else "ENGINEERING"
+        gate_status = CONFLICT_UNRESOLVED
+        reason = score_detail
+    elif score_status == FAIL:
+        phase = "ACTIVE" if entered_trap_location else "ENGINEERING"
+        gate_status = FAIL
+        reason = score_detail
+    elif type_proxy_status == FAIL:
+        phase = "ACTIVE"
+        gate_status = FAIL
+        reason = type_proxy_detail
+    elif all_liq_met and ast_res.is_pass() and type_proxy_status == PASS:
+        # Extra safeguard: trap cannot become COMPLETE if ONLY zone_touched happened without liquidity sweep
+        phase = "COMPLETE"
+        gate_status = PASS
+        reason = f"{trap_type} COMPLETE (observable liquidity events swept & completion condition passed)"
+    elif entered_trap_location or any(r["met"] for r in liq_results):
+        phase = "ACTIVE"
+        gate_status = PENDING if ast_res.status in (PASS, PENDING) else ast_res.status
+        reason = f"{trap_type} ACTIVE: awaiting full observable completion ({ast_res.detail})"
+    else:
+        phase = "ENGINEERING"
+        gate_status = PENDING
+        reason = f"{trap_type} ENGINEERING: waiting for trap liquidity interaction"
+
+    return {
+        "status": gate_status,
+        "phase": phase,
+        "trap_type": trap_type,
+        "reason": reason,
+        "trap_score": trap_score,
+        "trap_score_status": score_status,
+        "liquidity_events": liq_results,
+        "lure_bar_ids": sorted(lure_bar_ids),
+        "ast_result": ast_res.to_dict(),
+        "completion_ts_ms": latest_liq_ts if phase == "COMPLETE" else None,
+        "proxy_note": "Derived strictly from observable price/wick/close proxies; no hidden order claims.",
+    }
