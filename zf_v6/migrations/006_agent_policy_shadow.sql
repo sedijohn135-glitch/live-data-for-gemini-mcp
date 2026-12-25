@@ -1,9 +1,16 @@
 -- Migration 006: Agent Policy Consolidation shadow table (strictly isolated diagnostics).
+-- ADDITIVE ONLY: creates one new table + two indexes. No existing table, column or row is
+-- altered, dropped or rewritten (upgrades a v5 database in place; fresh databases get the same
+-- schema). This is why schema_version intentionally moves 5 -> 6 (see
+-- docs/AGENT_POLICY_CONSOLIDATION.md section "Migration 006 and schema_version 5 -> 6").
+--
 -- One row per candidate evaluation: legacy decision vs proposed consolidated decision,
 -- gate differences with reasons, hard blocks that would be lost (must stay empty),
--- unexplained differences (must stay empty), advisory-veto removals (documented separately).
+-- unexplained differences (must stay empty), advisory-veto removals (documented separately),
+-- and the HYPOTHETICAL counterfactual verdict (may be more permissive; emission is permanently
+-- disabled: CHECK (emission_allowed = 0) and CHECK (telegram_sends = 0)).
 -- Completely isolated from zf_outbox / zf_signals / zf_post_signal: the shadow policy NEVER
--- sends Telegram and never changes the champion's decision.
+-- sends Telegram and never changes the champion's decision or state.
 
 CREATE TABLE IF NOT EXISTS zf_agent_policy_shadow (
     shadow_id TEXT PRIMARY KEY,
@@ -27,6 +34,10 @@ CREATE TABLE IF NOT EXISTS zf_agent_policy_shadow (
     hard_blocks_lost_json TEXT NOT NULL DEFAULT '[]',
     unexplained_json TEXT NOT NULL DEFAULT '[]',
     advisory_veto_removals_json TEXT NOT NULL DEFAULT '[]',
+    counterfactual_decision TEXT,
+    counterfactual_would_relax INTEGER NOT NULL DEFAULT 0 CHECK (counterfactual_would_relax IN (0, 1)),
+    would_remove_vetoes_json TEXT NOT NULL DEFAULT '[]',
+    emission_allowed INTEGER NOT NULL DEFAULT 0 CHECK (emission_allowed = 0),
     feature_snapshot_json TEXT NOT NULL DEFAULT '{}',
     telegram_sends INTEGER NOT NULL DEFAULT 0 CHECK (telegram_sends = 0),
     created_at_ms INTEGER NOT NULL
