@@ -31,6 +31,10 @@ from .agent_policy import (
     evaluate_shadow,
     record_policy_shadow,
 )
+from .agent_policy_consolidated import (
+    CONSOLIDATED_VERSION,
+    REQUIRED_GATE_NAMES as CONSOLIDATED_REQUIRED_GATE_NAMES,
+)
 from .agent_policy_registry import CONSOLIDATED_VALUE, LEGACY_VALUE, SHADOW_VALUE
 from .conditions import CONFLICT_UNRESOLVED, FAIL, NOT_APPLICABLE, PASS, PENDING, UNKNOWN, UNSUPPORTED, evaluate_condition
 from .config import ZFConfig
@@ -210,6 +214,118 @@ def _compute_live_conviction(orig: str, col_grade: str, pda_rank: int, htf_align
     if col_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned:
         return "B"
     return "C"
+
+
+# ----------------------------------------------------------------------------------------
+# Consolidated policy cutover: the ONLY legacy WAIT gates that `consolidated` mode may replace.
+# ----------------------------------------------------------------------------------------
+# These are legacy agent-policy advisory/context gates (momentum, institution, magnets,
+# historian, consensus score) that the consolidated policy explicitly replaces: their role is
+# MEASURE_ONLY / DISABLED / advisory, with NO veto (CONSENSUS_CAN_VETO=False, weighted scoring
+# OFF). A legacy WAIT caused SOLELY by one of these gates may be re-authorized as ENTER NOW in
+# `consolidated` mode, but only after the consolidated evaluation itself says ENTER NOW with all
+# 28 required hard gates PASS and this module (the single final authority) re-runs its own
+# invariant + FinalInspector + dedup/outbox checks.
+#
+# NEVER replaceable (deliberately absent from this set):
+#   U01..U23  strategy / contract / data / feed / news / spread / trap / collection / ILOS /
+#             PDA / false-confirm / QC-supervisor / risk SL-RR / contract AST / model gates;
+#   U24       LTF context = contract-declared required model dependency (canonical G24);
+#   U28       HTF live context = HARD_CANONICAL (canonical G25);
+#   U31       daily loss cooldown (risk policy);
+#   U31B      LRLR filter (model #15);
+#   U31C      conviction / grade authorization (final invariant);
+#   U32       outbox dedup / freshness (final invariant);
+#   U33       FinalInspector (single final veto, re-run by this module only).
+UPGRADEABLE_POLICY_WAIT_GATES = frozenset({
+    "U25_MOMENTUM_CONTEXT",
+    "U26_INSTITUTION_FOOTPRINT",
+    "U27_MAGNETS_HYBRID_CONTEXT",
+    "U29_ADVISORY_HISTORIAN",
+    "U30_ADVISORY_CONSENSUS_SCORE",
+})
+
+
+def _consolidated_gates_all_pass(ce) -> bool:
+    """True only for a real consolidated evaluation with all 28 required hard gates PASS."""
+    if not isinstance(ce, dict) or ce.get("version") != CONSOLIDATED_VERSION:
+        return False
+    if len(CONSOLIDATED_REQUIRED_GATE_NAMES) != 28:
+        return False
+    if ce.get("decision") != "ENTER NOW" or ce.get("required_hard_gates_ok") is not True:
+        return False
+    gates_ce = ce.get("gates")
+    if not isinstance(gates_ce, dict) or tuple(gates_ce.keys()) != CONSOLIDATED_REQUIRED_GATE_NAMES:
+        return False
+    if list(ce.get("failed_required") or []) or list(ce.get("unknown_required") or []):
+        return False
+    if ce.get("required_gates_total") != 28 or ce.get("required_gates_passed") != 28:
+        return False
+    return all(isinstance(g, dict) and g.get("status") == PASS and g.get("required") is True
+               for g in gates_ce.values())
+
+
+def _consolidated_wait_promotion_reasons(
+    *,
+    legacy_decision: str,
+    legacy_eng_status: str,
+    gates: dict,
+    blocking: list,
+    shadow: dict,
+    setup_valid: bool,
+    confirmation_complete: bool,
+    execution_valid: bool,
+    is_duplicate: bool,
+    tick_present: bool,
+    final_invariants_valid: bool,
+) -> list:
+    """Return the reasons a legacy WAIT may NOT become ENTER NOW (empty list == allowed).
+
+    Fail-closed: any non-replaceable legacy failure, any missing consolidated required gate, any
+    invalid final invariant, duplicate or missing final authority input refuses the promotion.
+    """
+    reasons: list = []
+    if legacy_decision != "WAIT":
+        reasons.append(f"legacy_decision={legacy_decision}")
+    if legacy_eng_status != "CONFIRMED_AWAITING_ENTRY":
+        # Only a setup whose confirmation is complete (legacy WAIT held in AWAITING_ENTRY by a
+        # replaceable policy gate) may be promoted; a pure WATCHING/WATCH state never is.
+        reasons.append(f"legacy_engine_status={legacy_eng_status}")
+    if shadow.get("unexplained_differences"):
+        reasons.append("unexplained_differences")
+    if not _consolidated_gates_all_pass(shadow.get("consolidated_evaluation")):
+        reasons.append("consolidated_required_gates_not_all_pass")
+    if not setup_valid:
+        reasons.append("setup_valid=False")
+    if not confirmation_complete:
+        reasons.append("confirmation_complete=False")
+    if not execution_valid:
+        reasons.append("execution_valid=False")
+    if is_duplicate:
+        reasons.append("duplicate")
+    if not tick_present:
+        reasons.append("tick_missing")
+    if not final_invariants_valid:
+        reasons.append("final_invariants_invalid")
+    keys = [str(b).split("=", 1)[0] for b in blocking]
+    if not keys:
+        reasons.append("legacy_blocking_empty")
+    bad = sorted({k for k in keys if k not in UPGRADEABLE_POLICY_WAIT_GATES})
+    if bad:
+        reasons.append("non_replaceable_legacy_blocking=" + ",".join(bad))
+    for k in sorted(set(keys)):
+        if k in UPGRADEABLE_POLICY_WAIT_GATES:
+            g = gates.get(k)
+            if not isinstance(g, dict) or g.get("status") != FAIL:
+                reasons.append(f"replaceable_gate_not_fail={k}")
+    nonpass = sorted(
+        k for k, g in gates.items()
+        if isinstance(g, dict) and g.get("hard") and g.get("status") not in (PASS, NOT_APPLICABLE)
+        and k not in UPGRADEABLE_POLICY_WAIT_GATES
+    )
+    if nonpass:
+        reasons.append("non_replaceable_hard_gate_not_pass=" + ",".join(nonpass))
+    return reasons
 
 
 # ----------------------------------------------------------------------------------------
@@ -778,6 +894,7 @@ class UnifiedV6Pipeline:
         #                     champion (unexplained difference => WAIT, fail closed).
         policy_mode = getattr(self.config, "agent_policy", LEGACY_VALUE)
         policy_shadow = None
+        policy_promotion = None
         if policy_mode in (SHADOW_VALUE, CONSOLIDATED_VALUE):
             legacy_decision = decision
             legacy_eng_status = eng_status
@@ -786,22 +903,117 @@ class UnifiedV6Pipeline:
                     shared, agent_res, legacy_decision, legacy_engine_status=legacy_eng_status,
                     feature_snapshot=feature_snapshot,
                 )
-                if policy_mode == CONSOLIDATED_VALUE:
+                if policy_mode == SHADOW_VALUE:
+                    # shadow: consolidated only observes/records; champion decision/outbox unchanged.
+                    pass
+                elif policy_mode == CONSOLIDATED_VALUE:
+                    # consolidated: the REAL consolidated evaluation is an input to the decision.
+                    # This module stays the single final decision + emission authority.
                     guarded = consolidated_decision_or_fail_closed(legacy_decision, policy_shadow)
                     if guarded != legacy_decision:
                         decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
                         enter_now = False
+                    elif legacy_decision == "WAIT":
+                        # WAIT -> ENTER NOW only when the legacy WAIT is caused solely by legacy
+                        # agent-policy gates that the consolidated policy explicitly replaces AND
+                        # the consolidated verdict is a full 28/28 PASS. Strategy/data/risk/news/
+                        # spread/feed/invalidation/contract/freshness/final-invariant failures
+                        # are never replaceable (see UPGRADEABLE_POLICY_WAIT_GATES).
+                        final_invariants_valid = (
+                            not inv_res["invalidated"]
+                            and not expired
+                            and not ilos_res["needs_reanalysis"]
+                            and not pda_res["needs_reanalysis"]
+                            and not model_res.get("missed_entry")
+                            and bool(shared["feed_reliable"])
+                            and not hard_safety_issues
+                            and risk_res["status"] == PASS
+                            and model_res["status"] == PASS
+                            and not is_dup
+                            and not agent_res.get("supervisor_stuck")
+                        )
+                        blockers = _consolidated_wait_promotion_reasons(
+                            legacy_decision=legacy_decision,
+                            legacy_eng_status=legacy_eng_status,
+                            gates=gates,
+                            blocking=blocking,
+                            shadow=policy_shadow,
+                            setup_valid=bool(setup_valid),
+                            confirmation_complete=bool(confirmation_complete),
+                            execution_valid=bool(execution_valid),
+                            is_duplicate=bool(is_dup),
+                            tick_present=tick is not None,
+                            final_invariants_valid=bool(final_invariants_valid),
+                        )
+                        if not blockers:
+                            # Rebuild the ticket and re-run the single FinalInspector exactly as
+                            # the legacy ENTER NOW path does; only this module may authorize it.
+                            candidate_tg = format_unified_telegram_ticket(
+                                contract=contract, shared=shared, conviction=live_conviction,
+                                confirmation_ts_ms=eff_conf_ts, quote_ts_ms=shared["quote_ts_ms"],
+                            )
+                            insp = unified_inspector(
+                                contract=contract, shared=shared, agent_res=agent_res,
+                                decision="ENTER NOW", telegram_text=candidate_tg,
+                                confirmation_ts_ms=eff_conf_ts, quote_ts_ms=shared["quote_ts_ms"],
+                                is_duplicate=is_dup, config=self.config,
+                            )
+                            inspector_res = insp
+                            if insp["approved"]:
+                                overridden = [
+                                    b for b in blocking
+                                    if str(b).split("=", 1)[0] in UPGRADEABLE_POLICY_WAIT_GATES
+                                ]
+                                blocking[:] = [
+                                    b for b in blocking
+                                    if str(b).split("=", 1)[0] not in UPGRADEABLE_POLICY_WAIT_GATES
+                                ]
+                                gates["U33_FINAL_INSPECTOR"] = {
+                                    "status": PASS, "detail": "approved", "hard": True,
+                                }
+                                tg_text = candidate_tg
+                                first_eligible_ts = (state.get("first_eligible_event_ts_ms")
+                                                     or shared["quote_ts_ms"])
+                                decision, eng_status, zf_st = "ENTER NOW", "EXECUTABLE_ALERTED", PASS
+                                enter_now = True
+                                ce_promo = policy_shadow["consolidated_evaluation"]
+                                policy_promotion = {
+                                    "from": legacy_decision, "to": "ENTER NOW",
+                                    "overridden_blocking": overridden,
+                                    "consolidated_decision": ce_promo.get("decision"),
+                                    "required_gates_total": ce_promo.get("required_gates_total"),
+                                    "required_gates_passed": ce_promo.get("required_gates_passed"),
+                                    "inspector_approved": True,
+                                }
+                            else:
+                                gates["U33_FINAL_INSPECTOR"] = {
+                                    "status": FAIL, "detail": "; ".join(insp["defects"]), "hard": True,
+                                }
+                                blocking[:] = [
+                                    b for b in blocking
+                                    if str(b).split("=", 1)[0] != "U33_FINAL_INSPECTOR"
+                                ]
+                                blocking.append("U33_FINAL_INSPECTOR=FAIL: " + "; ".join(insp["defects"]))
+                                decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
+                                enter_now = False
                 if persist:
                     record_policy_shadow(
                         self.db, contract=contract, shared=shared, agent_res=agent_res,
                         decision=legacy_decision, engine_status=legacy_eng_status, now_ms=now_ms,
                         feature_snapshot=feature_snapshot, policy_mode=policy_mode,
+                        promotion=policy_promotion,
                     )
             except Exception:
                 # Diagnostics must never break evaluation. In `consolidated` mode an exception is
-                # fail-closed: the champion decision (never more permissive) is kept.
+                # fail-closed: never emit on an incomplete consolidated authorization.
+                if policy_mode == CONSOLIDATED_VALUE:
+                    decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
+                    enter_now = False
+                    policy_promotion = None
                 import logging as _logging
                 _logging.getLogger("prices").exception("agent policy shadow failed")
+            if policy_shadow is not None:
+                policy_shadow["consolidated_promotion"] = policy_promotion
 
         outbox_item: dict | None = None
         should_enqueue = False

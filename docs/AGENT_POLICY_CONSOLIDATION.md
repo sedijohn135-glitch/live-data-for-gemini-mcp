@@ -51,7 +51,7 @@ All consumers receive the exact same object; `_thaw()` is used only for JSON per
 |---|---|
 | `legacy` (**default**) | champion decision unchanged; NO shadow rows; zero new writes |
 | `shadow` | champion decides exactly as before; one row per evaluation is written to `zf_agent_policy_shadow` (migration 006) with legacy decision, proposed decision, gate differences + reason for every difference, classified legacy blocks, hard blocks that would be lost (must stay `[]`), unexplained differences (must stay `[]`), advisory-veto removals (documented separately). **Zero Telegram, zero extra outbox/signal writes** (`CHECK telegram_sends = 0`). |
-| `consolidated` | proposed verdict applies, but can only ever be equal or stricter than the champion: unexplained difference ⇒ `WAIT`, `enter_now=False`; never promotes WAIT → ENTER NOW |
+| `consolidated` | proposed verdict applies as a decision input and can be stricter than the champion: unexplained difference / any failed or unknown required gate (G01..G28) ⇒ `WAIT`, `enter_now=False`. A champion `WAIT` held in `CONFIRMED_AWAITING_ENTRY` SOLELY by a legacy agent-policy gate that the consolidated policy replaces (`UPGRADEABLE_POLICY_WAIT_GATES`: U25, U26, U27, U29, U30) may become `ENTER NOW` ONLY when the real consolidated evaluation is ENTER NOW with all 28/28 required gates PASS, final invariants are valid, there is no duplicate and no non-replaceable legacy failure — and only after `unified_authority` itself rebuilds the ticket, re-runs the single FinalInspector and enqueues one outbox row (`SUPPRESSED_PAPER` in paper). Strategy/data/risk/news/spread/feed/invalidation/contract/freshness/final-invariant failures are never replaceable; the evaluator never writes outbox/Telegram. |
 
 Unknown/empty flag values resolve to `legacy` (fail-safe: `resolve_policy_mode`).
 
@@ -59,9 +59,11 @@ Unknown/empty flag values resolve to `legacy` (fail-safe: `resolve_policy_mode`)
 
 `evaluate_shadow` returns TWO separate views:
 
-- `proposed_decision` — the **authorization view**. It can never be more permissive than the
-  champion decision; the cutover guard (`consolidated_decision_or_fail_closed`) can only keep or
-  tighten it.
+- `proposed_decision` — the **authorization view** of the shadow evaluator. It can never be more
+  permissive than the champion decision; the cutover guard (`consolidated_decision_or_fail_closed`)
+  can only keep or tighten it. The ONLY path by which a champion `WAIT` can become `ENTER NOW` is
+  the separate, explicitly bounded promotion hook in `unified_authority` described in §3 (legacy
+  WAIT caused solely by a replaceable policy gate + consolidated 28/28 PASS + re-inspection).
 - `counterfactual_decision` + `would_remove_vetoes` — a **hypothetical diagnostic** answering
   "what would the proposed policy decide if its advisory-veto removals were applied". It MAY be
   more permissive than the champion (e.g. `counterfactual_decision = "ENTER NOW"` while the
