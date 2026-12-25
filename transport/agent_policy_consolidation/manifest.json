@@ -1,0 +1,46 @@
+{
+  "transport_version": 1,
+  "base_head": "f087c2af21b2d687833e876e7e5cd24c76c5c630",
+  "source_branch": "policy/agent-consolidation",
+  "transport_branch": "transport/agent-policy-consolidation-v1",
+  "transport_dir": "transport/agent_policy_consolidation",
+  "encoding": "gzip(level=9) + base64",
+  "payloads": [
+    {
+      "destination": "zf_v6/unified_authority.py",
+      "original_bytes": 61083,
+      "original_sha256": "573d504b263a7c6976db198f79fb49b044d53f875cf1369671eeaa47ce85eafe",
+      "payload_chars": 22140,
+      "chunks": [
+        {
+          "path": "transport/agent_policy_consolidation/unified_authority.py.part001.txt",
+          "chars": 12000,
+          "sha256": "0c0f16bb122d502e59d22155c3e4e42a695718c219442c98e63ba510c81c8c89"
+        },
+        {
+          "path": "transport/agent_policy_consolidation/unified_authority.py.part002.txt",
+          "chars": 10140,
+          "sha256": "01e6c0f1e381000496fc4ddb5b3cd3dd959f93a9eaa375cdd9b6645386029a5f"
+        }
+      ]
+    },
+    {
+      "destination": "test_agent_policy_consolidation.py",
+      "original_bytes": 62265,
+      "original_sha256": "63a5f12d0ff4ea983d71b8473accf7bca4b8fb3fc1cbfb2e5c55963f17fa6483",
+      "payload_chars": 19400,
+      "chunks": [
+        {
+          "path": "transport/agent_policy_consolidation/test_agent_policy_consolidation.py.part001.txt",
+          "chars": 12000,
+          "sha256": "a935c5f3fd7d9f5a774daf8c1452746a5380ea9a1b8b108488604e71ab846588"
+        },
+        {
+          "path": "transport/agent_policy_consolidation/test_agent_policy_consolidation.py.part002.txt",
+          "chars": 7400,
+          "sha256": "0eaa0f59314ac98d99b1e96ab678732e8cd2cf31e5f55bb8536b3155d845d125"
+        }
+      ]
+    }
+  ]
+}
