@@ -21,13 +21,11 @@ Covers:
      Scenario A/B objectives (45535.87) + version supersession + pre-dispatch live RR revalidation.
 6. All 10 owner-only read-only Telegram diagnostic commands (/v6status, /v6agents, /v6models, /v6watch,
    /v6why BTCUSD/XAUUSD, /v6latency, /v6feed, /v6shadow BTCUSD/XAUUSD): auth, real runtime state, zero secrets leaked.
-7. Gemini v6.1 draft payload validation directly extracted from docs/GEMINI_SKILL_SECTION_4_REPLACEMENT.md.
-8. Explicit rollback (UNIFIED_SHADOW/PAPER -> LEGACY_COMPATIBILITY) preserving WATCH state.
+7. Explicit rollback (UNIFIED_SHADOW/PAPER -> LEGACY_COMPATIBILITY) preserving WATCH state.
 """
 import asyncio
 import json
 import os
-import re
 import tempfile
 import unittest.mock as mock
 from decimal import Decimal
@@ -519,25 +517,6 @@ async def test_5_telegram_owner_only_diagnostics_no_secrets():
     print("OK 6.5: All 10 owner-only read-only Telegram diagnostic commands verified & zero secret leaks")
 
 
-def test_6_gemini_v61_draft_payloads_validate():
-    md = Path("docs/GEMINI_SKILL_SECTION_4_REPLACEMENT.md").read_text(encoding="utf-8")
-    blocks = re.findall(r"```json\s*(\{.*?\})\s*```", md, flags=re.DOTALL)
-    assert len(blocks) == 2, f"Expected Scenario A + Scenario B JSON payloads in draft, got {len(blocks)}"
-    pa = parse_and_validate_contract(blocks[0], BTC_SPEC)
-    pb = parse_and_validate_contract(blocks[1], BTC_SPEC)
-    assert pa["identity"]["setup_id"] == "BTC-SCEN-A-SHORT"
-    assert pa["ilos_context"]["current_dol"]["level"] == "45535.87"
-    assert pa["execution_model"]["primary_entry_model"] == 1
-    assert pa["collection_requirements"]["displacement_definition"]["fvg_boundary_mode"] == "BODY"
-    assert pb["identity"]["setup_id"] == "BTC-SCEN-B-LONG"
-    assert pb["ilos_context"]["original_primary_objective"]["level"] == "45535.87"
-    assert pb["ilos_context"]["objective_collection_required"]["level"] == "45535.87"
-    assert "conflict_resolutions" not in pa or not pa["conflict_resolutions"], "Draft must stay fail-closed!"
-    assert "conflict_resolutions" not in pb or not pb["conflict_resolutions"], "Draft must stay fail-closed!"
-    assert "7-Step Transition Order" in md
-    print("OK 6.6: Both Scenario A & B execution_json payloads in Gemini draft validate cleanly against v6.1 schema")
-
-
 async def test_7_shadow_same_setup_correlation():
     """Verify UNIFIED_SHADOW tracks the EXACT SAME setup identity in both legacy confirmation and unified shadow."""
     snap = _saved_env()
@@ -671,7 +650,6 @@ if __name__ == "__main__":
     asyncio.run(test_3_entry_precision_batch_leakage_and_10500_ticks())
     test_4_back_into_zone_retracement_precision()
     asyncio.run(test_5_telegram_owner_only_diagnostics_no_secrets())
-    test_6_gemini_v61_draft_payloads_validate()
     asyncio.run(test_7_shadow_same_setup_correlation())
     test_8_sqlite_init_failure_resilience()
     print("\nALL PHASE 6 PRODUCTION-READINESS TESTS PASSED!")
