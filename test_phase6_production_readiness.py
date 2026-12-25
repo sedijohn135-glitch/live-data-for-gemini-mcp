@@ -161,7 +161,7 @@ def test_1_operating_modes_and_backward_compat():
             ocfg = load_config()
             assert ocfg.db_path == str(custom_db) and ocfg.db_path_source == "ZF_V6_DB_PATH"
             db = ZFDatabase(ocfg.db_path)
-            assert db.migrate() == [1, 2, 3, 4, 5]
+            assert db.migrate() == [1, 2, 3, 4, 5, 6]
             assert db.readiness_info()["journal_mode"].lower() == "wal"
             assert json.loads(state_file.read_text(encoding="utf-8"))["v6"]["watches"]["XAUUSD"]["keep"] is True
             db.close()
