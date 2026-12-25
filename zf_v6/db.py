@@ -445,6 +445,87 @@ class ZFDatabase:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    # --- Agent Policy Consolidation shadow (migration 006) — isolated diagnostics, zero sends ---
+
+    def record_agent_policy_shadow(self, row: dict[str, Any]) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO zf_agent_policy_shadow (
+                shadow_id, setup_id, setup_version, symbol, side, snapshot_id, cycle_id,
+                policy_mode, policy_version, registry_version, rollback_flag,
+                legacy_decision, legacy_engine_status, proposed_decision, decision_changed,
+                gate_differences_json, reasons_json, blocks_classified_json,
+                hard_blocks_lost_json, unexplained_json, advisory_veto_removals_json,
+                counterfactual_decision, counterfactual_would_relax, would_remove_vetoes_json,
+                emission_allowed, feature_snapshot_json, telegram_sends, created_at_ms
+            ) VALUES (
+                :shadow_id, :setup_id, :setup_version, :symbol, :side, :snapshot_id, :cycle_id,
+                :policy_mode, :policy_version, :registry_version, :rollback_flag,
+                :legacy_decision, :legacy_engine_status, :proposed_decision, :decision_changed,
+                :gate_differences_json, :reasons_json, :blocks_classified_json,
+                :hard_blocks_lost_json, :unexplained_json, :advisory_veto_removals_json,
+                :counterfactual_decision, :counterfactual_would_relax, :would_remove_vetoes_json,
+                :emission_allowed, :feature_snapshot_json, :telegram_sends, :created_at_ms
+            )
+            ON CONFLICT(shadow_id) DO UPDATE SET
+                policy_mode=excluded.policy_mode,
+                legacy_decision=excluded.legacy_decision,
+                legacy_engine_status=excluded.legacy_engine_status,
+                proposed_decision=excluded.proposed_decision,
+                decision_changed=excluded.decision_changed,
+                gate_differences_json=excluded.gate_differences_json,
+                reasons_json=excluded.reasons_json,
+                blocks_classified_json=excluded.blocks_classified_json,
+                hard_blocks_lost_json=excluded.hard_blocks_lost_json,
+                unexplained_json=excluded.unexplained_json,
+                advisory_veto_removals_json=excluded.advisory_veto_removals_json,
+                counterfactual_decision=excluded.counterfactual_decision,
+                counterfactual_would_relax=excluded.counterfactual_would_relax,
+                would_remove_vetoes_json=excluded.would_remove_vetoes_json,
+                emission_allowed=excluded.emission_allowed,
+                feature_snapshot_json=excluded.feature_snapshot_json,
+                telegram_sends=excluded.telegram_sends,
+                created_at_ms=excluded.created_at_ms
+            """,
+            row,
+        )
+
+    def list_agent_policy_shadow(self, symbol: str | None = None, setup_id: str | None = None,
+                                 limit: int = 200) -> list[dict]:
+        clauses, params = [], []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if setup_id:
+            clauses.append("setup_id = ?")
+            params.append(setup_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM zf_agent_policy_shadow {where} ORDER BY created_at_ms DESC LIMIT ?",
+            (*params, max(1, int(limit))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_agent_policy_shadow(self) -> int:
+        row = self.conn.execute("SELECT COUNT(*) AS n FROM zf_agent_policy_shadow").fetchone()
+        return int(row["n"]) if row else 0
+
+    def agent_policy_shadow_summary(self) -> dict[str, Any]:
+        """Acceptance counters: evaluations, changed decisions, lost hard blocks, unexplained diffs."""
+        row = self.conn.execute(
+            """
+            SELECT COUNT(*) AS evaluations,
+                   COALESCE(SUM(decision_changed), 0) AS decision_changes,
+                   COALESCE(SUM(CASE WHEN hard_blocks_lost_json != '[]' THEN 1 ELSE 0 END), 0) AS hard_blocks_lost,
+                   COALESCE(SUM(CASE WHEN unexplained_json != '[]' THEN 1 ELSE 0 END), 0) AS unexplained,
+                   COALESCE(SUM(CASE WHEN advisory_veto_removals_json != '[]' THEN 1 ELSE 0 END), 0) AS advisory_veto_removals,
+                   COALESCE(SUM(counterfactual_would_relax), 0) AS counterfactual_relaxations,
+                   COALESCE(SUM(telegram_sends), 0) AS telegram_sends
+            FROM zf_agent_policy_shadow
+            """
+        ).fetchone()
+        return {k: int(row[k] or 0) for k in row.keys()} if row else {}
+
     def readiness_info(self) -> dict[str, Any]:
         jm = self.conn.execute("PRAGMA journal_mode;").fetchone()
         return {
