@@ -272,11 +272,10 @@ class SessionState:
 
 def session_state(ms: int, symbol: str = "XAUUSD") -> SessionState:
     """Compute DST-aware session status in America/New_York with Europe/Tirane display."""
-    dt_utc = datetime.fromtimestamp(ms / 1000, timezone.utc)
-    dt_ny = dt_utc.astimezone(NY)
+    dt_utc = datetime.fromtimestamp(ms / 1000, timezone.utc).astimezone(NY)
     dt_ti = dt_utc.astimezone(TIRANA)
-    m = _minute_of_day(dt_ny)
-    wd = dt_ny.weekday()
+    m = _minute_of_day(dt_utc)
+    wd = dt_utc.weekday()
     is_crypto = symbol.upper().startswith(("BTC", "ETH"))
     weekend = False if is_crypto else (wd == 5 or (wd == 4 and m >= 17 * 60) or (wd == 6 and m < 17 * 60))
     kzs = tuple(name for name, a, b in KILL_ZONES if a <= m < b)
@@ -284,7 +283,7 @@ def session_state(ms: int, symbol: str = "XAUUSD") -> SessionState:
     macros = tuple(name for name, a, b in MACROS if a <= m < b)
     ors = tuple(name for name, a, b in OPENING_RANGES if a <= m < b)
     return SessionState(
-        ny_time=dt_ny.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        ny_time=dt_utc.strftime("%Y-%m-%d %H:%M:%S %Z"),
         tirana_time=dt_ti.strftime("%Y-%m-%d %H:%M:%S %Z"),
         weekday=wd,
         is_ny_lunch=(12 * 60 <= m < 13 * 60),
@@ -394,7 +393,7 @@ def check_data_health(
         if not closed:
             issues.append(f"MISSING_CLOSED_CANDLES({tf})")
             continue
-        # Out-of-order check
+        # Out-of-order / duplicate check (structural: anywhere in the window is corrupt)
         for a, b in zip(closed, closed[1:]):
             if b.open_ms < a.open_ms:
                 issues.append(f"OUT_OF_ORDER_CANDLES({tf})")
@@ -402,9 +401,22 @@ def check_data_health(
             if b.open_ms == a.open_ms:
                 issues.append(f"DUPLICATE_CANDLE({tf}:{b.open_ms})")
                 break
+        # Gap check RESTART-AWARE: a missing candle deep in history (e.g. from the
+        # deploy/restart that warmed this cache) must not veto entries forever. The
+        # warm path only fetches a bounded window (120 M1 / 100 M5 / 64 M15), so one
+        # absent bar near its start permanently poisoned U05/FEED_UNRELIABLE for a
+        # live 24/7 symbol like BTCUSD. Only gaps in the RECENT tail are safety
+        # evidence of a broken live feed; older gaps are recorded as notes.
+        boundary = max(0, len(closed) - 21)  # pairs before this are historical
+        for i, (a, b) in enumerate(zip(closed, closed[1:])):
             if b.open_ms > a.close_ms and not _is_expected_market_break(a.close_ms, b.open_ms, symbol):
-                issues.append(f"MISSING_CANDLE_GAP({tf}:{a.close_ms}->{b.open_ms})")
-                break
+                if i >= boundary:
+                    issues.append(f"MISSING_CANDLE_GAP({tf}:{a.close_ms}->{b.open_ms})")
+                    break
+                if not any(n.startswith("HISTORICAL_CANDLE_GAP_IGNORED") for n in metadata_notes):
+                    metadata_notes.append(
+                        f"HISTORICAL_CANDLE_GAP_IGNORED({tf}:{a.close_ms}->{b.open_ms})")
+                # keep scanning: a recent gap may still follow the historical one
         if tf == "M1":
             m1_lag = now_ms - closed[-1].close_ms
             if m1_lag > max_candle_lag_ms:
