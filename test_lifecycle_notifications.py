@@ -23,6 +23,8 @@ structured Gemini v6.1 contract. Required behaviors (a)-(o):
 (n)  Read-only views / restart never duplicate or generate notifications.
 (o)  No historical/backfilled lifecycle messages at deploy: only genuinely observed
      post-deploy transitions or newly registered contracts may notify.
+(p)  NEEDS NEW ANALYSIS is sent once on a genuine NEEDS_REANALYSIS transition, includes
+     the available reason, creates no entry evidence, and never spams steady states.
 
 ALL market events are DETERMINISTIC SYNTHETIC streams. Zero live broker calls, zero
 production Telegram delivery, zero order execution code.
@@ -33,6 +35,7 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import replace
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test-token")
 os.environ.setdefault("TELEGRAM_CHAT_ID", "1")
@@ -442,6 +445,8 @@ def check_l_coalescing_priority():
     assert sel(enter_now=False, eng_status="MISSED_ENTRY", tech_conf_now_set=True, **base) == ln.KIND_MISSED_ENTRY
     assert sel(enter_now=False, eng_status="INVALIDATED", tech_conf_now_set=True, **base) == ln.KIND_INVALIDATED
     assert sel(enter_now=False, eng_status="EXPIRED", tech_conf_now_set=True, **base) == ln.KIND_EXPIRED
+    assert sel(enter_now=False, eng_status="NEEDS_REANALYSIS", tech_conf_now_set=True,
+               **base) == ln.KIND_NEEDS_REANALYSIS
     assert sel(enter_now=False, eng_status="CONFIRMED_AWAITING_ENTRY", tech_conf_now_set=True,
                **base) == ln.KIND_TECHNICALLY_CONFIRMED
     assert sel(enter_now=False, eng_status="WATCHING", tech_conf_now_set=False, **base) == ln.KIND_ZONE_TOUCHED
@@ -453,6 +458,13 @@ def check_l_coalescing_priority():
     old_seen = dict(prev_engine_status="WATCHING", confirmation_complete=False,
                     zone_touched_now=True, prev_zone_obs=None, new_contract=False)
     assert sel(enter_now=False, eng_status="WATCHING", tech_conf_now_set=False, **old_seen) is None
+    # A persisted terminal state is not a new transition; unknown history is not backfilled.
+    terminal_seen = dict(base, prev_engine_status="NEEDS_REANALYSIS", new_contract=False)
+    assert sel(enter_now=False, eng_status="NEEDS_REANALYSIS", tech_conf_now_set=False,
+               **terminal_seen) is None
+    unknown_previous = dict(base, prev_engine_status=None, new_contract=False)
+    assert sel(enter_now=False, eng_status="NEEDS_REANALYSIS", tech_conf_now_set=False,
+               **unknown_previous) is None
 
 
 # --------------------------------------------------------------------------------------
@@ -573,6 +585,94 @@ def check_o_no_backfill_at_deploy():
     db2.close()
 
 
+# --------------------------------------------------------------------------------------
+# (p) NEEDS NEW ANALYSIS once, with reason; no entry evidence or duplicate delivery
+# --------------------------------------------------------------------------------------
+def check_p_needs_reanalysis_notification_once_without_entry():
+    async def scenario():
+        db, _pipe, contract = _register()
+        now = T0 + 18 * MIN_MS
+        reason = "PDA zone consumed (3 touches > max 2); request Gemini reanalysis"
+        assert ln.maybe_enqueue_lifecycle_notification(
+            db, contract, ln.KIND_NEEDS_REANALYSIS, now, reason=reason, mode="paper") is True
+        # The same logical transition can never enqueue a second item, even if called again.
+        assert ln.maybe_enqueue_lifecycle_notification(
+            db, contract, ln.KIND_NEEDS_REANALYSIS, now + 1, reason=reason, mode="paper") is False
+        items = _notifs(db, "NEEDS_REANALYSIS")
+        assert len(items) == 1 and len(_notifs(db)) == 1, _notifs(db)
+        item = items[0]
+        text = item["telegram_text"]
+        assert "NEEDS NEW ANALYSIS" in text, text
+        assert "Status: NEEDS_REANALYSIS — DO NOT ENTER." in text, text
+        assert reason in text, text
+        assert "This setup version is no longer monitored." in text, text
+        assert "No entry is authorized." in text, text
+        assert "ENTER NOW" not in text, text
+        assert item["mode"] == "paper" and item["candidate_exec_price"] == "", item
+        assert _enter_items(db) == []
+        fallback = ln.build_notification_text(contract, ln.KIND_NEEDS_REANALYSIS)
+        assert "Reason: request Gemini reanalysis" in fallback, fallback
+        sent = []
+        async def send_ok(txt):
+            sent.append(txt)
+            return True
+        disp = OutboxDispatcher(db, tu.PAPER_CFG)
+        res = await disp.dispatch_lifecycle_notifications(
+            send_fn=send_ok, now_ms_fn=lambda: now + 2000)
+        assert len(sent) == 1 and sent[0] == text, (sent, text)
+        assert len(res) == 1 and res[0]["state"] == "SENT", res
+        # A restart/drain must not resend the acknowledged notification.
+        disp2 = OutboxDispatcher(db, tu.PAPER_CFG)
+        res2 = await disp2.dispatch_lifecycle_notifications(
+            send_fn=send_ok, now_ms_fn=lambda: now + 3000)
+        assert len(sent) == 1 and res2 == [], (sent, res2)
+        assert _enter_items(db) == []
+        db.close()
+    asyncio.run(scenario())
+# --------------------------------------------------------------------------------------
+# (p2) Full Unified three-touch transition carries the actual PDA reason exactly once
+# --------------------------------------------------------------------------------------
+def check_p2_three_touch_transition_includes_real_pda_reason():
+    contract = dict(tu.scenario_a_short())
+    contract["pda_context"] = dict(contract["pda_context"])
+    contract["pda_context"]["pda_anchor"] = {"timeframe": "M5", "max_valid_touches": 2}
+    db, pipe, registered = _register(contract=contract)
+
+    def closed_bars(now_ms):
+        bars = tu.synth_btc_short_bars(stage="TOUCH_ONLY")
+        retimed = []
+        for offset, bar in enumerate(bars["M5"]):
+            close_ms = T0 + offset * 5 * MIN_MS
+            retimed.append(replace(bar, open_ms=close_ms - 5 * MIN_MS, close_ms=close_ms))
+        bars["M5"] = retimed
+        assert bars["M5"][-1].close_ms == T0 + 10 * MIN_MS
+        return bars
+
+    reason = "PDA zone consumed (3 touches > max 2); request Gemini reanalysis"
+    out1 = _eval(pipe, closed_bars(T0 + 6 * MIN_MS), "46500.00", "46501.00", T0 + 6 * MIN_MS)
+    assert out1.engine_status == "WATCHING", out1.engine_status
+    assert len(_notifs(db, "ZONE_TOUCHED")) == 1
+    assert _notifs(db, "NEEDS_REANALYSIS") == []
+    assert _enter_items(db) == []
+
+    out2 = _eval(pipe, closed_bars(T0 + 11 * MIN_MS), "46500.00", "46501.00", T0 + 11 * MIN_MS)
+    assert out2.engine_status == "NEEDS_REANALYSIS", out2.engine_status
+    assert out2.final_decision == "NEEDS_NEW_ANALYSIS", out2.final_decision
+    items = _notifs(db, "NEEDS_REANALYSIS")
+    assert len(items) == 1 and len(_notifs(db)) == 2, _notifs(db)
+    text = items[0]["telegram_text"]
+    assert reason in text, text
+    assert "NEEDS NEW ANALYSIS" in text and "No entry is authorized." in text, text
+    assert "Reason: request Gemini reanalysis" not in text, text
+    assert _enter_items(db) == []
+    assert db.list_setups(active_only=True) == []
+
+    # Terminal replay must not create a duplicate or any entry evidence.
+    out3 = _eval(pipe, closed_bars(T0 + 12 * MIN_MS), "46500.00", "46501.00", T0 + 12 * MIN_MS)
+    assert out3.engine_status == "NEEDS_REANALYSIS", out3.engine_status
+    assert len(_notifs(db, "NEEDS_REANALYSIS")) == 1 and len(_notifs(db)) == 2, _notifs(db)
+    assert _enter_items(db) == []
+    db.close()
 if __name__ == "__main__":
     print(f"=== lifecycle notification tests — python {sys.version.split()[0]} ===")
     for fn in (
@@ -591,6 +691,8 @@ if __name__ == "__main__":
         check_m_ambiguous_delivery_no_blind_retry,
         check_n_no_dup_from_status_reads_and_restart,
         check_o_no_backfill_at_deploy,
+        check_p_needs_reanalysis_notification_once_without_entry,
+        check_p2_three_touch_transition_includes_real_pda_reason,
     ):
         fn()
         print(f"PASS {fn.__name__}")
