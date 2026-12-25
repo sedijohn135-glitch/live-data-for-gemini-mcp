@@ -8,7 +8,7 @@
 - Any unreliable data condition blocks entry (fail-closed).
 """
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -161,6 +161,10 @@ class Bar:
     def from_tuple(cls, tf: str, row: tuple, now_ms: int) -> "Bar":
         """Convert legacy (open_ms, o, h, l, c, v) Bid tuple into Decimal Bar with strict closed flag."""
         open_ms, o, h, lo, c, v = row[:6]
+        if isinstance(open_ms, datetime):
+            # core.aggregate() keys H4/D1 groups by the naive MT5-server bucket datetime
+            # (New York + 7h); convert it to epoch milliseconds.
+            open_ms = int((open_ms - timedelta(hours=7)).replace(tzinfo=NY).timestamp() * 1000)
         span = TF_MS[tf]
         close_ms = int(open_ms) + span
         return cls(
