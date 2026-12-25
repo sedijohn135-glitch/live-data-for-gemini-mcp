@@ -179,6 +179,47 @@ def find_approach_swing(
     return above_zone[-1] if above_zone else eligible[-1]
 
 
+def find_protected_swing(
+    bars: list[Bar],
+    side: str,
+    k: int = 2,
+    since_ms: int = 0,
+    before_ms: int | None = None,
+) -> SwingPivot | None:
+    """C06 PROTECTED_SWING: the reference swing for the post-sweep MSS is the most recent
+    confirmed non-repainting pivot on the protective side of the setup:
+    - LONG  -> most recent still-protected swing HIGH (no closed body above it)
+    - SHORT -> most recent still-protected swing LOW  (no closed body below it)
+    Only pivots formed at/after `since_ms` and confirmed at/before `before_ms` (the sweep
+    close) qualify. A pivot stops being protected once a candle closes beyond its level
+    between confirmation and `before_ms`; an older still-protected pivot is then used.
+    Returns None when no protected swing exists (the caller fails closed: no implicit k=2).
+    """
+    if k < 1:
+        return None
+    want_kind = "HIGH" if side.upper() == "LONG" else "LOW"
+    pivots = [
+        p for p in confirmed_swings(bars, k)
+        if p.kind == want_kind
+        and p.candle_open_ms >= since_ms
+        and (before_ms is None or p.confirmed_at_ms <= before_ms)
+    ]
+    # Eligibility is judged strictly on closed bars up to `before_ms`: bars after the sweep close
+    # or still-forming bars can never decide whether a pivot is protected yet.
+    closed = [b for b in bars if b.closed and (before_ms is None or b.close_ms <= before_ms)]
+    for p in sorted(pivots, key=lambda x: (x.confirmed_at_ms, x.candle_open_ms, x.candle_index), reverse=True):
+        broken = False
+        for b in closed:
+            if b.close_ms <= p.confirmed_at_ms:
+                continue
+            if (p.kind == "HIGH" and b.close > p.level) or (p.kind == "LOW" and b.close < p.level):
+                broken = True
+                break
+        if not broken:
+            return p
+    return None
+
+
 def detect_cisd(
     bars: list[Bar],
     side: str,
