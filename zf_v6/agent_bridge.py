@@ -441,18 +441,7 @@ def run_unified_agents(
                 blocking_effect = "TEMP_WAIT_OR_CONVICTION_CAP"
                 note = "Live D1/H4 HTF bars unavailable (NOT treated as ALIGNED!)."
             else:
-                alignment = shared["live_htf"].get("live_htf_aligned")
-                if alignment is True:
-                    canon_st = "PASS"
-                elif alignment is False:
-                    # Genuine opposing HTF keeps the legacy CAUTION behavior.
-                    canon_st = "CAUTION"
-                else:
-                    # Missing/neutral/unclear context is UNKNOWN, not opposition and
-                    # not PASS. It remains a temporary wait/conviction cap.
-                    canon_st = "UNKNOWN"
-                    blocking_effect = "TEMP_WAIT_OR_CONVICTION_CAP"
-                    note = "Live HTF alignment is UNKNOWN (missing or non-directional evidence; not opposing)."
+                canon_st = "PASS" if shared["live_htf"]["live_htf_aligned"] else "CAUTION"
                 eff_st = canon_st
                 canon_ev = [f"D1={shared['live_htf']['d1']['bias']} H4={shared['live_htf']['h4']['bias']} H1={shared['live_htf']['h1']['bias']}"]
                 override_reason = "Live broker HTF structure authoritative; raw NO_HTF_CONFLUENCE retained in raw_flags."

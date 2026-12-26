@@ -12,6 +12,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Required by the actual f7567db old-vs-new HTF differential test
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v5

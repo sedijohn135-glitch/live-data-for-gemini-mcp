@@ -210,19 +210,13 @@ def unified_inspector(
     return {"approved": not defects, "defects": defects, "checked": checked}
 
 
-def _compute_live_conviction(orig: str, col_grade: str, pda_rank: int, htf_aligned: bool | None, confirmed: bool) -> str:
-    """Module 07.E conviction evaluation (NEVER auto-upgrades on zone touch alone!).
-
-    Only an affirmative True HTF fact can upgrade conviction. None is UNKNOWN,
-    not a truthy/falsy boolean substitute, and therefore cannot authorize A/B.
-    """
+def _compute_live_conviction(orig: str, col_grade: str, pda_rank: int, htf_aligned: bool, confirmed: bool) -> str:
+    """Module 07.E conviction evaluation (NEVER auto-upgrades on zone touch alone!)."""
     if not confirmed:
         return orig
-    if htf_aligned is not True:
-        return "C"
-    if col_grade == "A" and pda_rank == 1:
+    if col_grade == "A" and pda_rank == 1 and htf_aligned:
         return "A"
-    if col_grade in ("A", "B") and pda_rank in (1, 2):
+    if col_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned:
         return "B"
     return "C"
 
@@ -833,7 +827,6 @@ class UnifiedV6Pipeline:
             and not same_ts_race
             and model_res.get("execution_price_valid", False)
             and risk_res["status"] == PASS
-            and ilos_res["htf_aligned"] is not None
             and conv_ok
             and grade_ok
             and not hard_safety_issues

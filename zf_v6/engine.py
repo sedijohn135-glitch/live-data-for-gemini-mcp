@@ -27,7 +27,7 @@ from .db import ZFDatabase
 from .decimal_utils import SymbolSpec, fmt_price, to_decimal
 from .emission_authority import is_consolidated_config
 from .fvg import evaluate_opposing_fvg_gate
-from .htf_facts import aggregate_alignment, bias_alignment
+from .htf_facts import aggregate_alignment, bias_alignment, legacy_bias_alignment
 from .market_feed import (
     Bar,
     Tick,
@@ -152,17 +152,12 @@ def _evaluate_ilos(contract: dict, bars_by_tf: dict[str, list[Bar]], extra_facts
             break
 
     # HTF directional alignment (does NOT authorize trade alone — only a context input!).
-    # Declared NEUTRAL/UNCLEAR/UNKNOWN are non-directional/unavailable evidence (None),
-    # never affirmative opposition. Only the opposite directional bias is False.
+    # Non-directional/missing evidence is UNKNOWN per TF, never affirmative opposition.
+    # The aggregate deliberately retains the legacy boolean entry rule.
     d1_ok = bias_alignment(ilos["d1_bias"], side)
     h4_ok = bias_alignment(ilos["h4_bias"], side)
     h1_ok = bias_alignment(ilos["h1_bias"], side)
-    htf_aligned = aggregate_alignment(d1_ok, h4_ok, h1_ok)
-    # The duplicate engine historically included thesis direction in its aggregate;
-    # retain that rule without allowing None to be coerced to either boolean.
-    thesis_matches = ilos["thesis_direction"] == side
-    if not thesis_matches:
-        htf_aligned = False
+    htf_aligned = aggregate_alignment(d1_ok, h4_ok, h1_ok) and (ilos["thesis_direction"] == side)
 
     # Note: strictly reject H4-only logic — D1/thesis direction/HTF conditions must also hold
     htf_facts = {
@@ -178,6 +173,17 @@ def _evaluate_ilos(contract: dict, bars_by_tf: dict[str, list[Bar]], extra_facts
 
     rel_res = evaluate_condition(ilos["relevant_htf_conditions"], htf_facts)
     thesis_inv_res = evaluate_condition(ilos["thesis_invalidation_conditions"], htf_facts)
+    legacy_thesis_inv_res = None
+    if not thesis_inv_res.is_pass():
+        legacy_facts = dict(htf_facts)
+        for key, bias in (("d1_aligned", ilos["d1_bias"]), ("h4_aligned", ilos["h4_bias"]),
+                          ("h1_aligned", ilos["h1_bias"])):
+            if not extra_facts or key not in extra_facts:
+                legacy_facts[key] = {
+                    **htf_facts[key],
+                    "value": legacy_bias_alignment(bias, side, declared=True),
+                }
+        legacy_thesis_inv_res = evaluate_condition(ilos["thesis_invalidation_conditions"], legacy_facts)
 
     if obj_hit_ts is not None:
         return {
@@ -213,14 +219,27 @@ def _evaluate_ilos(contract: dict, bars_by_tf: dict[str, list[Bar]], extra_facts
             "thesis_inv_ast": thesis_inv_res.to_dict(),
         }
 
+    # A legacy invalidation that disappears solely because NEUTRAL/missing is
+    # UNKNOWN must wait, not turn into a new ENTER NOW. Genuine opposition and
+    # independent relevant-condition FAILs keep their original terminal path.
+    if (legacy_thesis_inv_res is not None and legacy_thesis_inv_res.is_pass()
+            and not thesis_inv_res.is_pass() and rel_res.status != FAIL
+            and not any(value is False for value in (d1_ok, h4_ok, h1_ok))):
+        return {
+            "status": UNKNOWN,
+            "objective_status": ilos["objective_lock_status"],
+            "htf_aligned": htf_aligned,
+            "needs_reanalysis": False,
+            "reason": f"ILOS thesis invalidation condition {thesis_inv_res.status}: {thesis_inv_res.detail}",
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
+
     if not rel_res.is_pass():
         return {
             "status": rel_res.status,
             "objective_status": ilos["objective_lock_status"],
-            # Preserve UNKNOWN without turning an unrelated ILOS PENDING into an
-            # affirmative HTF alignment. Legacy non-PASS branches returned False;
-            # only a genuinely unknown aggregate is allowed through as None.
-            "htf_aligned": None if htf_aligned is None else False,
+            "htf_aligned": False,
             "needs_reanalysis": (rel_res.status == FAIL),
             "reason": f"ILOS relevant HTF condition {rel_res.status}: {rel_res.detail}",
             "htf_ast": rel_res.to_dict(),
@@ -242,7 +261,7 @@ def _compute_live_conviction(
     orig_conviction: str,
     collection_grade: str,
     pda_rank: int,
-    htf_aligned: bool | None,
+    htf_aligned: bool,
     all_confirm_passed: bool,
 ) -> str:
     """Module 07.E conviction evaluation.
@@ -252,9 +271,9 @@ def _compute_live_conviction(
     """
     if not all_confirm_passed:
         return orig_conviction
-    if collection_grade == "A" and pda_rank == 1 and htf_aligned is True:
+    if collection_grade == "A" and pda_rank == 1 and htf_aligned:
         return "A"
-    if collection_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned is True:
+    if collection_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned:
         return "B"
     return "C"
 
@@ -708,7 +727,6 @@ class ZeroFloatEngine:
             and not same_ts_race
             and model_res.get("execution_price_valid", False)
             and risk_res["status"] == PASS
-            and ilos_res["htf_aligned"] is not None
             and conv_ok
             and grade_ok
             and kz_ok
