@@ -1,5 +1,10 @@
-# Task 23 — Unified v6.1 storage investigation (measured evidence)
+# Task 23 — Unified v6.1 storage investigation (historical measured evidence)
 
+> **Current update:** automatic five-report retention, volume alerts, the current recovery
+> behavior, the report-only growth audit, and latest synthetic verification are documented in
+> [`STORAGE_CLEANUP_GROWTH_AUDIT.md`](STORAGE_CLEANUP_GROWTH_AUDIT.md). Sections 2–6 below are
+> the original before/after producer-fix investigation, not a description of the latest cleanup.
+>
 > **Scope and honesty statement.** The author of this change has **no shell access to the
 > production Railway container or volume**, so **no production file was measured directly**.
 > Every number below labelled "measured" comes from running the **real production code paths
@@ -50,7 +55,8 @@ XAUUSD setups** (production reality: ~12 Unified setups) and a neutral market pi
 reads it** (verified: the only references are the migration, the index, the INSERT in
 `zf_v6/db.py:379` and its single caller). With 12 active setups that is ~200 KB **per tick**;
 500 MB is reached after a few thousand ticks of live market data, which is minutes to hours,
-not months. **Growth continues across restarts**, because there is no retention anywhere.
+not months. **In that original baseline, growth continued across restarts** because no retention
+existed then; the current automatic retention is described in the linked current audit.
 
 ## 3. Other suspects, ruled in/out with evidence
 
@@ -64,7 +70,7 @@ not months. **Growth continues across restarts**, because there is no retention 
 | shadow / diagnostic rows | ❌ ruled out | `zf_shadow_comparisons`, `zf_post_signal`, `zf_replay_runs` = 0 rows |
 | `state.json` | ⚠️ bounded, but write-amplifying | `journal` pruned at 180 days (`main.py:933`, only when the weekly report sends), `confirm` box pruned to 50 records (`confirmation/state.py:262`), `telegram_archive` bounded (`telegram_commands.py:30-41`) — but **every `save()` rewrites the whole file with fsync** (`main.py:151-160`) |
 | `confirmation.jsonl` | ⚠️ bounded but large | rotates at 50 MB, so up to ~100 MB across `.jsonl` + `.jsonl.1` |
-| `VACUUM` / `wal_checkpoint` / retention in production code | ❌ **none exist** | repository-wide grep: no `wal_checkpoint`, no `VACUUM`, no `backup(` call anywhere |
+| `VACUUM` / `wal_checkpoint` / retention in the original production code | ❌ **none existed in that baseline** | Original repository-wide grep found none; this historical row is superseded by the linked current cleanup audit |
 
 ## 4. Does growth continue after deploy/restart?
 
@@ -133,29 +139,30 @@ bytes via `dbstat`, the `zf_agent_reports` row count/average size/write rate, vo
 free/total and the largest files on the mount — i.e. the production numbers this document
 deliberately does not invent.
 
-## 8. Smallest safe recovery (proposal only — nothing runs automatically)
+## 8. Current automatic retention and recovery behavior
 
-Every helper is explicitly invoked and **dry-run by default**; the database file, `-wal`/`-shm`
-files and the Railway volume must **never** be deleted.
+The original proposal in this section was superseded. **Do not follow the old VACUUM/backup
+sequence.** Current behavior is documented in
+[`STORAGE_CLEANUP_GROWTH_AUDIT.md`](STORAGE_CLEANUP_GROWTH_AUDIT.md):
 
-1. **Backup first** (consistent, online backup API, deletes nothing, refuses to overwrite):
-   `backup_database(db_path, dest_path)` — copy it **off the volume**.
-2. **Measure** with `storage_report()` and confirm `zf_agent_reports` dominates.
-3. **Retention on `zf_agent_reports` only** — `prune_agent_reports(db_path, keep_last_per_setup=5)`
-   is a **dry run by default** and reports exactly how many rows and MiB it would reclaim. It
-   **raises `ValueError` for every other table**, so `zf_setups`, `zf_events`, `zf_signals`,
-   `zf_outbox`, `zf_shadow_comparisons`, `zf_legacy_watches`, `zf_post_signal`,
-   `zf_replay_runs` and `schema_migrations` can never be touched.
-4. **Checkpoint the WAL** after the backup, only if it is actually large:
-   `checkpoint_wal(db_path, mode="TRUNCATE")` (default `PASSIVE`; deletes no rows).
-5. **`VACUUM` only last, only after a verified backup**, and only once free space exists — it
-   needs temporary free space comparable to the database size.
+- old `zf_agent_reports` rows are pruned, keeping the newest 5 per `(setup_id, setup_version)`;
+  old `zf_agent_policy_shadow` rows are also pruned, keeping the newest 5 per `setup_id` only;
+- cleanup runs at most one batch per table before startup returns, finishes any remainder in a
+  background thread with a separate SQLite connection, and repeats every 6 hours in batches of
+  at most 100 with initial/per-batch `wal_checkpoint(TRUNCATE)`;
+- `ZF_V6_PRUNE_REPORTS=false` opts out; no VACUUM, backup, or other-table deletion runs;
+- the explicit manual prune wrapper remains dry-run by default. Its immutable dry-run refuses a
+  nonempty/unverifiable WAL/journal rather than reading stale pages or creating sidecars;
+- DELETE does not guarantee main-file/OS shrink; logs therefore report actual file sizes and
+  freelist pages instead of claiming reclaimed space.
 
-Because §5 stops the producer, growth stops **without** enlarging the volume and **without**
-deleting anything; retention is only needed to reclaim the space already consumed.
+The database file, `-wal`/`-shm` files, Railway volume, and every other `DATA_DIR` file must
+**never** be deleted by this cleanup.
 
-## 9. What was NOT done
+## 9. What was NOT done in the current cleanup change
 
-No production registrations, no Gemini retries, no cleanup or deletion, no Railway/LIVE setting
-changes, no supersession implementation. The database, `-wal`/`-shm` files and the Railway
-volume were not touched. This PR contains code, tests and this report only.
+No production registrations, Gemini retries, Railway/LIVE setting changes, deployment, restart,
+merge, or production deletion was performed. No VACUUM or same-volume backup was added to or
+executed by the automatic cleanup/recovery path. No growth candidate other than old
+`zf_agent_reports` rows was deleted or modified. See the current audit for the exact synthetic
+evidence and the explicit list of what remains unproven.

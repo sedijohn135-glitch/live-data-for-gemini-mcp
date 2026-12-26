@@ -4,8 +4,10 @@
 -- schema). This is why schema_version intentionally moves 5 -> 6 (see
 -- docs/AGENT_POLICY_CONSOLIDATION.md section "Migration 006 and schema_version 5 -> 6").
 --
--- One row per candidate evaluation: legacy decision vs proposed consolidated decision,
--- gate differences with reasons, hard blocks that would be lost (must stay empty),
+-- Diagnostic rows compare legacy vs proposed consolidated decisions, gate differences with
+-- reasons, and hard blocks that would be lost (must stay empty). The production pipeline
+-- limits writes to the first row, decision/status/reason transitions and 15-minute heartbeats;
+-- this schema does not change evaluation or emission frequency.
 -- unexplained differences (must stay empty), advisory-veto removals (documented separately),
 -- and the HYPOTHETICAL counterfactual verdict (may be more permissive; emission is permanently
 -- disabled: CHECK (emission_allowed = 0) and CHECK (telegram_sends = 0)).

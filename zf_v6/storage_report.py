@@ -11,12 +11,15 @@ SAFETY CONTRACT
 - `storage_report()` is strictly READ-ONLY: only SELECT / PRAGMA / stat calls. It never writes,
   never deletes, never checkpoints, never vacuums, never opens the database read-write
   (it uses a read-only URI connection).
-- Nothing here runs automatically. Every mutating helper must be called explicitly by the
-  operator, and every one of them is dry-run by default.
-- No helper in this module can touch setup / contract / audit / dedup state:
-  `zf_setups`, `zf_events`, `zf_signals`, `zf_outbox`, `zf_shadow_comparisons`,
-  `zf_legacy_watches`, `zf_post_signal`, `zf_replay_runs` and `schema_migrations` are
-  explicitly protected. The only table any retention helper may prune is `zf_agent_reports`.
+- Mutating helpers in THIS module remain explicitly invoked and dry-run by default where
+  applicable. Production's separate `storage_cleanup` module runs automatically at startup and
+  every six hours, subject to `ZF_V6_PRUNE_REPORTS=false`.
+- No helper in this module can touch setup / contract / audit / dedup / emission state:
+  `zf_setups`, `zf_events`, `zf_signals`, `zf_outbox`, `zf_event_log`,
+  `zf_shadow_comparisons`, `zf_emission_authorizations`, `zf_legacy_watches`,
+  `zf_post_signal`, `zf_replay_runs` and `schema_migrations` are explicitly protected.
+  Only the two diagnostic tables `zf_agent_reports` and `zf_agent_policy_shadow` may be
+  pruned, each with its own documented retention partition.
 """
 
 from __future__ import annotations
@@ -28,21 +31,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Tables that hold setup / contract / audit / dedup state. NEVER pruned by this module.
-PROTECTED_TABLES = (
-    "zf_setups",
-    "zf_events",
-    "zf_signals",
-    "zf_outbox",
-    "zf_shadow_comparisons",
-    "zf_legacy_watches",
-    "zf_post_signal",
-    "zf_replay_runs",
-    "schema_migrations",
+from .storage_cleanup import (
+    PRUNABLE_TABLES,
+    PROTECTED_TABLES,
+    STARTUP_MAX_BATCHES_PER_TABLE,
 )
-
-# The ONLY table retention may ever touch (write-only diagnostic snapshots, no readers).
-PRUNABLE_TABLES = ("zf_agent_reports",)
 
 
 def _ro_connect(db_path: str | Path) -> sqlite3.Connection:
@@ -289,56 +282,59 @@ def _findings(report: dict[str, Any]) -> list[str]:
 
 
 def recovery_proposal(report: dict[str, Any]) -> dict[str, Any]:
-    """Smallest safe recovery, derived from the measured report. PROPOSAL ONLY - nothing runs."""
+    """Measured recovery status; automatic work is limited to two diagnostic tables."""
     ar = report.get("agent_reports") or {}
     steps: list[dict[str, Any]] = [
         {
             "step": 1,
-            "action": "BACKUP (non-destructive, consistent)",
-            "detail": ("Use the SQLite online backup API to copy the database to a file OUTSIDE the "
-                       "volume (or to operator-controlled storage) BEFORE any other step. "
-                       "python -c \"from zf_v6.storage_report import backup_database; "
-                       "print(backup_database('<db path>', '<backup path>'))\""),
+            "action": "MEASURE (this read-only report)",
+            "detail": "Confirm which file/object dominates before any operator action.",
         },
         {
             "step": 2,
-            "action": "MEASURE (this report)",
-            "detail": "Confirm which object dominates before changing anything.",
-        },
-    ]
-    if ar.get("rows"):
-        steps.append({
-            "step": 3,
-            "action": "RETENTION on zf_agent_reports ONLY (dry-run first)",
-            "detail": (f"Keep the newest N snapshots per setup. Dry run: "
-                       f"prune_agent_reports(db_path, keep_last_per_setup=5, dry_run=True). "
-                       f"Nothing outside zf_agent_reports can be touched; setup/contract/audit/dedup "
-                       f"tables are refused."),
+            "action": "AUTOMATIC RETENTION on two diagnostic tables ONLY",
+            "detail": ("storage_cleanup runs bounded batches at startup then finishes in the background, "
+                       "and repeats every 6 hours; keeps 5 reports/(setup_id,setup_version) and "
+                       "5 shadow rows/setup_id, deletes at most 100 rows/batch, and runs "
+                       "wal_checkpoint(TRUNCATE) initially and after every batch. "
+                       "Set ZF_V6_PRUNE_REPORTS=false to opt out."),
             "measured_rows": ar.get("rows"),
             "measured_mib": ar.get("estimated_mib"),
-        })
-    steps.append({
-        "step": 4,
-        "action": "CHECKPOINT the WAL (explicit, safe)",
-        "detail": "checkpoint_wal(db_path, mode='TRUNCATE') AFTER the backup, only if the WAL is large.",
-    })
-    steps.append({
-        "step": 5,
-        "action": "RECLAIM free pages (optional, after backup only)",
-        "detail": ("VACUUM returns freed pages to the filesystem; it needs temporary free space "
-                   "comparable to the database size, so only run it once space exists and only "
-                   "after the backup is verified."),
-    })
+        },
+        {
+            "step": 3,
+            "action": "VERIFY files, WAL and freelist",
+            "detail": ("STORAGE_CLEANUP logs report main/WAL/SHM sizes, deleted rows and free pages. "
+                       "DELETE without VACUUM does not guarantee main-file shrink at OS level; no "
+                       "VACUUM, backup, other-table pruning, or other DATA_DIR deletion is proposed."),
+        },
+    ]
     return {
-        "automatic": False,
-        "nothing_runs_automatically": True,
+        "automatic": True,
+        "nothing_runs_automatically": False,
+        "automatic_cleanup": {
+            "module": "zf_v6.storage_cleanup",
+            "startup_before_migrations": True,
+            "startup_max_batches_per_table": STARTUP_MAX_BATCHES_PER_TABLE,
+            "startup_remainder": "background thread with a separate SQLite connection",
+            "interval_seconds": 6 * 60 * 60,
+            "keep_last_per_setup": 5,
+            "retention_partitions": {
+                "zf_agent_reports": ["setup_id", "setup_version"],
+                "zf_agent_policy_shadow": ["setup_id"],
+            },
+            "batch_size": 100,
+            "checkpoint_mode": "TRUNCATE",
+            "opt_out_env": "ZF_V6_PRUNE_REPORTS=false",
+        },
         "never_delete": ["the database file", "the -wal/-shm files", "the Railway volume"],
         "protected_tables": list(PROTECTED_TABLES),
         "prunable_tables": list(PRUNABLE_TABLES),
         "steps": steps,
         "root_cause_fix": (
-            "The unbounded producer itself is fixed in code (bounded agent-report snapshots), so "
-            "growth stops without enlarging the volume and without deleting anything."
+            "Agent-report and policy-shadow producers are bounded and old diagnostic rows have "
+            "automatic retention; other growth candidates are reported separately and are never "
+            "deleted automatically."
         ),
     }
 
@@ -397,63 +393,20 @@ def checkpoint_wal(db_path: str | Path, mode: str = "PASSIVE") -> dict[str, Any]
 
 def prune_agent_reports(db_path: str | Path, *, keep_last_per_setup: int = 5,
                         table: str = "zf_agent_reports", dry_run: bool = True) -> dict[str, Any]:
-    """Bounded retention for the write-only agent-report snapshots.
+    """Explicit wrapper around the same bounded, checkpointed retention used automatically.
 
-    DRY RUN BY DEFAULT. Refuses every table except `zf_agent_reports`, so setup / contract /
-    audit / dedup state can never be touched. Never runs automatically.
+    Dry-run remains the default and performs no writes/checkpoints/sidecar creation. It uses an
+    immutable read only when WAL/journal is empty and refuses a live WAL rather than reading
+    stale pages. Non-dry-run deletes at most 100 rows per transaction with TRUNCATE initially
+    and after every batch; no VACUUM or backup is invoked. The environment opt-out controls
+    automatic runs, not this explicit call.
     """
-    if table not in PRUNABLE_TABLES:
-        raise ValueError(
-            f"refusing to prune {table!r}: only {PRUNABLE_TABLES} may ever be pruned; "
-            f"protected tables are {list(PROTECTED_TABLES)}"
-        )
-    if not isinstance(keep_last_per_setup, int) or keep_last_per_setup < 1:
-        raise ValueError("keep_last_per_setup must be an integer >= 1")
-    path = Path(db_path)
-    conn = sqlite3.connect(str(path), timeout=30, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    try:
-        total = conn.execute("SELECT count(*) FROM zf_agent_reports").fetchone()[0]
-        victims = conn.execute(
-            """
-            SELECT id FROM (
-                SELECT id, row_number() OVER (
-                    PARTITION BY setup_id, setup_version ORDER BY snapshot_ts_ms DESC, id DESC
-                ) AS rn FROM zf_agent_reports
-            ) WHERE rn > ?
-            """,
-            (keep_last_per_setup,),
-        ).fetchall()
-        victim_ids = [r["id"] for r in victims]
-        freed_estimate = 0
-        if victim_ids:
-            q = ",".join("?" for _ in victim_ids)
-            freed_estimate = conn.execute(
-                f"SELECT COALESCE(sum(length(reports_json)), 0) FROM zf_agent_reports WHERE id IN ({q})",
-                victim_ids).fetchone()[0]
-        deleted = 0
-        if not dry_run and victim_ids:
-            q = ",".join("?" for _ in victim_ids)
-            cur = conn.execute(f"DELETE FROM zf_agent_reports WHERE id IN ({q})", victim_ids)
-            deleted = cur.rowcount
-        after_total = conn.execute("SELECT count(*) FROM zf_agent_reports").fetchone()[0]
-        return {
-            "table": table,
-            "dry_run": bool(dry_run),
-            "keep_last_per_setup": keep_last_per_setup,
-            "rows_before": total,
-            "rows_matching_retention": len(victim_ids),
-            "rows_deleted": deleted,
-            "rows_after": after_total,
-            "estimated_reclaim_bytes": freed_estimate,
-            "estimated_reclaim_mib": _mb(freed_estimate),
-            "protected_tables_untouched": list(PROTECTED_TABLES),
-            "note": ("DRY RUN: nothing was deleted." if dry_run
-                     else "Only zf_agent_reports rows were deleted; run backup_database first and "
-                          "checkpoint_wal/VACUUM afterwards to return pages to the filesystem."),
-        }
-    finally:
-        conn.close()
+    from .storage_cleanup import cleanup_agent_reports
+
+    return cleanup_agent_reports(
+        db_path, phase="manual", keep_last_per_setup=keep_last_per_setup,
+        table=table, dry_run=dry_run,
+    )
 
 
 def format_report(report: dict[str, Any]) -> str:
@@ -485,7 +438,7 @@ def format_report(report: dict[str, Any]) -> str:
         flag = " [PROTECTED]" if entry.get("protected") else ""
         lines.append(f"  - {name}: {entry.get('rows')}{flag}")
     lines.append("")
-    lines.append("recovery proposal (NOTHING RUNS AUTOMATICALLY):")
+    lines.append("recovery status (automatic cleanup is limited to two diagnostic tables):")
     for s in (report.get("recovery_proposal") or {}).get("steps") or []:
         lines.append(f"  {s['step']}. {s['action']}: {s['detail']}")
     return "\n".join(lines)

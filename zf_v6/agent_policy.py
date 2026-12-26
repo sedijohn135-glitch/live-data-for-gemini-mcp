@@ -14,15 +14,16 @@ No decision in this module ever sends Telegram and no function here can loosen a
         legacy decision, proposed decision, gate differences, reason for every difference,
         hard blocks that would be lost (must always be []).
     Advisory/measure-only voters can never veto; their failure never changes the decision.
-  * `record_policy_shadow(...)` persists one row per candidate evaluation into
-    zf_agent_policy_shadow (migration 006). The champion keeps making the existing decision.
+  * `record_policy_shadow(...)` writes a diagnostic row into zf_agent_policy_shadow
+    (migration 006) when called. The production pipeline calls it for the first row, a
+    decision/status/reason transition, or a 15-minute heartbeat; evaluation itself is unchanged.
 """
 from __future__ import annotations
 
 import json
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Mapping
 
 from .agent_policy_registry import (
     DISABLED,
@@ -581,6 +582,20 @@ def consolidated_decision_or_fail_closed(legacy_decision: str, shadow: dict) -> 
 # 4. Persistence helper (shadow table is completely isolated from outbox/signals)
 # ---------------------------------------------------------------------------
 
+def consolidated_summary_for_persistence(consolidated: Mapping[str, Any]) -> dict:
+    """The exact compact CONSOLIDATED reason summary shared by persistence and dedup."""
+    return {
+        "version": consolidated.get("version"),
+        "decision": consolidated.get("decision"),
+        "required_hard_gates_ok": consolidated.get("required_hard_gates_ok"),
+        "required_gates_total": consolidated.get("required_gates_total"),
+        "required_gates_passed": consolidated.get("required_gates_passed"),
+        "failed_required": list(consolidated.get("failed_required") or []),
+        "unknown_required": list(consolidated.get("unknown_required") or []),
+        "roles_total": consolidated.get("roles_total"),
+    }
+
+
 def record_policy_shadow(
     db,
     *,
@@ -611,16 +626,9 @@ def record_policy_shadow(
     ce = shadow.get("consolidated_evaluation") or {}
     reasons_persisted = list(shadow["reasons"])
     if ce:
-        reasons_persisted.append("CONSOLIDATED:" + json.dumps({
-            "version": ce.get("version"),
-            "decision": ce.get("decision"),
-            "required_hard_gates_ok": ce.get("required_hard_gates_ok"),
-            "required_gates_total": ce.get("required_gates_total"),
-            "required_gates_passed": ce.get("required_gates_passed"),
-            "failed_required": list(ce.get("failed_required") or []),
-            "unknown_required": list(ce.get("unknown_required") or []),
-            "roles_total": ce.get("roles_total"),
-        }, ensure_ascii=False, sort_keys=True))
+        reasons_persisted.append("CONSOLIDATED:" + json.dumps(
+            consolidated_summary_for_persistence(ce), ensure_ascii=False, sort_keys=True,
+        ))
     proposed_decision = shadow["proposed_decision"]
     if promotion is not None:
         proposed_decision = str(promotion.get("to") or proposed_decision)
