@@ -39,6 +39,15 @@ from .agent_policy_registry import (
     get_agent_policy,
     validate_registry,
 )
+from .agent_policy_consolidated import evaluate_consolidated
+from .conditions import (
+    CONFLICT_UNRESOLVED as _COND_CONFLICT,
+    FAIL as _COND_FAIL,
+    NOT_APPLICABLE as _COND_NA,
+    PASS as _COND_PASS,
+    PENDING as _COND_PENDING,
+    evaluate_condition,
+)
 from .decimal_utils import to_decimal
 from .structure import compute_atr, confirmed_swings
 
@@ -52,6 +61,7 @@ SHADOW_TABLE = "zf_agent_policy_shadow"
 _FEATURE_SNAPSHOT_KEYS = (
     "snapshot_id", "computed_at_ms",
     "atr", "swings", "sweep", "displacement", "fvg", "mss", "spread", "liquidity_distances",
+    "canonical",
 )
 
 
@@ -138,7 +148,137 @@ def build_shared_feature_snapshot(shared: dict) -> MappingProxyType:
         if isinstance(obj, dict) and obj.get("level") is not None:
             distances["original_primary_objective"] = _distance(exec_price, obj["level"])
 
+    # --- Canonical primitives for the consolidated evaluator (frozen like everything else) ---
+    sess = shared.get("session")
+
+    def _sa(name: str, default: Any = None) -> Any:
+        return getattr(sess, name, default) if sess is not None else default
+
+    inv = shared.get("invalidation") or {}
+    ilos = shared.get("ilos") or {}
+    pda = shared.get("pda") or {}
+    model = shared.get("model") or {}
+    filt = shared.get("model_filters") or {}
+    htf = shared.get("live_htf") or {}
+    fg_c = contract.get("final_gates") if isinstance(contract, dict) else None
+    ident_c = contract.get("identity") if isinstance(contract, dict) else None
+    pda_ctx = contract.get("pda_context") if isinstance(contract, dict) else None
+    em = contract.get("execution_model") if isinstance(contract, dict) else None
+    mp = (em.get("model_parameters") or {}) if isinstance(em, dict) else {}
+    now_c = shared.get("snapshot_ts_ms")
+    conf_ts_c = shared.get("confirmation_ts_ms")
+
+    # Contract AST statuses computed ONCE from the same shared facts (same rules as U22).
+    ast: dict[str, Any] = {"status": None, "macro": None, "reeval": None, "mandatory": None, "forbidden": None}
+    if isinstance(fg_c, dict) and now_c is not None:
+        try:
+            macro_facts = {
+                "active_macro_any": {"value": bool(_sa("active_macros", ())), "timestamp_ms": now_c},
+                "active_silver_bullet_any": {"value": bool(_sa("active_silver_bullets", ())), "timestamp_ms": now_c},
+                "active_kill_zone_any": {"value": bool(_sa("active_kill_zones", ())), "timestamp_ms": now_c},
+                "is_late_ny": {"value": bool(_sa("is_late_ny", False)), "timestamp_ms": now_c},
+                "collection_grade": {"value": col.get("grade"), "timestamp_ms": col.get("collection_ts_ms")},
+                "collection_authorized": {"value": bool(col.get("authorized")), "timestamp_ms": col.get("collection_ts_ms")},
+                "trap_complete": {"value": trap.get("phase") == "COMPLETE", "timestamp_ms": trap.get("completion_ts_ms")},
+                "opposing_fvg_cleared": {"value": ifvg.get("status") in (_COND_PASS, _COND_NA),
+                                          "timestamp_ms": ifvg.get("inversion_ts_ms")},
+                "zone_touched": {"value": bool(shared.get("zone_touched")), "timestamp_ms": pda.get("first_touch_ms")},
+                "setup_valid_facts_ready": {"value": pda.get("status") == _COND_PASS and ilos.get("status") == _COND_PASS,
+                                            "timestamp_ms": now_c},
+                **(shared.get("external_facts") or {}),
+            }
+            m_ast = evaluate_condition(fg_c["macro_conditions"], macro_facts)
+            r_ast = evaluate_condition(fg_c["re_evaluation_conditions"], macro_facts)
+            md_ast = evaluate_condition(fg_c["mandatory_gates"], macro_facts)
+            fb_ast = evaluate_condition(fg_c["forbidden_conditions"], macro_facts)
+            fb_st = _COND_FAIL if fb_ast.is_pass() else (
+                _COND_PASS if fb_ast.status in (_COND_FAIL, _COND_NA) else fb_ast.status)
+            ast_sts = (m_ast.status, r_ast.status, md_ast.status, fb_st)
+            if _COND_CONFLICT in ast_sts:
+                ast_st = _COND_CONFLICT
+            elif all(s in (_COND_PASS, _COND_NA) for s in ast_sts):
+                ast_st = _COND_PASS
+            elif _COND_FAIL in ast_sts:
+                ast_st = _COND_FAIL
+            else:
+                ast_st = _COND_PENDING
+            ast = {"status": ast_st, "macro": m_ast.status, "reeval": r_ast.status,
+                   "mandatory": md_ast.status, "forbidden": fb_st}
+        except Exception as exc:  # AST cannot be evaluated -> UNKNOWN (fail closed)
+            ast = {"status": "UNKNOWN", "macro": None, "reeval": None, "mandatory": None,
+                   "forbidden": None, "error": f"{type(exc).__name__}: {exc}"}
+
+    sweep_c = col.get("sweep") or {}
+    sd_c = sweep_c.get("shadow_delta") or {}
+    disp_c = col.get("displacement") or {}
+    shift_c = col.get("structure_shift") or {}
+
+    def _tri(v):
+        # Tri-state safety primitives: MISSING (None) stays UNKNOWN for the consolidated gates.
+        # Coercing missing -> False would turn "no data" into an explicit FAIL or a vacuous PASS.
+        return None if v is None else bool(v)
+
+    canonical = {
+        "now_ms": now_c,
+        "confirmation_ts_ms": conf_ts_c,
+        "quote_ts_ms": shared.get("quote_ts_ms"),
+        "feed_reliable": _tri(shared.get("feed_reliable")),
+        "feed_issues": list(shared.get("feed_issues") or []),
+        "connected": _tri(shared.get("connected")),
+        "zone_touched": bool(shared.get("zone_touched")),
+        "session": {
+            "ny_time": str(_sa("ny_time", "")),
+            "kz_ok": _tri(shared.get("kz_ok")),
+            "lunch": None if sess is None else _tri(getattr(sess, "is_ny_lunch", None)),
+            "weekend": None if sess is None else _tri(getattr(sess, "is_weekend_closed", None)),
+            "late_ny": None if sess is None else _tri(getattr(sess, "is_late_ny", None)),
+        },
+        "invalidation": {"status": inv.get("status"), "invalidated": bool(inv.get("invalidated")),
+                         "invalidation_ts_ms": inv.get("invalidation_ts_ms")},
+        "ilos": {"status": ilos.get("status")},
+        "trap": {"status": trap.get("status"), "phase": trap.get("phase"),
+                 "lure_count": None if trap.get("lure_bar_ids") is None else len(trap.get("lure_bar_ids") or ()),
+                 "completion_ts_ms": trap.get("completion_ts_ms")},
+        "collection": {
+            "status": col.get("status"), "grade": col.get("grade"),
+            "collection_ts_ms": col.get("collection_ts_ms"),
+            "sweep_status": sweep_c.get("status"), "sweep_confirmed": _tri(sweep_c.get("confirmed")),
+            "shadow_delta_status": sd_c.get("status"),
+            "displacement_status": disp_c.get("status"), "displacement_confirmed": _tri(disp_c.get("confirmed")),
+            "shift_status": shift_c.get("status"), "shift_confirmed": _tri(shift_c.get("confirmed")),
+        },
+        "ifvg": {"status": ifvg.get("status"), "type4_trap_detected": _tri(ifvg.get("type4_trap_detected")),
+                 "inversion_ts_ms": ifvg.get("inversion_ts_ms")},
+        "pda": {"status": pda.get("status"), "needs_reanalysis": bool(pda.get("needs_reanalysis"))},
+        "model": {"model_id": model.get("model_id"), "support_status": model.get("support_status"),
+                  "status": model.get("status"),
+                  "model_trigger_verified": bool(model.get("model_trigger_verified")),
+                  "execution_price_valid": bool(model.get("execution_price_valid")),
+                  "missed_entry": bool(model.get("missed_entry"))},
+        "risk": {"status": risk.get("status"), "spread_ok": _tri(risk.get("spread_ok"))},
+        "model_filters": {
+            "lrlr_status": (filt.get("model_15_lrlr") or {}).get("status"),
+            "high_resistance_detected": _tri((filt.get("model_16_high_resistance") or {}).get("high_resistance_detected")),
+        },
+        "contract": {
+            "has_identity": isinstance(ident_c, dict) and bool(ident_c),
+            "has_final_gates": isinstance(fg_c, dict) and bool(fg_c),
+            "has_execution_model": isinstance(em, dict) and bool(em),
+            "has_valid_until": isinstance(ident_c, dict) and ("valid_until_ms" in ident_c),
+            "valid_until_ms": ident_c.get("valid_until_ms") if isinstance(ident_c, dict) else None,
+            "original_conviction": ident_c.get("original_conviction") if isinstance(ident_c, dict) else None,
+            "pda_rank": pda_ctx.get("pda_rank") if isinstance(pda_ctx, dict) else None,
+            "collection_grade_required": list(fg_c.get("collection_grade_required") or ()) if isinstance(fg_c, dict) else [],
+            "conviction_required": list(fg_c.get("conviction_required") or ()) if isinstance(fg_c, dict) else [],
+            "required_context_agents": list(mp.get("required_context_agents") or ()),
+        },
+        "live_htf": {"htf_available": bool(htf.get("htf_available")),
+                     "live_htf_aligned": bool(htf.get("live_htf_aligned"))},
+        "ast": ast,
+    }
+
     snapshot = {
+        "canonical": canonical,
         "snapshot_id": shared.get("snapshot_id"),
         "computed_at_ms": shared.get("snapshot_ts_ms"),
         "atr": {"M1": _dec_str(atr_m1), "M5": _dec_str(atr_m5), "period": 14},
@@ -317,6 +457,14 @@ def evaluate_shadow(
                 f"ADVISORY_VETO_WITHOUT_MAPPED_BLOCK:{item['agent']}"
             )
 
+    # Real consolidated evaluation: feature providers + required hard gates (G01..G28) + 33 role
+    # outcomes, all computed from the SAME immutable snapshot and the real reconciled agent output.
+    # This is a genuine alternate path (not a copy of the legacy decision): a required gate that
+    # is FAIL or UNKNOWN makes the consolidated verdict WAIT.
+    consolidated_evaluation = evaluate_consolidated(
+        features, agent_res, unexplained=unexplained_differences,
+    )
+
     proposed_hard_blocks = retained_hard + retained_model_required
     # Proposed decision (production authorization view): identical to legacy unless deterministic
     # checks say strictly WAIT. It can NEVER be more permissive than the champion.
@@ -398,14 +546,30 @@ def evaluate_shadow(
         "emission_allowed": False,
         "would_remove_vetoes": would_remove_vetoes,
         "non_relaxable_classes": list(NON_RELAXABLE_CLASSES),
+        "consolidated_evaluation": consolidated_evaluation,
+        "consolidated_decision": consolidated_evaluation["decision"],
+        "consolidated_required_hard_gates_ok": consolidated_evaluation["required_hard_gates_ok"],
         "telegram_sends": 0,
     }
 
 
 def consolidated_decision_or_fail_closed(legacy_decision: str, shadow: dict) -> str:
-    """Cutover guard: in `consolidated` mode the proposed verdict applies, but the policy can
-    only ever be equal or stricter than the champion. Any unexplained difference => WAIT."""
+    """Cutover guard: in `consolidated` mode the consolidated verdict applies, but the policy can
+    only ever be equal or stricter than the champion. Any unexplained difference => WAIT.
+
+    When a real consolidated evaluation is present (`consolidated_evaluation.version`), an
+    ENTER NOW champion decision is re-authorized ONLY when the consolidated verdict is ENTER NOW
+    and every required hard gate (G01..G28) is PASS. Lifecycle states (INVALIDATED, EXPIRED,
+    NEEDS_NEW_ANALYSIS, MISSED_ENTRY) and WAIT are never promoted: unified_authority stays the
+    single final decision authority."""
     if shadow.get("unexplained_differences"):
+        return "WAIT"
+    ce = shadow.get("consolidated_evaluation")
+    if isinstance(ce, dict) and ce.get("version"):
+        if legacy_decision != "ENTER NOW":
+            return legacy_decision
+        if ce.get("decision") == "ENTER NOW" and ce.get("required_hard_gates_ok") is True:
+            return "ENTER NOW"
         return "WAIT"
     proposed = shadow.get("proposed_decision")
     if legacy_decision == "ENTER NOW" and proposed != "ENTER NOW":
@@ -428,8 +592,15 @@ def record_policy_shadow(
     now_ms: int,
     feature_snapshot: MappingProxyType | None = None,
     policy_mode: str = SHADOW_VALUE,
+    promotion: dict | None = None,
 ) -> dict:
-    """Persist one shadow row. Pure diagnostics: never enqueues outbox, never sends Telegram."""
+    """Persist one shadow row. Pure diagnostics: never enqueues outbox, never sends Telegram.
+
+    `promotion` records a consolidated-mode WAIT -> ENTER NOW authorization performed by
+    `unified_authority` (the single final authority) after the legacy WAIT was caused solely by
+    legacy agent-policy gates the consolidated policy explicitly replaces. It only annotates the
+    diagnostics row; it never emits anything.
+    """
     ident = contract.get("identity") or {}
     setup_id = str(ident.get("setup_id") or "UNKNOWN")
     setup_version = int(ident.get("setup_version") or 1)
@@ -437,6 +608,23 @@ def record_policy_shadow(
         shared, agent_res, decision, legacy_engine_status=engine_status,
         feature_snapshot=feature_snapshot,
     )
+    ce = shadow.get("consolidated_evaluation") or {}
+    reasons_persisted = list(shadow["reasons"])
+    if ce:
+        reasons_persisted.append("CONSOLIDATED:" + json.dumps({
+            "version": ce.get("version"),
+            "decision": ce.get("decision"),
+            "required_hard_gates_ok": ce.get("required_hard_gates_ok"),
+            "required_gates_total": ce.get("required_gates_total"),
+            "required_gates_passed": ce.get("required_gates_passed"),
+            "failed_required": list(ce.get("failed_required") or []),
+            "unknown_required": list(ce.get("unknown_required") or []),
+            "roles_total": ce.get("roles_total"),
+        }, ensure_ascii=False, sort_keys=True))
+    proposed_decision = shadow["proposed_decision"]
+    if promotion is not None:
+        proposed_decision = str(promotion.get("to") or proposed_decision)
+        reasons_persisted.append("PROMOTED:" + json.dumps(promotion, ensure_ascii=False, sort_keys=True))
     row = {
         "shadow_id": f"AGENTPOL:{setup_id}:v{setup_version}:{shared.get('snapshot_id') or now_ms}",
         "setup_id": setup_id,
@@ -451,10 +639,10 @@ def record_policy_shadow(
         "rollback_flag": ROLLBACK_FLAG,
         "legacy_decision": shadow["legacy_decision"],
         "legacy_engine_status": shadow["legacy_engine_status"],
-        "proposed_decision": shadow["proposed_decision"],
-        "decision_changed": int(bool(shadow["decision_changed"])),
+        "proposed_decision": proposed_decision,
+        "decision_changed": int(proposed_decision != shadow["legacy_decision"]),
         "gate_differences_json": json.dumps(shadow["gate_differences"], ensure_ascii=False, sort_keys=True, default=str),
-        "reasons_json": json.dumps(shadow["reasons"], ensure_ascii=False, default=str),
+        "reasons_json": json.dumps(reasons_persisted, ensure_ascii=False, default=str),
         "blocks_classified_json": json.dumps(shadow["block_classifications"], ensure_ascii=False, sort_keys=True, default=str),
         "hard_blocks_lost_json": json.dumps(shadow["hard_blocks_that_would_be_lost"], ensure_ascii=False),
         "unexplained_json": json.dumps(shadow["unexplained_differences"], ensure_ascii=False),

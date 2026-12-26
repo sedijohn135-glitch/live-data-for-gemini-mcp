@@ -73,3 +73,29 @@ jobs:
           done
           echo "=== test_telegram_commands.py ==="
           python -m unittest test_telegram_commands.py
+
+      - name: Run consolidated policy targeted tests
+        run: |
+          echo '$ python -m pytest -q test_agent_policy_consolidation.py test_consolidated_confirmation_wiring.py' > /tmp/consolidated-targeted.log
+          python -m pip install pytest
+          set -o pipefail
+          python -m pytest -q test_agent_policy_consolidation.py test_consolidated_confirmation_wiring.py | tee -a /tmp/consolidated-targeted.log
+          {
+            echo '```text'
+            cat /tmp/consolidated-targeted.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          from pathlib import Path
+          log = Path('/tmp/consolidated-targeted.log').read_text()
+          escaped = log.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print('::notice title=Consolidated targeted pytest evidence::' + escaped)
+          PY
+
+      - name: Upload consolidated targeted test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: consolidated-targeted-pytest-evidence
+          path: /tmp/consolidated-targeted.log
+          if-no-files-found: error
