@@ -456,8 +456,17 @@ class UnifiedV6Pipeline:
         self.db.migrate()
 
     def register_contract(self, execution_json: str | dict, spec: SymbolSpec, now_ms: int,
-                          *, supersede_older: bool = False) -> dict:
-        """Strictly validate & register a v6.1 contract (rejects deprecated 6.0 IDs & conflicts)."""
+                          *, supersede_older: bool = False,
+                          supersede_previous_analyses: bool = False) -> dict:
+        """Strictly validate & register a v6.1 contract (rejects deprecated 6.0 IDs & conflicts).
+
+        Structured watch_v6 opts into ``supersede_previous_analyses``. For a NEW registration,
+        its row and cancellation of older pre-entry analyses of the same symbol commit as one
+        transaction; the existing registration-event write remains post-commit. Scenarios
+        sharing the new analysis' created_at_ms (including LONG and SHORT) are preserved.
+        Validation and idempotent re-registration return/raise before any write. Direct
+        pipeline/replay callers keep the old default.
+        """
         contract = parse_and_validate_contract(execution_json, spec)
         ident = contract["identity"]
         sid, ver = ident["setup_id"], ident["setup_version"]
@@ -470,8 +479,6 @@ class UnifiedV6Pipeline:
                 f"Setup {sid} v{ver} already exists with different contract contents; "
                 "increment setup_version instead of overwriting history."
             )
-        if supersede_older:
-            self.db.supersede_older_versions(sid, ver, now_ms)
         state = {
             "symbol": ident["symbol"],
             "permanent_invalidation": False,
@@ -489,7 +496,7 @@ class UnifiedV6Pipeline:
             # contracts never replay current states as historical notifications).
             "lifecycle_notify_new_contract": True,
         }
-        self.db.upsert_setup({
+        row = {
             "setup_id": sid,
             "setup_version": ver,
             "strategy_version": STRATEGY_VERSION,
@@ -516,7 +523,32 @@ class UnifiedV6Pipeline:
             "contract_json": canon_json,
             "state_json": json.dumps(state, ensure_ascii=False, sort_keys=True),
             "updated_at_ms": now_ms,
-        })
+        }
+        # The production connection uses autocommit (isolation_level=None). Explicitly bracket
+        # the success-first supersession so a storage error cannot leave a new row without its
+        # cancellation, or old zones cancelled without a durable new registration. A caller
+        # that already opened a transaction retains ownership of its commit/rollback.
+        owns_transaction = supersede_previous_analyses and not self.db.conn.in_transaction
+        if owns_transaction:
+            self.db.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if supersede_older:
+                self.db.supersede_older_versions(sid, ver, now_ms)
+            self.db.upsert_setup(row)
+            if supersede_previous_analyses:
+                self.db.cancel_previous_analyses(
+                    ident["symbol"], int(ident["created_at_ms"]), now_ms,
+                    new_setup_id=sid, new_setup_version=ver,
+                )
+            if owns_transaction:
+                self.db.conn.execute("COMMIT")
+        except Exception:
+            if owns_transaction and self.db.conn.in_transaction:
+                self.db.conn.execute("ROLLBACK")
+            raise
+        # Preserve established autocommit storage semantics: once the row is committed, an event
+        # write failure is reported against a persisted registration. A caller-owned transaction
+        # still retains control of this event write and its eventual commit/rollback.
         self.db.record_event(
             f"{sid}:v{ver}:REGISTERED", sid, ver, "SETUP_REGISTERED", now_ms,
             {"symbol": ident["symbol"], "side": ident["side"],
