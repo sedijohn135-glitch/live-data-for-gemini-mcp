@@ -73,9 +73,10 @@ def base_short_contract(
     dynamic_opp_fvg: bool = False,
     min_rr: str = "2.0",
     min_rr_target: str = "TP1",
-    sl: str = "2001.30",
+    # Executable BID 1999.45 -> SL risk $3.05; TP1 reward $6.10 -> exact 2.00R.
+    sl: str = "2002.50",
     inv: str = "2001.00",
-    tp1: str = "1995.50",
+    tp1: str = "1993.35",
     valid_until: str = "2026-12-16T12:00:00-05:00",
     conflict_resolutions: dict | None = None,
     allowed_kzs=None,

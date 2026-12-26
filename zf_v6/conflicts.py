@@ -181,15 +181,15 @@ STRATEGY_CONFLICTS: dict[str, StrategyConflict] = {
     ),
     "C13_XAUUSD_PIP_SIZE": StrategyConflict(
         conflict_id="C13_XAUUSD_PIP_SIZE",
-        title="XAUUSD pip definition ambiguity ($0.10 vs $0.01 vs $1.00)",
+        title="XAUUSD SL pip fixed by operator policy at $0.10",
         source_locations=("ADDITIONS 3 Rule 5", "Module 07.D", "ctrader.py:pipPosition"),
         description=(
-            "ADDITIONS 3 Rule 5 gives XAUUSD SL '10-20 pip (zgjerim deri 25-30 pip)'. Depending on broker/trader "
-            "convention, 1 gold pip is $0.10 (10-20 pip = $1.00-$2.00) or $1.00 (10-20 pip = $10-$20). "
-            "Must read IC Markets cTrader `pipPosition` directly and confirm with operator."
+            "Authorized XAUUSD SL policy is 30-60 pips ($3.00-$6.00), inclusive, with 1 SL pip = $0.10. "
+            "Broker pipPosition never changes this SL conversion. Legacy resolution labels remain schema-compatible "
+            "only; XAU_PIP_1_00 is deprecated and fails closed rather than enabling a $1.00 alternative."
         ),
         allowed_resolutions=("BROKER_PIP_POSITION", "XAU_PIP_0_10", "XAU_PIP_1_00"),
-        proposed_resolution="BROKER_PIP_POSITION from IC Markets SYMBOL_BY_ID metadata (verified explicitly before live cutover).",
+        proposed_resolution="Fixed XAUUSD SL pip $0.10; broker pipPosition is excluded from SL conversion.",
         severity="PARAMETER",
     ),
     "C14_MODULE_03_VS_05_ORDER": StrategyConflict(

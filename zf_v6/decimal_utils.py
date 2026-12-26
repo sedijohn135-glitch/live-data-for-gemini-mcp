@@ -5,6 +5,10 @@ Never use binary float arithmetic for price triggers, RR ratios, FVG midpoints, 
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
+# Fixed XAUUSD SL unit authorized by operator policy. Kept separate from
+# SymbolSpec.pip_size so broker pip_position never changes SL dollar distances.
+XAUUSD_SL_PIP_SIZE = Decimal("0.10")
+
 
 @dataclass(frozen=True)
 class SymbolSpec:

@@ -76,10 +76,10 @@ jobs:
 
       - name: Run consolidated policy targeted tests
         run: |
-          echo '$ python -m pytest -q test_agent_policy_consolidation.py test_consolidated_confirmation_wiring.py test_consolidated_emission_hardening.py' > /tmp/consolidated-targeted.log
+          echo '$ python -m pytest -q test_agent_policy_consolidation.py test_consolidated_confirmation_wiring.py test_consolidated_emission_hardening.py test_xauusd_sl_policy.py' > /tmp/consolidated-targeted.log
           python -m pip install pytest
           set -o pipefail
-          python -m pytest -q test_agent_policy_consolidation.py test_consolidated_confirmation_wiring.py test_consolidated_emission_hardening.py | tee -a /tmp/consolidated-targeted.log
+          python -m pytest -q test_agent_policy_consolidation.py test_consolidated_confirmation_wiring.py test_consolidated_emission_hardening.py test_xauusd_sl_policy.py | tee -a /tmp/consolidated-targeted.log
           {
             echo '```text'
             cat /tmp/consolidated-targeted.log

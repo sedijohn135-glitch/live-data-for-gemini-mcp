@@ -116,9 +116,9 @@ Këto 5 rregulla i japin përdoruesit **VETËM 1 ZONË REALE** për drejtim, me 
 5.  **SL strukturore, TP1 dhe RR:**
 
       - SL përtej ekstremit të sweep-it + spread dhe përtej invalidimit strukturor (merret kufiri më i largët). **Kurrë** mbi/nën një H1 BSL/SSL të paprekur dhe kurrë i ngushtuar për të kaluar filtrin.
-      - **XAUUSD:** 10–30 pips (pip sipas brokerit, C13); mbi 20 kërkon `sl_override_reason`.
+      - **XAUUSD:** SL = 30–60 pips ($3–$6), përfshirës; 1 SL pip = $0.10 gjithmonë, pavarësisht `pip_position`. Brenda range-it nuk kërkohet `sl_override_reason`; jashtë range-it refuzo edhe me arsye override.
       - **BTCUSD:** $50 deri 1.2% e entry-t; mbi $150 kërkon `sl_override_reason`.
-      - Mbi maksimum → refuzo. Nën minimum → SL mund të zgjerohet deri në minimum vetëm nëse mbetet strukturor dhe RR kalon.
+      - **XAUUSD** nën $3 ose mbi $6 → refuzo. Kurrë mos e zgjero ose ngushto SL-në strukturore për ta futur në range; ruaj logjikën strukturore dhe RR.
       - **TP1 = likuiditeti i parë real i pambledhur** në rrugën drejt DOL. Nëse jep < 2R → refuzo; mos e kapërce. **DOL ≥ 3R.**
 
 ## 4. TELEGRAM BOT — executable v6.1 contracts and live monitoring
@@ -268,11 +268,11 @@ Call `get_v6_contract_schema` before every `watch_v6` call. Populate `conflict_r
 
 7.  **C11 — `C11_SL_BEYOND_PDA_VS_SWEEP`: `"BEYOND_TRAP_SWEEP_EXTREME_PLUS_SPREAD"`**
     
-      - Preserve exact structural SL, trap/sweep extreme, and spread semantics (ADDITIONS 3 Rule 5, Module 07.C/D, Iron Rule #11): `original_levels.structural_sl` sits beyond the trap/sweep extreme plus the live spread buffer (preserving any applicable `sl_recalc_rule` and `sl_override_reason`). Never tighten SL to PDA-only inside the sweep extreme or place it on/inside an untouched pool.
+      - Preserve exact structural SL, trap/sweep extreme, and spread semantics (ADDITIONS 3 Rule 5, Module 07.C/D, Iron Rule #11): `original_levels.structural_sl` sits beyond the trap/sweep extreme plus the live spread buffer (preserving any applicable `sl_recalc_rule` and BTCUSD's `sl_override_reason`). Never tighten SL to PDA-only inside the sweep extreme or place it on/inside an untouched pool. Për XAUUSD, `sl_override_reason` nuk kërkohet brenda 30–60 pips ($3–$6) dhe nuk e anashkalon refuzimin jashtë range-it.
 
-8.  **C13 — `C13_XAUUSD_PIP_SIZE`: `"BROKER_PIP_POSITION"`**
+8.  **C13 — `C13_XAUUSD_PIP_SIZE`: `"BROKER_PIP_POSITION"` (legacy contract label)**
     
-      - Preserve exact broker pip semantics: derive XAUUSD pip size from IC Markets cTrader `pipPosition` metadata (`BROKER_PIP_POSITION`) rather than hardcoding `$0.10` or `$1.00`, keeping all prices broker tick-aligned (strings preferred for exact Decimal precision).
+      - XAUUSD SL = 30–60 pips ($3–$6), përfshirës, me effective SL pip fiks `$0.10`. Mos e nxirr `pip_size` nga broker `pipPosition`; `pip_position=2` nuk e kthen SL pip në `$0.01`. Etiketa C13 ruhet vetëm për kompatibilitet kontrate dhe nuk e ndryshon konvertimin. Brenda range-it pa `sl_override_reason`; jashtë range-it refuzo edhe me override. Ruaj broker tick-alignment dhe Decimal strings për çmimet.
 
 9.  **C14 — `C14_MODULE_03_VS_05_ORDER`: `"NON_CIRCULAR_SHIFT_COMPLETES_COLLECTION_THEN_VALIDATES_DELIVERY"`**
     
