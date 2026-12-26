@@ -42,6 +42,11 @@ from .conflicts import unresolved_conflict_entries
 from .contract import is_legacy_contract, parse_and_validate_contract
 from .db import ZFDatabase
 from .decimal_utils import SymbolSpec, fmt_price, fmt_ratio, to_decimal
+from .emission_authority import (
+    authorization_row,
+    build_consolidated_provenance,
+    validate_consolidated_provenance,
+)
 from . import lifecycle_notify as ln
 from .market_feed import Bar, Tick, executable_quote
 from .shared_facts import build_shared_facts
@@ -886,6 +891,27 @@ class UnifiedV6Pipeline:
         else:
             decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
 
+        # These are the existing final invariants, computed once for both the normal path and
+        # the consolidated WAIT->ENTER NOW promotion.  They are evidence, not a new strategy gate.
+        final_invariants_valid = (
+            not inv_res["invalidated"]
+            and not expired
+            and not ilos_res["needs_reanalysis"]
+            and not pda_res["needs_reanalysis"]
+            and not model_res.get("missed_entry")
+            and bool(shared["feed_reliable"])
+            and not hard_safety_issues
+            and risk_res["status"] == PASS
+            and model_res["status"] == PASS
+            and not is_dup
+            and not agent_res.get("supervisor_stuck")
+            and bool(setup_valid)
+            and bool(confirmation_complete)
+            and bool(execution_valid)
+            and tick is not None
+            and shared.get("quote_ts_ms") is not None
+        )
+
         # 5. Agent Policy Consolidation (separate PR, single flag ZF_V6_AGENT_POLICY):
         #    - legacy       : champion decision only (unchanged default);
         #    - shadow       : champion decides; proposed consolidated verdict is recorded in
@@ -919,19 +945,6 @@ class UnifiedV6Pipeline:
                         # the consolidated verdict is a full 28/28 PASS. Strategy/data/risk/news/
                         # spread/feed/invalidation/contract/freshness/final-invariant failures
                         # are never replaceable (see UPGRADEABLE_POLICY_WAIT_GATES).
-                        final_invariants_valid = (
-                            not inv_res["invalidated"]
-                            and not expired
-                            and not ilos_res["needs_reanalysis"]
-                            and not pda_res["needs_reanalysis"]
-                            and not model_res.get("missed_entry")
-                            and bool(shared["feed_reliable"])
-                            and not hard_safety_issues
-                            and risk_res["status"] == PASS
-                            and model_res["status"] == PASS
-                            and not is_dup
-                            and not agent_res.get("supervisor_stuck")
-                        )
                         blockers = _consolidated_wait_promotion_reasons(
                             legacy_decision=legacy_decision,
                             legacy_eng_status=legacy_eng_status,
@@ -1015,6 +1028,40 @@ class UnifiedV6Pipeline:
             if policy_shadow is not None:
                 policy_shadow["consolidated_promotion"] = policy_promotion
 
+        # Consolidated emission has an explicit, independently checkable proof contract.  A
+        # missing/failed proof revokes the candidate before any outbox or signal write.
+        emission_provenance: dict | None = None
+        if policy_mode == CONSOLIDATED_VALUE:
+            if enter_now and tick is not None and tg_text is not None:
+                emission_provenance = build_consolidated_provenance(
+                    setup_id=setup_id, setup_version=setup_version, symbol=symbol, dedup_key=dedup_key,
+                    execution_event_key=exec_event_key, rearm_attempt=rearm_n,
+                    snapshot_id=shared.get("snapshot_id"), event_id=shared.get("event_id"),
+                    side=side, mode=self.config.mode, telegram_text=tg_text,
+                    quote_ts_ms=shared.get("quote_ts_ms"), confirmation_ts_ms=eff_conf_ts or now_ms,
+                    executable_price=risk_res.get("executable_price"), bid=tick.bid, ask=tick.ask,
+                    consolidated_evaluation=(policy_shadow or {}).get("consolidated_evaluation") or {},
+                    inspector_result=inspector_res, final_invariants_valid=final_invariants_valid,
+                    already_alerted=is_dup, now_ms=now_ms,
+                )
+                proof_ok, proof_reason = validate_consolidated_provenance(
+                    emission_provenance, setup_id=setup_id, setup_version=setup_version, dedup_key=dedup_key,
+                    symbol=symbol, side=side, mode=self.config.mode, telegram_text=tg_text,
+                )
+                if not proof_ok:
+                    decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
+                    enter_now = False
+                    tg_text = None
+                    blocking.append(f"CONSOLIDATED_PROVENANCE=FAIL: {proof_reason}")
+            # Directly constructed configs do not pass through load_config's normalization.
+            # Never turn an invalid consolidated 'live' config into a pending outbox row.
+            if (self.config.mode == "live" and self.config.live_enter_now_enabled
+                    and self.config.operating_mode != "UNIFIED_LIVE"):
+                decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
+                enter_now = False
+                tg_text = None
+                blocking.append("CONSOLIDATED_LIVE_CONFIG=FAIL: OPERATING_MODE must be UNIFIED_LIVE")
+
         outbox_item: dict | None = None
         should_enqueue = False
         should_emit_live = False
@@ -1051,37 +1098,55 @@ class UnifiedV6Pipeline:
                 "created_at_ms": now_ms,
                 "updated_at_ms": now_ms,
             }
+            # Keep the legacy ledger write byte-for-byte compatible; consolidated mode uses
+            # the atomic three-write method below and cannot fall back to a partial emission.
+            # zf_signals also uniquely constrains (setup, version, execution_event_key), so a
+            # consolidated re-arm needs the same :aN attempt suffix as its outbox dedup key.
+            # trigger_summary/evidence retain the original break and market event identities.
+            signal_execution_event_key = (
+                f"{exec_event_key}:a{rearm_n}"
+                if policy_mode == CONSOLIDATED_VALUE and rearm_n else exec_event_key
+            )
+            signal_record = {
+                "dedup_key": dedup_key, "setup_id": setup_id, "setup_version": setup_version,
+                "execution_event_key": signal_execution_event_key, "symbol": symbol, "side": side,
+                "mode": self.config.mode, "executable_price": risk_res["executable_price"],
+                "quote_side": risk_res["quote_side"], "sl": risk_res["sl"], "tp1": risk_res["tp1"],
+                "tp2": risk_res.get("tp2"), "tp3": risk_res.get("tp3"),
+                "live_rr": risk_res["live_rr_target"] or risk_res["live_rr_tp1"],
+                "spread": risk_res["spread"], "primary_model_id": model_res["model_id"],
+                "primary_model_name": model_res["model_name"],
+                "execution_method": model_res["execution_method"],
+                "trigger_summary": exec_event_key, "collection_grade": col_res["grade"],
+                "conviction": live_conviction, "confirmation_ts_ms": eff_conf_ts or now_ms,
+                "signal_ts_ms": now_ms, "telegram_text": tg_text, "delivered_at_ms": None,
+                "evidence_json": json.dumps({
+                    "paper_only_assumptions": shared["paper_assumptions"],
+                    "valid_entry_range": vr, "quote_ts_ms": shared["quote_ts_ms"],
+                    "event_id": shared["event_id"], "snapshot_id": shared["snapshot_id"],
+                    "first_eligible_event_id": state.get("first_eligible_event_id"),
+                    "first_eligible_quote": state.get("first_eligible_quote"),
+                    "first_eligible_timestamp": state.get("first_eligible_timestamp"),
+                }, default=str),
+                "shadow_legacy_comparison_json": None, "created_at_ms": now_ms,
+            }
             if persist:
-                enq = self.db.enqueue_outbox(outbox_item)
+                if policy_mode == CONSOLIDATED_VALUE:
+                    if emission_provenance is None:
+                        raise RuntimeError("consolidated emission missing UnifiedAuthority provenance")
+                    enq = self.db.enqueue_consolidated_emission(
+                        outbox_item, signal_record, authorization_row(emission_provenance, now_ms=now_ms),
+                    )
+                else:
+                    enq = self.db.enqueue_outbox(outbox_item)
                 should_enqueue = enq
                 should_emit_live = bool(enq and outbox_state == "PENDING")
                 if enq:
                     state["first_eligible_event_ts_ms"] = first_eligible_ts
                     state["alerted_dedup_key"] = dedup_key
-                    # Also insert into zf_signals ledger for full backward compatibility
-                    self.db.insert_signal({
-                        "dedup_key": dedup_key, "setup_id": setup_id, "setup_version": setup_version,
-                        "execution_event_key": exec_event_key, "symbol": symbol, "side": side,
-                        "mode": self.config.mode, "executable_price": risk_res["executable_price"],
-                        "quote_side": risk_res["quote_side"], "sl": risk_res["sl"], "tp1": risk_res["tp1"],
-                        "tp2": risk_res.get("tp2"), "tp3": risk_res.get("tp3"),
-                        "live_rr": risk_res["live_rr_target"] or risk_res["live_rr_tp1"],
-                        "spread": risk_res["spread"], "primary_model_id": model_res["model_id"],
-                        "primary_model_name": model_res["model_name"],
-                        "execution_method": model_res["execution_method"],
-                        "trigger_summary": exec_event_key, "collection_grade": col_res["grade"],
-                        "conviction": live_conviction, "confirmation_ts_ms": eff_conf_ts or now_ms,
-                        "signal_ts_ms": now_ms, "telegram_text": tg_text, "delivered_at_ms": None,
-                        "evidence_json": json.dumps({
-                            "paper_only_assumptions": shared["paper_assumptions"],
-                            "valid_entry_range": vr, "quote_ts_ms": shared["quote_ts_ms"],
-                            "event_id": shared["event_id"], "snapshot_id": shared["snapshot_id"],
-                            "first_eligible_event_id": state.get("first_eligible_event_id"),
-                            "first_eligible_quote": state.get("first_eligible_quote"),
-                            "first_eligible_timestamp": state.get("first_eligible_timestamp"),
-                        }, default=str),
-                        "shadow_legacy_comparison_json": None, "created_at_ms": now_ms,
-                    })
+                    if policy_mode != CONSOLIDATED_VALUE:
+                        # Also insert into zf_signals ledger for full backward compatibility.
+                        self.db.insert_signal(signal_record)
             else:
                 should_enqueue = True
                 should_emit_live = (outbox_state == "PENDING")
@@ -1206,6 +1271,8 @@ class UnifiedV6Pipeline:
             "agent_policy_shadow": policy_shadow,
             "total_modules_accounted": agent_res["total_modules_accounted"],
         }
+        if policy_mode == CONSOLIDATED_VALUE:
+            evidence["emission_provenance"] = emission_provenance
 
         return UnifiedOutcome(
             setup_id=setup_id,

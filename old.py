@@ -119,7 +119,26 @@ def _text_mentions_any(text, corr_ids):
     return False
 
 
-async def flush(box, now, send_fn, save_fn):
+def is_v6_enter_now_text(text):
+    """Identify an entry-ticket layout for suppression, never grant strategy authority.
+
+    The green confirmation title is shared by V6 and V13.  Consolidated V13 messages are routed
+    by their trusted record/queue path, not exempted by a title/source label.  ILOS/QM use HYR
+    TANI and unrelated reports do not match these exact ticket layouts.  The known late-delivery
+    prefix is stripped so it cannot disguise the original ticket.
+    """
+    text = str(text or "")
+    lines = text.splitlines()
+    if lines and lines[0].strip().startswith("⚠️ I VONUAR "):
+        lines = lines[1:]
+    first = lines[0].strip() if lines else ""
+    if first.startswith("🟢 REAL CONFIRMATION — ENTER NOW"):
+        return True
+    return (first.startswith("MULTISNIPER07 v6.") and len(lines) > 1
+            and lines[1].strip() == "REAL CONFIRMATION — ENTER NOW")
+
+
+async def flush(box, now, send_fn, save_fn, *, consolidated_single_authority=False, outbox_key="outbox"):
     """The queued messages, oldest first, until Telegram refuses one (it is retried at the next look); a message
     that waited 2+ minutes says so.
 
@@ -127,18 +146,26 @@ async def flush(box, now, send_fn, save_fn):
     contract (its text carries a persisted correlation id, e.g. "Setup ID: <setup_id>:v<version>")
     is dropped unsent - including messages queued before a service restart. Unified v6.1 is the
     sole user-facing Telegram authority for correlated contracts; non-correlated legacy-flat
-    messages keep their exact existing behavior."""
-    while box["outbox"]:
-        queued, msg = box["outbox"][0]
+    messages keep their exact existing behavior.  When consolidated_single_authority is true,
+    independent V6 ENTER NOW tickets are also dropped before transport.  Trusted consolidated
+    V13 entries use a separate queue/sender; no V13 text label exempts the generic boundary."""
+    outbox = box[outbox_key]
+    while outbox:
+        queued, msg = outbox[0]
+        if consolidated_single_authority and is_v6_enter_now_text(msg):
+            box["suppressedConsolidatedLegacy"] = int(box.get("suppressedConsolidatedLegacy") or 0) + 1
+            outbox.pop(0)
+            save_fn()
+            continue
         corr_ids = _unified_correlated_texts(box)
         if corr_ids and _text_mentions_any(msg, corr_ids):
             log_suppressed = box.setdefault("suppressedCorrelated", 0)
             box["suppressedCorrelated"] = int(log_suppressed) + 1
-            box["outbox"].pop(0)
+            outbox.pop(0)
             save_fn()
             continue
         late = (now - queued) // MIN
         if not await send_fn(f"⚠️ I VONUAR {late} min (Telegram nuk e mori në kohë)\n{msg}" if late >= 2 else msg):
             break
-        box["outbox"].pop(0)
+        outbox.pop(0)
         save_fn()

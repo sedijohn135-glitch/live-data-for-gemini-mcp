@@ -115,8 +115,9 @@ def main():
     for t, k, st, d, score in timeline:
         label = k.split(":")[-1]
         print(f"  {hm(t)}  {label}  {st:<26} {d or '':<12} score {score}")
-    print(f"\n{len(box['outbox'])} Telegram message(s) (simulation: not sent):")
-    for t, text in box["outbox"]:
+    pending = list(box["outbox"]) + list(box.get(state.CONSOLIDATED_V13_OUTBOX) or [])
+    print(f"\n{len(pending)} Telegram message(s) (simulation: not sent):")
+    for t, text in pending:
         print(f"\n--- queued {hm(t)} ---\n{text}")
 
 

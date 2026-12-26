@@ -25,6 +25,7 @@ from .conflicts import resolve_conflict, unresolved_conflict_entries
 from .contract import is_legacy_contract, parse_and_validate_contract
 from .db import ZFDatabase
 from .decimal_utils import SymbolSpec, fmt_price, to_decimal
+from .emission_authority import is_consolidated_config
 from .fvg import evaluate_opposing_fvg_gate
 from .market_feed import (
     Bar,
@@ -749,6 +750,17 @@ class ZeroFloatEngine:
             engine_status = "WATCHING"
             zf_status = PENDING
 
+        # ZeroFloatEngine is a legacy/independent API, not UnifiedAuthority.  It may still
+        # analyze in consolidated mode, but it may not create a signal ledger row or an
+        # emission outcome without the consolidated proof owned by unified_authority.
+        independent_consolidated = is_consolidated_config(self.config)
+        if independent_consolidated and engine_status == "EXECUTABLE_ALERTED":
+            engine_status = "WATCHING"
+            zf_status = PENDING
+            blocking.append(
+                "CONSOLIDATED_AUTHORITY_REQUIRED: ZeroFloatEngine cannot independently store or emit V6 ENTER NOW"
+            )
+
         # Assemble evidence snapshot
         evidence = {
             "setup_id": setup_id,
@@ -781,7 +793,7 @@ class ZeroFloatEngine:
         tg_text: str | None = None
         sig_record: dict | None = None
         should_emit = False
-        if all_gates_pass and tick is not None and exec_price_d is not None:
+        if all_gates_pass and tick is not None and exec_price_d is not None and not independent_consolidated:
             exec_event_key = wb["break_candle_id"] if wb else f"CONF:{conf_ts_ms}"
             dedup_key = f"{setup_id}:v{setup_version}:{exec_event_key}"
             tg_text = format_telegram_signal(

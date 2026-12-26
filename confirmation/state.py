@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from .agents import supervisor
 from .agents.accountant import daily_guard, made, new_score
 from .agents.final import SPEC as FINAL
-from .contract import MIN
+from .contract import MIN, is_v13
 
 log = logging.getLogger("confirmation")
 
@@ -64,6 +64,7 @@ COOLDOWN = 10 * MIN    # at least this between two non-critical messages of one 
 CAP = 8                # non-critical messages per setup; critical ones (touch, ENTER NOW, endings) always go
 KEEP = 24 * 60 * MIN   # finished records stay this long for the status, then go
 OUTBOX = 50
+CONSOLIDATED_V13_OUTBOX = "consolidatedV13Outbox"  # trusted V13-record path; additive only when used
 
 
 class IllegalTransition(ValueError):
@@ -94,6 +95,14 @@ def ensure_state(root):
     if not isinstance(box.get("files"), dict):
         box["files"] = {}
     box["outbox"][:] = [m for m in box["outbox"] if isinstance(m, list) and len(m) == 2][-OUTBOX:]
+    if CONSOLIDATED_V13_OUTBOX in box:
+        # Present only after a consolidated V13 record used the trusted path.  Keep restart
+        # recovery additive without changing the shape of every legacy confirmation box.
+        if not isinstance(box[CONSOLIDATED_V13_OUTBOX], list):
+            box[CONSOLIDATED_V13_OUTBOX] = []
+        box[CONSOLIDATED_V13_OUTBOX][:] = [
+            m for m in box[CONSOLIDATED_V13_OUTBOX] if isinstance(m, list) and len(m) == 2
+        ][-OUTBOX:]
     return box
 
 
@@ -212,15 +221,22 @@ def apply(box, rec, ev, now, cfg):
     # state machine run unchanged; only the notification + dispatched-alert bookkeeping are suppressed.
     sole_unified = (to == "CONFIRMED_ENTRY" and getattr(cfg, "unified_single_authority", False)
                     and (rec.get("shadowCorrelationId") or rec["setup"].get("shadowCorrelationId")))
+    # Consolidated policy is a stricter, explicit cutover boundary: every independent V6
+    # confirmation may still reach CONFIRMED_ENTRY for analysis, but none may queue/send its own
+    # ENTER NOW.  V13 is a separate strategy and retains its existing behavior.
+    consolidated_entry = (to == "CONFIRMED_ENTRY"
+                          and getattr(cfg, "consolidated_single_authority", False))
+    consolidated_sole = consolidated_entry and not is_v13(rec)
+    consolidated_v13 = consolidated_entry and is_v13(rec)
     # Task 21 cutover: Unified v6.1 is the sole user-facing Telegram authority for correlated
     # contracts in EVERY operating mode - the legacy pipeline keeps evaluating, supervising and
     # persisting, but sends ZERO Telegram messages for correlated records (registration/follow,
     # WAIT, CONFIRMED_ENTRY/ENTER NOW, MISSED MOVE, INVALIDATED/CANCELLED, EXPIRED).
     correlated = is_unified_correlated(box, rec)
-    if sole_unified or correlated:
+    if sole_unified or consolidated_sole or correlated:
         fin["shouldNotifyTelegram"] = False
     if to == "CONFIRMED_ENTRY":
-        if not (sole_unified or correlated):
+        if not (sole_unified or consolidated_sole or correlated):
             rec["enterSent"] = True
             made(box, "enter", now)
             ev["message"] += daily_guard(box, now)  # a risk note, never a block
@@ -228,21 +244,25 @@ def apply(box, rec, ev, now, cfg):
         if not correlated:
             made(box, "other", now)
     if fin["shouldNotifyTelegram"]:
-        queue(box, rec, ev["message"], now, terminal=to in TERMINAL, key=key_of(fin, cfg))
+        queue(box, rec, ev["message"], now, terminal=to in TERMINAL, key=key_of(fin, cfg),
+              consolidated_v13=consolidated_v13)
     if (rec["state"], rec["decision"]) == before and not fin["shouldNotifyTelegram"]:
         return None
     return {"state": rec["state"], "from": before[0], "decision": rec["decision"], "score": rec["score"],
             "confidence": rec["confidence"], "notified": fin["shouldNotifyTelegram"]}
 
 
-def queue(box, rec, text, now, terminal=False, key=None):
+def queue(box, rec, text, now, terminal=False, key=None, consolidated_v13=False):
     if is_unified_correlated(box, rec):
         # Task 21: a correlated record never produces a legacy Telegram message (not even a
         # queued one) - Unified owns every user-facing lifecycle notification for it. State
         # evaluation and persistence above are unchanged.
         return
-    box["outbox"].append([now, text])
-    del box["outbox"][:-OUTBOX]
+    # V13 origin comes from this trusted record, not from parsing its Telegram title.  Only the
+    # explicit consolidated cutover uses the additive queue; legacy/shadow layout is untouched.
+    outbox = box.setdefault(CONSOLIDATED_V13_OUTBOX, []) if consolidated_v13 else box["outbox"]
+    outbox.append([now, text])
+    del outbox[:-OUTBOX]
     rec["sent"] += 1
     if not terminal:
         rec.update(lastKey=key, lastSent=now, pending=None)

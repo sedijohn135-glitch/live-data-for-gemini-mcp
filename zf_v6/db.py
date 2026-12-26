@@ -194,6 +194,12 @@ class ZFDatabase:
             (delivered_at_ms, dedup_key),
         )
 
+    def get_signal(self, dedup_key: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM zf_signals WHERE dedup_key = ?", (dedup_key,)
+        ).fetchone()
+        return dict(row) if row else None
+
     def list_signals(self, symbol: str | None = None, setup_id: str | None = None) -> list[dict]:
         clauses, params = [], []
         if symbol:
@@ -276,6 +282,64 @@ class ZFDatabase:
             item,
         )
         return cur.rowcount == 1
+
+    def enqueue_consolidated_emission(self, item: dict[str, Any], signal: dict[str, Any],
+                                      authorization: dict[str, Any]) -> bool:
+        """Atomically stage one consolidated outbox row, signal, and authority proof.
+
+        Consolidated mode has no legacy fallback: if any of the three writes fails or the
+        dedup key already exists, the transaction is rolled back and nothing is dispatchable.
+        Legacy/shadow callers continue to use ``enqueue_outbox``/``insert_signal`` unchanged.
+        """
+        # Validate the complete bundle before opening the write transaction.  This local import
+        # avoids making the low-level database module part of policy initialization.
+        from .emission_authority import validate_persisted_emission_identity
+        valid, reason = validate_persisted_emission_identity(authorization, item, signal)
+        if not valid:
+            raise ValueError(f"invalid consolidated emission bundle: {reason}")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self.enqueue_outbox(item):
+                self.conn.execute("ROLLBACK")
+                return False
+            if not self.insert_signal(signal):
+                raise RuntimeError("consolidated signal dedup conflict; emission rolled back")
+            self.conn.execute(
+                """
+                INSERT INTO zf_emission_authorizations (
+                    dedup_key, setup_id, setup_version, authority, policy_mode,
+                    snapshot_id, provenance_json, created_at_ms
+                ) VALUES (
+                    :dedup_key, :setup_id, :setup_version, :authority, :policy_mode,
+                    :snapshot_id, :provenance_json, :created_at_ms
+                )
+                """,
+                authorization,
+            )
+            self.conn.execute("COMMIT")
+            return True
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+
+    def get_emission_authorization(self, dedup_key: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM zf_emission_authorizations WHERE dedup_key = ?", (dedup_key,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_emission_authorizations(self, setup_id: str | None = None) -> list[dict]:
+        if setup_id is None:
+            rows = self.conn.execute(
+                "SELECT * FROM zf_emission_authorizations ORDER BY created_at_ms, dedup_key"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM zf_emission_authorizations WHERE setup_id = ? ORDER BY created_at_ms, dedup_key",
+                (setup_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_outbox(self, outbox_id: str) -> dict | None:
         row = self.conn.execute("SELECT * FROM zf_outbox WHERE outbox_id = ?", (outbox_id,)).fetchone()
