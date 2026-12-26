@@ -2285,7 +2285,9 @@ async def _run_watch_v6(
         except Exception:
             existed_before = None
         try:
-            contract = engine.register_contract(execution_json, spec, now)
+            contract = engine.register_contract(
+                execution_json, spec, now, supersede_previous_analyses=True,
+            )
         except Exception as exc:
             # Task 23: log storage/unexpected failures WITH the traceback (that is what the
             # production log is for); an ordinary contract rejection is a normal user-facing

@@ -263,6 +263,35 @@ class ZFDatabase:
         )
         return cur.rowcount
 
+    def cancel_previous_analyses(self, symbol: str, analysis_created_at_ms: int, now_ms: int, *,
+                                 new_setup_id: str, new_setup_version: int) -> int:
+        """Cancel older, not-yet-entered v6 analyses of one symbol only.
+
+        ``created_at_ms`` is the analysis grouping key supplied by the structured watch_v6
+        contract: scenarios of one analysis share it, so both LONG and SHORT survive. Only
+        the two pre-entry active states are eligible; EXECUTABLE_ALERTED and every terminal
+        state are deliberately excluded. Only these zf_setups lifecycle fields change; V13,
+        zf_post_signal, zf_signals, outbox delivery, entry-gate logic, and order placement are
+        never touched.
+        """
+        cur = self.conn.execute(
+            """
+            UPDATE zf_setups
+            SET engine_status = 'CANCELLED',
+                execution_valid = 0,
+                zero_float_status = 'DENIED',
+                updated_at_ms = ?,
+                needs_reanalysis_reason = ?
+            WHERE symbol = ?
+              AND created_at_ms < ?
+              AND engine_status IN ('WATCHING', 'CONFIRMED_AWAITING_ENTRY')
+              AND NOT (setup_id = ? AND setup_version = ?)
+            """,
+            (now_ms, f"superseded by {new_setup_id} v{new_setup_version}", symbol.upper(),
+             analysis_created_at_ms, new_setup_id, new_setup_version),
+        )
+        return cur.rowcount
+
     def enqueue_outbox(self, item: dict[str, Any]) -> bool:
         """Transactional idempotent outbox insert. Returns True if newly enqueued."""
         cur = self.conn.execute(
