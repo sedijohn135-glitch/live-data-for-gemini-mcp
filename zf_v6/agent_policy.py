@@ -273,7 +273,8 @@ def build_shared_feature_snapshot(shared: dict) -> MappingProxyType:
             "required_context_agents": list(mp.get("required_context_agents") or ()),
         },
         "live_htf": {"htf_available": bool(htf.get("htf_available")),
-                     "live_htf_aligned": bool(htf.get("live_htf_aligned"))},
+                     # Preserve UNKNOWN (None) through the immutable/JSON snapshot boundary.
+                     "live_htf_aligned": htf.get("live_htf_aligned")},
         "ast": ast,
     }
 

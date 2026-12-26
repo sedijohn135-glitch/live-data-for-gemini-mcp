@@ -9,13 +9,15 @@ Resolves Module 03 vs Module 05 circularity explicitly (C14):
                     on explicit `mss_timeframes` with `mss_timeframe_operator` (no guessing AND vs OR).
 
 Collection Grading (Module 03.B & C09 conflict guard):
-  A: 3/3 + HTF aligned
-  B: 3/3 + no HTF alignment (blocked if C09 requires HTF alignment for B!)
+  A: 3/3 + HTF aligned (affirmative True only)
+  B: 3/3 + no affirmative HTF alignment; False follows C09, while None/UNKNOWN
+     remains non-PASS and non-authorized even if conflicted HTF is allowed
   C: 2/3 (BLOCKED — insufficient)
   D: <=1/3 (BLOCKED — invalid)
 """
 from decimal import Decimal
 
+from .conditions import UNKNOWN
 from .conflicts import resolve_conflict
 from .decimal_utils import to_decimal
 from .fvg import detect_fvg_at
@@ -482,7 +484,7 @@ def evaluate_collection(
     contract: dict,
     bars_by_tf: dict[str, list[Bar]],
     *,
-    htf_aligned: bool,
+    htf_aligned: bool | None,
     lure_bar_ids: set[str] | None = None,
     type4_trap_active: bool = False,
 ) -> dict:
@@ -673,7 +675,8 @@ def evaluate_collection(
     # Grade classification (A/B/C/D)
     c09_res = resolve_conflict(resolutions, "C09_CONVICTION_B_HTF_ALIGNMENT")
     if steps_met == 3 and order_ok:
-        grade = "A" if htf_aligned else "B"
+        # None is UNKNOWN, not a False opposing fact and never an A upgrade.
+        grade = "A" if htf_aligned is True else "B"
     elif steps_met == 2:
         grade = "C"
     else:
@@ -698,7 +701,14 @@ def evaluate_collection(
         authorized = True
         reason = "Collection Grade A (3/3 ordered + HTF aligned)"
     elif grade == "B":
-        if c09_res == "ALLOW_CONFLICTED_HTF_WITH_GRADE_B":
+        if htf_aligned is None:
+            # Unknown/neutral/missing evidence cannot be authorized by C09's
+            # conflict allowance. Keep the setup re-evaluable rather than turning
+            # absent evidence into either a PASS or an affirmative FAIL.
+            overall = UNKNOWN
+            authorized = False
+            reason = "Collection Grade B pending: HTF alignment is UNKNOWN (missing or non-directional evidence)"
+        elif c09_res == "ALLOW_CONFLICTED_HTF_WITH_GRADE_B":
             overall = "PASS"
             authorized = True
             reason = "Collection Grade B (3/3 ordered; HTF non-aligned explicitly allowed via C09)"

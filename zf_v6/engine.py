@@ -27,6 +27,7 @@ from .db import ZFDatabase
 from .decimal_utils import SymbolSpec, fmt_price, to_decimal
 from .emission_authority import is_consolidated_config
 from .fvg import evaluate_opposing_fvg_gate
+from .htf_facts import aggregate_alignment, bias_alignment
 from .market_feed import (
     Bar,
     Tick,
@@ -151,14 +152,17 @@ def _evaluate_ilos(contract: dict, bars_by_tf: dict[str, list[Bar]], extra_facts
             break
 
     # HTF directional alignment (does NOT authorize trade alone — only a context input!).
-    # Tri-state like the live shared-facts producer: a contract-declared "UNKNOWN" bias is
-    # unavailable data -> None (UNKNOWN), never an affirmative False that could satisfy
-    # equals:false in thesis_invalidation_conditions. Declared NEUTRAL/UNCLEAR/opposite stay False.
-    want_bias = "BULLISH" if side == "LONG" else "BEARISH"
-    d1_ok = None if ilos["d1_bias"] == "UNKNOWN" else ilos["d1_bias"] == want_bias
-    h4_ok = None if ilos["h4_bias"] == "UNKNOWN" else ilos["h4_bias"] == want_bias
-    h1_ok = None if ilos["h1_bias"] == "UNKNOWN" else ilos["h1_bias"] == want_bias
-    htf_aligned = (d1_ok or h4_ok) and (ilos["thesis_direction"] == side) and (ilos["h4_bias"] != ("BEARISH" if side == "LONG" else "BULLISH"))
+    # Declared NEUTRAL/UNCLEAR/UNKNOWN are non-directional/unavailable evidence (None),
+    # never affirmative opposition. Only the opposite directional bias is False.
+    d1_ok = bias_alignment(ilos["d1_bias"], side)
+    h4_ok = bias_alignment(ilos["h4_bias"], side)
+    h1_ok = bias_alignment(ilos["h1_bias"], side)
+    htf_aligned = aggregate_alignment(d1_ok, h4_ok, h1_ok)
+    # The duplicate engine historically included thesis direction in its aggregate;
+    # retain that rule without allowing None to be coerced to either boolean.
+    thesis_matches = ilos["thesis_direction"] == side
+    if not thesis_matches:
+        htf_aligned = False
 
     # Note: strictly reject H4-only logic — D1/thesis direction/HTF conditions must also hold
     htf_facts = {
@@ -213,7 +217,10 @@ def _evaluate_ilos(contract: dict, bars_by_tf: dict[str, list[Bar]], extra_facts
         return {
             "status": rel_res.status,
             "objective_status": ilos["objective_lock_status"],
-            "htf_aligned": False,
+            # Preserve UNKNOWN without turning an unrelated ILOS PENDING into an
+            # affirmative HTF alignment. Legacy non-PASS branches returned False;
+            # only a genuinely unknown aggregate is allowed through as None.
+            "htf_aligned": None if htf_aligned is None else False,
             "needs_reanalysis": (rel_res.status == FAIL),
             "reason": f"ILOS relevant HTF condition {rel_res.status}: {rel_res.detail}",
             "htf_ast": rel_res.to_dict(),
@@ -235,7 +242,7 @@ def _compute_live_conviction(
     orig_conviction: str,
     collection_grade: str,
     pda_rank: int,
-    htf_aligned: bool,
+    htf_aligned: bool | None,
     all_confirm_passed: bool,
 ) -> str:
     """Module 07.E conviction evaluation.
@@ -245,9 +252,9 @@ def _compute_live_conviction(
     """
     if not all_confirm_passed:
         return orig_conviction
-    if collection_grade == "A" and pda_rank == 1 and htf_aligned:
+    if collection_grade == "A" and pda_rank == 1 and htf_aligned is True:
         return "A"
-    if collection_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned:
+    if collection_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned is True:
         return "B"
     return "C"
 
@@ -701,6 +708,7 @@ class ZeroFloatEngine:
             and not same_ts_race
             and model_res.get("execution_price_valid", False)
             and risk_res["status"] == PASS
+            and ilos_res["htf_aligned"] is not None
             and conv_ok
             and grade_ok
             and kz_ok

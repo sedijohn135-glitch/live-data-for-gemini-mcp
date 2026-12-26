@@ -25,6 +25,7 @@ from .conditions import (
 from .conflicts import canonical_paper_resolutions, is_approved_for_live, resolve_conflict
 from .decimal_utils import SymbolSpec, fmt_price, to_decimal
 from .fvg import evaluate_opposing_fvg_gate
+from .htf_facts import aggregate_alignment, bias_alignment
 from .market_feed import Bar, DataHealthReport, SessionState, Tick, check_data_health, closed_only, session_state
 from .models import compute_model_execution_zone, evaluate_model_filters
 from .pda import evaluate_pda
@@ -94,7 +95,6 @@ def _tf_bias(bars: list[Bar], k: int = 2) -> dict:
 
 def compute_live_htf_context(bars_by_tf: dict[str, list[Bar]], setup_side: str, digits: int = 2) -> dict:
     """Live broker D1/H4/H1/M15 structure, PDH/PDL, liquidity pools & opposing breaker check."""
-    want_bias = "BULLISH" if setup_side.upper() == "LONG" else "BEARISH"
     d1 = _tf_bias(bars_by_tf.get("D1") or [], k=1)
     h4 = _tf_bias(bars_by_tf.get("H4") or [], k=2)
     h1 = _tf_bias(bars_by_tf.get("H1") or [], k=2)
@@ -120,25 +120,27 @@ def compute_live_htf_context(bars_by_tf: dict[str, list[Bar]], setup_side: str, 
 
     # HTF availability: missing H4 AND missing D1 is explicitly UNAVAILABLE (never ALIGNED!)
     htf_available = d1["available"] or h4["available"]
-    opposing_bias = "BEARISH" if want_bias == "BULLISH" else "BULLISH"
-    # Tri-state HTF alignment facts: True = available & aligned, False = available &
-    # affirmatively opposed, None = HTF data unavailable. Missing data is NOT evidence of
-    # misalignment: it must evaluate as UNKNOWN, never as a False that could satisfy a
-    # thesis_invalidation_conditions check via equals:false.
-    d1_aligned = (d1["bias"] == want_bias) if d1["available"] else None
-    h4_aligned = (h4["bias"] == want_bias) if h4["available"] else None
-    h1_aligned = (h1["bias"] == want_bias) if h1["available"] else None
-    h4_opposes = h4["available"] and h4["bias"] == opposing_bias
+    # True = available & aligned, False = available & affirmatively opposed,
+    # None = unavailable OR non-directional (NEUTRAL/UNCLEAR/UNKNOWN).  In
+    # particular, NEUTRAL is not an opposing bias and must not satisfy equals:false.
+    d1_aligned = bias_alignment(d1["bias"], setup_side, available=d1["available"])
+    h4_aligned = bias_alignment(h4["bias"], setup_side, available=h4["available"])
+    h1_aligned = bias_alignment(h1["bias"], setup_side, available=h1["available"])
+    live_aligned = aggregate_alignment(d1_aligned, h4_aligned, h1_aligned)
 
     if not htf_available:
-        live_aligned = False
+        # Keep the raw availability flag boolean for the existing hard data-readiness
+        # consumer; the directional fact itself remains None/UNKNOWN.
+        live_aligned = None
         alignment_status = "UNAVAILABLE"
-    elif (d1_aligned or h4_aligned) and not h4_opposes:
-        live_aligned = True
+    elif live_aligned is True:
         alignment_status = "ALIGNED"
-    else:
-        live_aligned = False
+    elif live_aligned is False:
+        # Retain the legacy status spelling for opposing/counter context compatibility;
+        # neutral evidence is routed to UNKNOWN below instead of being labelled opposition.
         alignment_status = "COUNTER_OR_NEUTRAL"
+    else:
+        alignment_status = "UNKNOWN"
 
     return {
         "htf_available": htf_available,
@@ -300,10 +302,21 @@ def evaluate_ilos_v2(
     d1_ok = live_htf.get("d1_aligned")
     h4_ok = live_htf.get("h4_aligned")
     h1_ok = live_htf.get("h1_aligned")
-    if live_htf["htf_available"]:
-        htf_aligned = live_htf["live_htf_aligned"]
-    else:
-        htf_aligned = False
+    # Rebuild the aggregate from the producer's tri-state per-TF facts at this
+    # boundary. Older callers sometimes supplied a stale boolean aggregate;
+    # genuine False inputs remain False, while missing/non-directional inputs
+    # remain None instead of being coerced by truthiness.
+    htf_aligned = live_htf.get("live_htf_aligned")
+    per_tf_keys = ("d1_aligned", "h4_aligned", "h1_aligned")
+    if any(key in live_htf for key in per_tf_keys):
+        # Recompute from per-TF facts so a stale boolean aggregate cannot mask a
+        # missing/neutral timeframe. Producer and consumer share one rule. Missing
+        # keys in a partial legacy payload are UNKNOWN, not False.
+        htf_aligned = aggregate_alignment(d1_ok, h4_ok, h1_ok)
+    elif not live_htf.get("htf_available"):
+        # Aggregate-only legacy payloads cannot prove opposition when the raw
+        # availability flag says the data is unavailable.
+        htf_aligned = None
 
     opposite_thesis = ilos["thesis_direction"] != side
     htf_facts = {
@@ -407,7 +420,7 @@ def evaluate_ilos_v2(
             return {
                 "status": PENDING,
                 "objective_status": "LOCKED_AWAITING_COLLECTION",
-                "htf_aligned": False,
+                "htf_aligned": htf_aligned,
                 "needs_reanalysis": False,
                 "reason": transition_audit["transition_detail"],
                 "transition_audit": transition_audit,

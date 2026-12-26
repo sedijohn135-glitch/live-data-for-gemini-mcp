@@ -518,9 +518,15 @@ def _g25_live_htf(p, ctx):
     if htf_eff in (FAIL, "BLOCK"):
         return FAIL, f"htf reconciled effective_status={htf_eff}"
     avail = p["live_htf"].get("htf_available")
-    if avail is True:
-        return PASS, f"htf_available=True aligned={p['live_htf'].get('live_htf_aligned')}"
-    return UNKNOWN, f"htf_available={avail}"
+    aligned = p["live_htf"].get("live_htf_aligned")
+    if avail is not True:
+        return UNKNOWN, f"htf_available={avail} aligned={aligned}"
+    if aligned is True:
+        return PASS, "htf_available=True aligned=True"
+    if aligned is False:
+        # False is affirmative opposing evidence, not a missing-data substitute.
+        return FAIL, "htf_available=True aligned=False (genuine opposing HTF)"
+    return UNKNOWN, f"htf_available=True aligned={aligned} (missing/non-directional HTF)"
 
 
 def _g26_quote_after_confirmation(p, ctx):
@@ -544,13 +550,13 @@ def _g27_no_unexplained_safety_block(p, ctx):
     return PASS, "zero unexplained legacy safety blocks"
 
 
-def _live_conviction(orig: str, col_grade: str, pda_rank, htf_aligned: bool, confirmed: bool) -> str:
+def _live_conviction(orig: str, col_grade: str, pda_rank, htf_aligned: bool | None, confirmed: bool) -> str:
     """Identical rule to unified_authority._compute_live_conviction (canonical inputs only)."""
     if not confirmed:
         return orig
-    if col_grade == "A" and pda_rank == 1 and htf_aligned:
+    if col_grade == "A" and pda_rank == 1 and htf_aligned is True:
         return "A"
-    if col_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned:
+    if col_grade in ("A", "B") and pda_rank in (1, 2) and htf_aligned is True:
         return "B"
     return "C"
 
@@ -573,7 +579,7 @@ def _g28_conviction_authorized(p, ctx):
     pre_ok = all(_st(k) == PASS for k in pre_keys)
     confirmed = bool(setup_valid and pre_ok and tim.get("confirmation_ts_ms") is not None
                      and p["model"].get("model_trigger_verified") is True)
-    live = _live_conviction(str(orig), str(grade), rank, bool(htf.get("live_htf_aligned")), confirmed)
+    live = _live_conviction(str(orig), str(grade), rank, htf.get("live_htf_aligned"), confirmed)
     conv_ok, grade_ok = live in conv_req, grade in grade_req
     detail = (f"confirmation_complete={confirmed} grade={grade} (req {grade_req}) "
               f"conviction={live} (req {conv_req})")
