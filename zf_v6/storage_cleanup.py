@@ -1,7 +1,9 @@
 """Automatic, narrowly-scoped storage maintenance for Unified v6.
 
-Only ``zf_agent_reports`` is pruned. The newest five rows per (setup_id, setup_version)
-are retained. Deletes commit in batches of at most 100 rows and every batch is followed by
+Only ``zf_agent_reports`` and ``zf_agent_policy_shadow`` are pruned. Reports retain the
+newest five rows per (setup_id, setup_version); shadow rows retain the newest five per
+setup_id only (setup_version is deliberately NOT a shadow retention partition). Deletes
+commit in batches of at most 100 rows and every batch is followed by
 ``PRAGMA wal_checkpoint(TRUNCATE)``. There is no VACUUM, database copy, backup, or writes to
 any other table.
 
@@ -26,6 +28,7 @@ log = logging.getLogger("storage_cleanup")
 PRUNE_ENV = "ZF_V6_PRUNE_REPORTS"
 KEEP_LAST_PER_SETUP = 5
 BATCH_SIZE = 100
+STARTUP_MAX_BATCHES_PER_TABLE = 1  # at most two foreground batches across the two tables
 PRUNE_INTERVAL_SECONDS = 6 * 60 * 60
 ALERT_CHECK_INTERVAL_SECONDS = 15 * 60
 VOLUME_ALERT_THRESHOLD_PERCENT = 80.0
@@ -39,14 +42,13 @@ PROTECTED_TABLES = (
     "zf_outbox",
     "zf_event_log",
     "zf_shadow_comparisons",
-    "zf_agent_policy_shadow",
     "zf_emission_authorizations",
     "zf_legacy_watches",
     "zf_post_signal",
     "zf_replay_runs",
     "schema_migrations",
 )
-PRUNABLE_TABLES = ("zf_agent_reports",)
+PRUNABLE_TABLES = ("zf_agent_reports", "zf_agent_policy_shadow")
 
 
 def prune_reports_enabled() -> bool:
@@ -159,34 +161,65 @@ def _checkpoint(conn: sqlite3.Connection, db_path: str, label: str,
         raise RuntimeError(f"wal_checkpoint(TRUNCATE) busy at {label}")
 
 
-_VICTIM_SELECT = """
-SELECT r.id, length(CAST(r.reports_json AS BLOB))
-FROM zf_agent_reports AS r
+_TABLE_RETENTION = {
+    "zf_agent_reports": {
+        "timestamp_column": "snapshot_ts_ms",
+        "partition_columns": ("setup_id", "setup_version"),
+        "payload_expression": "length(CAST(r.reports_json AS BLOB))",
+    },
+    "zf_agent_policy_shadow": {
+        "timestamp_column": "created_at_ms",
+        # Explicitly different from reports: all versions of one setup share five slots.
+        "partition_columns": ("setup_id",),
+        "payload_expression": " + ".join(
+            f"length(CAST(r.{column} AS BLOB))" for column in (
+                "feature_snapshot_json", "reasons_json", "gate_differences_json",
+                "blocks_classified_json", "hard_blocks_lost_json", "unexplained_json",
+                "advisory_veto_removals_json", "would_remove_vetoes_json",
+            )
+        ),
+    },
+}
+
+
+def _victim_select(table: str) -> str:
+    """Bounded victim query using each table's real key, timestamp and retention partition."""
+    cfg = _TABLE_RETENTION[table]
+    timestamp = cfg["timestamp_column"]
+    partitions = " AND ".join(
+        f"newer.{column} = r.{column}" for column in cfg["partition_columns"]
+    )
+    # rowid works for reports' INTEGER id and shadow's TEXT shadow_id primary key alike.
+    return f"""
+SELECT r.rowid, {cfg['payload_expression']}
+FROM {table} AS r
 WHERE EXISTS (
     SELECT 1
-    FROM zf_agent_reports AS newer
-    WHERE newer.setup_id = r.setup_id
-      AND newer.setup_version = r.setup_version
-      AND (newer.snapshot_ts_ms > r.snapshot_ts_ms
-           OR (newer.snapshot_ts_ms = r.snapshot_ts_ms AND newer.id > r.id))
-    ORDER BY newer.snapshot_ts_ms DESC, newer.id DESC
+    FROM {table} AS newer
+    WHERE {partitions}
+      AND (newer.{timestamp} > r.{timestamp}
+           OR (newer.{timestamp} = r.{timestamp} AND newer.rowid > r.rowid))
+    ORDER BY newer.{timestamp} DESC, newer.rowid DESC
     LIMIT 1 OFFSET ?
 )
-ORDER BY r.id
+ORDER BY r.rowid
 LIMIT ?
 """
 
 
-def _dry_run_totals(conn: sqlite3.Connection, keep: int) -> tuple[int, int]:
+def _dry_run_totals(conn: sqlite3.Connection, keep: int, table: str) -> tuple[int, int]:
+    cfg = _TABLE_RETENTION[table]
+    timestamp = cfg["timestamp_column"]
+    partitions = ", ".join(cfg["partition_columns"])
     row = conn.execute(
-        """
+        f"""
         SELECT count(*), COALESCE(sum(payload_bytes), 0) FROM (
-            SELECT length(CAST(reports_json AS BLOB)) AS payload_bytes,
+            SELECT {cfg['payload_expression']} AS payload_bytes,
                    row_number() OVER (
-                       PARTITION BY setup_id, setup_version
-                       ORDER BY snapshot_ts_ms DESC, id DESC
+                       PARTITION BY {partitions}
+                       ORDER BY {timestamp} DESC, rowid DESC
                    ) AS rn
-            FROM zf_agent_reports
+            FROM {table} AS r
         ) WHERE rn > ?
         """,
         (keep,),
@@ -194,15 +227,52 @@ def _dry_run_totals(conn: sqlite3.Connection, keep: int) -> tuple[int, int]:
     return int(row[0]), int(row[1])
 
 
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,),
+    ).fetchone() is not None
+
+
+def _table_row_count(conn: sqlite3.Connection, table: str) -> int:
+    return int(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+
+
+def log_table_row_counts(conn: sqlite3.Connection) -> dict[str, int | None]:
+    """Log an exact row count for every SQLite table, containing per-table read failures."""
+    counts: dict[str, int | None] = {}
+    try:
+        names = [row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+        ).fetchall()]
+    except Exception as exc:
+        log.error("STORAGE_CLEANUP event=startup_table_counts error=%s: %s",
+                  type(exc).__name__, exc)
+        return counts
+    for name in names:
+        quoted = name.replace('"', '""')
+        try:
+            count = int(conn.execute(f'SELECT count(*) FROM "{quoted}"').fetchone()[0])
+        except Exception as exc:
+            counts[name] = None
+            log.error("STORAGE_CLEANUP event=startup_table_count table=%s rows=UNKNOWN error=%s: %s",
+                      name, type(exc).__name__, exc)
+        else:
+            counts[name] = count
+            log.info("STORAGE_CLEANUP event=startup_table_count table=%s rows=%d", name, count)
+    return counts
+
+
 def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str = "manual",
                           keep_last_per_setup: int = KEEP_LAST_PER_SETUP,
                           batch_size: int = BATCH_SIZE, table: str = "zf_agent_reports",
-                          dry_run: bool = False) -> dict[str, Any]:
-    """Prune only old agent reports, in small committed batches with TRUNCATE checkpoints.
+                          dry_run: bool = False, max_batches: int | None = None) -> dict[str, Any]:
+    """Prune one allowlisted diagnostic table in committed batches with TRUNCATE checkpoints.
 
     ``target`` may be an existing autocommit connection (startup) or a path (periodic worker).
-    SQLite failures are logged and returned as ``ok=False`` so the bot can continue. Argument
-    validation and protected-table refusal still raise before any write.
+    ``max_batches`` bounds foreground work; a victim probe then sets ``background_required``
+    instead of scanning or deleting the remaining history. SQLite failures are logged and
+    returned as ``ok=False`` so the bot can continue. Argument validation and protected-table
+    refusal still raise before any write.
     """
     if table not in PRUNABLE_TABLES:
         raise ValueError(f"refusing to prune {table!r}: only {PRUNABLE_TABLES} may ever be pruned")
@@ -210,6 +280,10 @@ def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str
         raise ValueError("keep_last_per_setup must be an integer >= 1")
     if not isinstance(batch_size, int) or not 1 <= batch_size <= 1000:
         raise ValueError("batch_size must be an integer between 1 and 1000")
+    if max_batches is not None and (
+        not isinstance(max_batches, int) or not 1 <= max_batches <= 1000
+    ):
+        raise ValueError("max_batches must be None or an integer between 1 and 1000")
 
     owns_connection = not isinstance(target, sqlite3.Connection)
     conn: sqlite3.Connection | None = None
@@ -223,6 +297,10 @@ def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str
         "dry_run": bool(dry_run),
         "keep_last_per_setup": keep_last_per_setup,
         "batch_size": batch_size,
+        "max_batches": max_batches,
+        "background_required": False,
+        "retention_partition": list(_TABLE_RETENTION[table]["partition_columns"]),
+        "timestamp_column": _TABLE_RETENTION[table]["timestamp_column"],
         "rows_before": 0,
         "rows_matching_retention": None,
         "rows_deleted": 0,
@@ -232,7 +310,9 @@ def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str
         "batches": [],
         "checkpoints": [],
         "before": before,
-        "protected_tables_untouched": list(PROTECTED_TABLES),
+        "protected_tables_untouched": [
+            name for name in PROTECTED_TABLES + PRUNABLE_TABLES if name != table
+        ],
         "main_file_may_not_shrink": True,
         "backup_created": False,
         "vacuum_run": False,
@@ -268,18 +348,15 @@ def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str
                    f"keep_last_per_setup={keep_last_per_setup} batch_size={batch_size}", before, 0)
         if conn.in_transaction:
             raise RuntimeError("cleanup requires an autocommit connection; no caller transaction was touched")
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='zf_agent_reports'"
-        ).fetchone()
-        if not exists:
+        if not _table_exists(conn, table):
             result["completed"] = True
-            result["skipped"] = "zf_agent_reports table not found (before migrations)"
+            result["skipped"] = f"{table} table not found (before migrations)"
             result["rows_matching_retention"] = 0
             return result
 
-        result["rows_before"] = int(conn.execute("SELECT count(*) FROM zf_agent_reports").fetchone()[0])
+        result["rows_before"] = _table_row_count(conn, table)
         if dry_run:
-            matching, payload_bytes = _dry_run_totals(conn, keep_last_per_setup)
+            matching, payload_bytes = _dry_run_totals(conn, keep_last_per_setup, table)
             result["rows_matching_retention"] = matching
             result["estimated_reclaim_bytes"] = payload_bytes
             result["estimated_reclaim_mib"] = _mb(payload_bytes)
@@ -288,23 +365,36 @@ def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str
             return result
 
         _checkpoint(conn, db_path, "initial", result["checkpoints"], 0)
+        victim_sql = _victim_select(table)
         while True:
+            if max_batches is not None and len(result["batches"]) >= max_batches:
+                # One bounded probe distinguishes exact completion from remaining history;
+                # never count/scan the full remainder in the foreground startup path.
+                remaining = conn.execute(victim_sql, (keep_last_per_setup - 1, 1)).fetchone()
+                if remaining is not None:
+                    result["background_required"] = True
+                    break
+                result["completed"] = True
+                result["rows_matching_retention"] = result["rows_deleted"]
+                break
             conn.execute("BEGIN IMMEDIATE")
             in_batch = True
             # OFFSET keep-1 finds the keep-th newer row and then stops. This preserves the
             # exact retention rule without counting every newer row for every historical row.
             victims = conn.execute(
-                _VICTIM_SELECT, (keep_last_per_setup - 1, batch_size),
+                victim_sql, (keep_last_per_setup - 1, batch_size),
             ).fetchall()
             if not victims:
                 conn.execute("COMMIT")
                 in_batch = False
+                result["completed"] = True
+                result["rows_matching_retention"] = result["rows_deleted"]
                 break
             ids = [int(row[0]) for row in victims]
             payload_bytes = sum(int(row[1]) for row in victims)
             placeholders = ",".join("?" for _ in ids)
             cur = conn.execute(
-                f"DELETE FROM zf_agent_reports WHERE id IN ({placeholders})", ids,
+                f"DELETE FROM {table} WHERE rowid IN ({placeholders})", ids,
             )
             if cur.rowcount != len(ids):
                 raise RuntimeError(f"batch delete count mismatch: expected {len(ids)}, got {cur.rowcount}")
@@ -327,9 +417,7 @@ def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str
                        f"batch_rows_deleted={cur.rowcount} payload_bytes={payload_bytes}",
                        batch_stats, result["rows_deleted"])
 
-        result["completed"] = True
-        result["rows_matching_retention"] = result["rows_deleted"]
-        result["rows_after"] = int(conn.execute("SELECT count(*) FROM zf_agent_reports").fetchone()[0])
+        result["rows_after"] = _table_row_count(conn, table)
         return result
     except Exception as exc:
         if conn is not None and in_batch:
@@ -350,11 +438,9 @@ def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str
         try:
             if conn is not None:
                 try:
-                    result["rows_after"] = int(conn.execute(
-                        "SELECT count(*) FROM zf_agent_reports"
-                    ).fetchone()[0]) if conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='zf_agent_reports'"
-                    ).fetchone() else 0
+                    result["rows_after"] = (
+                        _table_row_count(conn, table) if _table_exists(conn, table) else 0
+                    )
                 except Exception:
                     result["rows_after"] = -1
             else:
@@ -368,11 +454,14 @@ def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str
             result["note"] = (
                 "DRY RUN: immutable read; no rows deleted, checkpoint, or sidecar creation. "
                 "A nonempty/unverifiable WAL/journal is refused rather than read stale." if dry_run else
-                "Only zf_agent_reports was deleted in bounded batches with wal_checkpoint(TRUNCATE). "
-                "Freelist pages are reusable; no VACUUM/backup ran and main-file OS shrink is not guaranteed."
+                f"Only {table} was deleted in bounded batches with wal_checkpoint(TRUNCATE); "
+                f"retention partition={result['retention_partition']} "
+                f"timestamp={result['timestamp_column']}. Freelist pages are reusable; no "
+                "VACUUM/backup ran and main-file OS shrink is not guaranteed."
             )
             _log_stats(logging.INFO if result["ok"] else logging.ERROR,
-                       f"event=summary phase={phase} ok={result['ok']} completed={result['completed']} "
+                       f"event=summary phase={phase} table={table} ok={result['ok']} "
+                       f"completed={result['completed']} background_required={result['background_required']} "
                        f"rows_before={result['rows_before']} rows_after={result['rows_after']} "
                        f"freelist_pages_before={before.get('freelist_pages')} "
                        f"freelist_pages_after={result['after'].get('freelist_pages')}",
@@ -397,8 +486,49 @@ def cleanup_agent_reports(target: str | Path | sqlite3.Connection, *, phase: str
                                _stats(None, db_path), result["rows_deleted"])
 
 
-def volume_usage(directory: str | Path | None) -> dict[str, Any]:
-    """Read-only statvfs usage for the filesystem containing ``directory``."""
+def _sqlite_freelist_stats(db_path: str | Path | None,
+                           conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    """Read SQLite's reusable pages without VACUUM or any database write."""
+    owns_connection = conn is None
+    local_conn = conn
+    try:
+        if local_conn is None:
+            if not db_path or not Path(db_path).exists():
+                return {"freelist_pages": 0, "freelist_bytes": 0}
+            path = Path(db_path).absolute()
+            wal_bytes = _file_size(str(path) + "-wal")
+            journal_bytes = _file_size(str(path) + "-journal")
+            if wal_bytes != 0 or journal_bytes != 0:
+                return {"freelist_pages": None, "freelist_bytes": 0,
+                        "error": "freelist fallback refused with a nonempty/unverifiable WAL or "
+                                 f"journal (wal_bytes={wal_bytes} journal_bytes={journal_bytes}); "
+                                 "raw filesystem usage will be used"}
+            # No sidecars: immutable mode is safe only after the WAL/journal refusal above.
+            # The runtime connection remains preferred whenever live-WAL visibility is needed.
+            uri = path.as_uri() + "?mode=ro&immutable=1"
+            local_conn = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+            local_conn.execute("PRAGMA query_only=ON")
+        page_size = int(local_conn.execute("PRAGMA page_size").fetchone()[0])
+        pages = int(local_conn.execute("PRAGMA freelist_count").fetchone()[0])
+        return {"freelist_pages": pages, "freelist_bytes": pages * page_size}
+    except (OSError, sqlite3.Error) as exc:
+        return {"freelist_pages": None, "freelist_bytes": 0,
+                "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if owns_connection and local_conn is not None:
+            try:
+                local_conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def volume_usage(directory: str | Path | None, db_path: str | Path | None = None,
+                 conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    """Statvfs usage with SQLite freelist bytes counted as reusable free space.
+
+    Raw filesystem values remain explicit. DELETE moves pages to the freelist but does not
+    shrink the main file, so those bytes are still filesystem-used yet reusable by SQLite.
+    """
     target = Path(directory) if directory else Path(".")
     while not target.exists() and target != target.parent:
         target = target.parent
@@ -407,18 +537,40 @@ def volume_usage(directory: str | Path | None) -> dict[str, Any]:
         total = st.f_frsize * st.f_blocks
         free = st.f_frsize * st.f_bavail
         used = total - st.f_frsize * st.f_bfree
-        exact_percent = used / total * 100 if total else None
-        return {
+        raw_percent = used / total * 100 if total else None
+        freelist = _sqlite_freelist_stats(db_path, conn) if db_path or conn is not None else {
+            "freelist_pages": 0, "freelist_bytes": 0,
+        }
+        # Clamp only for the arithmetic; retain the measured value separately for diagnostics.
+        accounted_free = min(max(0, int(freelist.get("freelist_bytes") or 0)), used)
+        effective_used = used - accounted_free
+        effective_free = free + accounted_free
+        exact_percent = effective_used / total * 100 if total else None
+        result = {
             "path": str(target),
             "total_bytes": total,
-            "free_bytes": free,
-            "used_bytes": used,
+            "free_bytes": effective_free,
+            "used_bytes": effective_used,
             "total_mib": _mb(total),
-            "free_mib": _mb(free),
-            "used_mib": _mb(used),
+            "free_mib": _mb(effective_free),
+            "used_mib": _mb(effective_used),
             "used_percent": round(exact_percent, 2) if exact_percent is not None else None,
             "used_percent_exact": exact_percent,
+            "filesystem_used_bytes": used,
+            "filesystem_free_bytes": free,
+            "filesystem_used_mib": _mb(used),
+            "filesystem_free_mib": _mb(free),
+            "filesystem_used_percent": round(raw_percent, 2) if raw_percent is not None else None,
+            "filesystem_used_percent_exact": raw_percent,
+            "sqlite_freelist_pages": freelist.get("freelist_pages"),
+            "sqlite_freelist_bytes": freelist.get("freelist_bytes"),
+            "sqlite_freelist_mib": _mb(freelist.get("freelist_bytes")),
         }
+        if freelist.get("error"):
+            result["freelist_error"] = freelist["error"]
+            log.warning("STORAGE_CLEANUP freelist unavailable; using raw filesystem usage: %s",
+                        freelist["error"])
+        return result
     except OSError as exc:
         return {
             "path": str(target), "error": f"{type(exc).__name__}: {exc}",

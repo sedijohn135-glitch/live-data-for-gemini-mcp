@@ -1887,11 +1887,24 @@ async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
 
 
 async def _zf_prune_once(phase: str = "periodic"):
-    """Run blocking SQLite maintenance off the event loop; return its measured result."""
+    """Run both allowlisted cleanups off the event loop; preserve the report result shape."""
     cfg = _ZF_RUNTIME.get("config") or zf_load_config(DATA)
-    return await asyncio.to_thread(
-        zf_storage_cleanup.cleanup_agent_reports, cfg.db_path, phase=phase,
-    )
+    results = {}
+    for table in zf_storage_cleanup.PRUNABLE_TABLES:
+        results[table] = await asyncio.to_thread(
+            zf_storage_cleanup.cleanup_agent_reports, cfg.db_path, phase=phase, table=table,
+        )
+    report_result = results.get("zf_agent_reports") or {"ok": False, "completed": False}
+    combined = dict(report_result)
+    combined.update({
+        "ok": all(isinstance(result, dict) and result.get("ok") is True
+                  for result in results.values()),
+        "completed": all(isinstance(result, dict) and result.get("completed", True) is True
+                         for result in results.values()),
+        "rows_deleted": sum(int(result.get("rows_deleted", 0)) for result in results.values()),
+        "tables": results,
+    })
+    return combined
 
 
 async def zf_v6_prune_worker():
@@ -1913,7 +1926,14 @@ async def zf_v6_prune_worker():
 
 async def _zf_volume_alert_check(gate, *, send_fn=None, directory=None, now=None, usage=None):
     """Send a direct, non-archived Telegram alert above 80%, at most once per Tirana day."""
-    usage = usage if usage is not None else zf_storage_cleanup.volume_usage(directory or DATA)
+    if usage is None:
+        cfg = _ZF_RUNTIME.get("config")
+        runtime_db = _ZF_RUNTIME.get("db")
+        usage = zf_storage_cleanup.volume_usage(
+            directory or DATA,
+            db_path=getattr(cfg, "db_path", None),
+            conn=getattr(runtime_db, "conn", None),
+        )
     percent = usage.get("used_percent_exact")
     if percent is None:
         percent = usage.get("used_percent")
@@ -1926,8 +1946,11 @@ async def _zf_volume_alert_check(gate, *, send_fn=None, directory=None, now=None
     text = (
         f"STORAGE_CLEANUP ⚠️ volumi {usage.get('path')} është {percent:.2f}% plot "
         f"({usage.get('used_mib')} / {usage.get('total_mib')} MiB; "
-        f"free {usage.get('free_mib')} MiB). Kontrolloni hapësirën; pastrimi automatik prek "
-        "vetëm zf_agent_reports dhe nuk bën VACUUM/backup."
+        f"free {usage.get('free_mib')} MiB, përfshirë "
+        f"{usage.get('sqlite_freelist_mib', 0.0)} MiB SQLite freelist). "
+        f"Filesystem pa rregullimin: {usage.get('filesystem_used_percent', percent):.2f}%. "
+        "Kontrolloni hapësirën; pastrimi automatik prek vetëm zf_agent_reports dhe "
+        "zf_agent_policy_shadow dhe nuk bën VACUUM/backup."
     )
     sender = send_fn or telegram_reply  # archive=False: no state.json save and no DB dependency
     sent = await sender(text)
@@ -3024,7 +3047,8 @@ async def main():
     volume_alert_gate = zf_storage_cleanup.DailyAlertGate(
         DATA / zf_storage_cleanup.ALERT_STATE_FILENAME,
     )
-    boot_volume_usage = zf_storage_cleanup.volume_usage(DATA)
+    boot_cfg = zf_load_config(DATA)
+    boot_volume_usage = zf_storage_cleanup.volume_usage(DATA, db_path=boot_cfg.db_path)
     _, _, zf_boot_err = _get_zf_safe()  # initialize SQLite migrations & log readiness immediately (fail-safe for LEGACY_COMPATIBILITY!)
     if zf_boot_err:
         try:
@@ -3033,7 +3057,7 @@ async def main():
             raise
         except Exception as exc:
             log.exception("STORAGE_CLEANUP boot volume alert failed error=%s; existing boot handling continues", exc)
-        boot_cfg = _ZF_RUNTIME.get("config") or zf_load_config(DATA)
+        boot_cfg = _ZF_RUNTIME.get("config") or boot_cfg
         if boot_cfg.operating_mode in ("UNIFIED_PAPER", "UNIFIED_LIVE"):
             log.critical("Aborting startup in %s because SQLite initialization failed: %s", boot_cfg.operating_mode, zf_boot_err)
             raise SystemExit(f"zf_v6 SQLite initialization failed in {boot_cfg.operating_mode}: {zf_boot_err}")

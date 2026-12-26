@@ -28,6 +28,7 @@ from .agent_bridge import run_unified_agents
 from .agent_policy import (
     build_shared_feature_snapshot,
     consolidated_decision_or_fail_closed,
+    consolidated_summary_for_persistence,
     evaluate_shadow,
     record_policy_shadow,
 )
@@ -417,6 +418,59 @@ def should_record_agent_report(state: dict, signature: str, now_ms: int,
     if not isinstance(last_ts, int):
         return True                                   # no timestamp recorded -> write once
     return (now_ms - last_ts) >= heartbeat_ms        # bounded heartbeat only
+
+
+# Diagnostic shadow rows use the same 15-minute heartbeat, but have independent bookkeeping.
+# This guard is deliberately around PERSISTENCE ONLY: consolidated evaluation, gates, final
+# decision, inspector, provenance and ENTER NOW authorization all still run on every tick.
+AGENT_POLICY_SHADOW_HEARTBEAT_MS = AGENT_REPORT_HEARTBEAT_MS
+AGENT_POLICY_SHADOW_STATE_KEY_SIG = "agent_policy_shadow_sig"
+AGENT_POLICY_SHADOW_STATE_KEY_TS = "agent_policy_shadow_ts_ms"
+AGENT_POLICY_SHADOW_STATE_KEY_WRITES = "agent_policy_shadow_writes"
+
+
+def agent_policy_shadow_decision_signature(
+    *, decision: str, engine_status: str, zero_float_status: str,
+    legacy_decision: str, legacy_engine_status: str, proposed_decision: str,
+    policy_mode: str, blocking_reasons: list, policy_reasons: list,
+    promotion: dict | None, consolidated_evaluation: dict | None = None,
+) -> str:
+    """Signature of shadow decision/status/reasons, excluding volatile numeric evidence."""
+    payload = {
+        "decision": decision,
+        "engine_status": engine_status,
+        "zero_float_status": zero_float_status,
+        "legacy_decision": legacy_decision,
+        "legacy_engine_status": legacy_engine_status,
+        "proposed_decision": proposed_decision,
+        "policy_mode": policy_mode,
+        "blocking_reasons": [normalize_reason_for_signature(r) for r in blocking_reasons],
+        "policy_reasons": [normalize_reason_for_signature(r) for r in policy_reasons],
+        "promotion": normalize_reason_for_signature(json.dumps(
+            promotion, ensure_ascii=False, sort_keys=True, default=str,
+        )) if promotion else None,
+        "consolidated_summary": consolidated_summary_for_persistence(
+            consolidated_evaluation,
+        ) if consolidated_evaluation else None,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def should_record_agent_policy_shadow(
+    state: dict, signature: str, now_ms: int,
+    heartbeat_ms: int = AGENT_POLICY_SHADOW_HEARTBEAT_MS,
+) -> bool:
+    """First row, decision/status/reason transition, or at most one heartbeat per 15 min."""
+    if not isinstance(state.get(AGENT_POLICY_SHADOW_STATE_KEY_SIG), str):
+        return True
+    if state.get(AGENT_POLICY_SHADOW_STATE_KEY_SIG) != signature:
+        return True
+    last_ts = state.get(AGENT_POLICY_SHADOW_STATE_KEY_TS)
+    if not isinstance(last_ts, int):
+        return True
+    return (now_ms - last_ts) >= heartbeat_ms
 
 
 @dataclass
@@ -1042,12 +1096,31 @@ class UnifiedV6Pipeline:
                                 decision, eng_status, zf_st = "WAIT", "WATCHING", PENDING
                                 enter_now = False
                 if persist:
-                    record_policy_shadow(
-                        self.db, contract=contract, shared=shared, agent_res=agent_res,
-                        decision=legacy_decision, engine_status=legacy_eng_status, now_ms=now_ms,
-                        feature_snapshot=feature_snapshot, policy_mode=policy_mode,
-                        promotion=policy_promotion,
+                    proposed_decision = str(
+                        (policy_promotion or {}).get("to")
+                        or policy_shadow.get("proposed_decision") or ""
                     )
+                    shadow_sig = agent_policy_shadow_decision_signature(
+                        decision=decision, engine_status=eng_status, zero_float_status=zf_st,
+                        legacy_decision=legacy_decision, legacy_engine_status=legacy_eng_status,
+                        proposed_decision=proposed_decision, policy_mode=policy_mode,
+                        blocking_reasons=list(blocking),
+                        policy_reasons=list(policy_shadow.get("reasons") or []),
+                        promotion=policy_promotion,
+                        consolidated_evaluation=policy_shadow.get("consolidated_evaluation"),
+                    )
+                    if should_record_agent_policy_shadow(state, shadow_sig, now_ms):
+                        record_policy_shadow(
+                            self.db, contract=contract, shared=shared, agent_res=agent_res,
+                            decision=legacy_decision, engine_status=legacy_eng_status, now_ms=now_ms,
+                            feature_snapshot=feature_snapshot, policy_mode=policy_mode,
+                            promotion=policy_promotion,
+                        )
+                        state[AGENT_POLICY_SHADOW_STATE_KEY_SIG] = shadow_sig
+                        state[AGENT_POLICY_SHADOW_STATE_KEY_TS] = now_ms
+                        state[AGENT_POLICY_SHADOW_STATE_KEY_WRITES] = int(
+                            state.get(AGENT_POLICY_SHADOW_STATE_KEY_WRITES) or 0
+                        ) + 1
             except Exception:
                 # Diagnostics must never break evaluation. In `consolidated` mode an exception is
                 # fail-closed: never emit on an incomplete consolidated authorization.

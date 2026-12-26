@@ -594,7 +594,7 @@ def check_boot_volume_alert_precedes_unified_abort():
                 events.append("unified_abort_check")
                 return "UNIFIED_PAPER"
 
-        def fake_usage(_directory):
+        def fake_usage(_directory, **_kwargs):
             events.append("volume")
             return usage(99.0)
 

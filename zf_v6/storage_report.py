@@ -14,11 +14,12 @@ SAFETY CONTRACT
 - Mutating helpers in THIS module remain explicitly invoked and dry-run by default where
   applicable. Production's separate `storage_cleanup` module runs automatically at startup and
   every six hours, subject to `ZF_V6_PRUNE_REPORTS=false`.
-- No helper in this module can touch setup / contract / audit / dedup state:
+- No helper in this module can touch setup / contract / audit / dedup / emission state:
   `zf_setups`, `zf_events`, `zf_signals`, `zf_outbox`, `zf_event_log`,
-  `zf_shadow_comparisons`, `zf_agent_policy_shadow`, `zf_emission_authorizations`,
-  `zf_legacy_watches`, `zf_post_signal`, `zf_replay_runs` and `schema_migrations` are
-  explicitly protected. The only table any retention helper may prune is `zf_agent_reports`.
+  `zf_shadow_comparisons`, `zf_emission_authorizations`, `zf_legacy_watches`,
+  `zf_post_signal`, `zf_replay_runs` and `schema_migrations` are explicitly protected.
+  Only the two diagnostic tables `zf_agent_reports` and `zf_agent_policy_shadow` may be
+  pruned, each with its own documented retention partition.
 """
 
 from __future__ import annotations
@@ -30,7 +31,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .storage_cleanup import PROTECTED_TABLES, PRUNABLE_TABLES
+from .storage_cleanup import (
+    PRUNABLE_TABLES,
+    PROTECTED_TABLES,
+    STARTUP_MAX_BATCHES_PER_TABLE,
+)
 
 
 def _ro_connect(db_path: str | Path) -> sqlite3.Connection:
@@ -277,7 +282,7 @@ def _findings(report: dict[str, Any]) -> list[str]:
 
 
 def recovery_proposal(report: dict[str, Any]) -> dict[str, Any]:
-    """Measured recovery status; automatic work is narrowly limited to agent reports."""
+    """Measured recovery status; automatic work is limited to two diagnostic tables."""
     ar = report.get("agent_reports") or {}
     steps: list[dict[str, Any]] = [
         {
@@ -287,10 +292,12 @@ def recovery_proposal(report: dict[str, Any]) -> dict[str, Any]:
         },
         {
             "step": 2,
-            "action": "AUTOMATIC RETENTION on zf_agent_reports ONLY",
-            "detail": ("storage_cleanup runs before migrations at startup and every 6 hours; keeps "
-                       "5 rows/setup, deletes at most 100 rows/batch, and runs wal_checkpoint(TRUNCATE) "
-                       "initially and after every batch. Set ZF_V6_PRUNE_REPORTS=false to opt out."),
+            "action": "AUTOMATIC RETENTION on two diagnostic tables ONLY",
+            "detail": ("storage_cleanup runs bounded batches at startup then finishes in the background, "
+                       "and repeats every 6 hours; keeps 5 reports/(setup_id,setup_version) and "
+                       "5 shadow rows/setup_id, deletes at most 100 rows/batch, and runs "
+                       "wal_checkpoint(TRUNCATE) initially and after every batch. "
+                       "Set ZF_V6_PRUNE_REPORTS=false to opt out."),
             "measured_rows": ar.get("rows"),
             "measured_mib": ar.get("estimated_mib"),
         },
@@ -308,8 +315,14 @@ def recovery_proposal(report: dict[str, Any]) -> dict[str, Any]:
         "automatic_cleanup": {
             "module": "zf_v6.storage_cleanup",
             "startup_before_migrations": True,
+            "startup_max_batches_per_table": STARTUP_MAX_BATCHES_PER_TABLE,
+            "startup_remainder": "background thread with a separate SQLite connection",
             "interval_seconds": 6 * 60 * 60,
             "keep_last_per_setup": 5,
+            "retention_partitions": {
+                "zf_agent_reports": ["setup_id", "setup_version"],
+                "zf_agent_policy_shadow": ["setup_id"],
+            },
             "batch_size": 100,
             "checkpoint_mode": "TRUNCATE",
             "opt_out_env": "ZF_V6_PRUNE_REPORTS=false",
@@ -319,8 +332,9 @@ def recovery_proposal(report: dict[str, Any]) -> dict[str, Any]:
         "prunable_tables": list(PRUNABLE_TABLES),
         "steps": steps,
         "root_cause_fix": (
-            "The agent-report producer is bounded and old snapshots now have automatic retention; "
-            "other growth candidates are reported separately and are never deleted automatically."
+            "Agent-report and policy-shadow producers are bounded and old diagnostic rows have "
+            "automatic retention; other growth candidates are reported separately and are never "
+            "deleted automatically."
         ),
     }
 
@@ -424,7 +438,7 @@ def format_report(report: dict[str, Any]) -> str:
         flag = " [PROTECTED]" if entry.get("protected") else ""
         lines.append(f"  - {name}: {entry.get('rows')}{flag}")
     lines.append("")
-    lines.append("recovery status (automatic cleanup is limited to zf_agent_reports):")
+    lines.append("recovery status (automatic cleanup is limited to two diagnostic tables):")
     for s in (report.get("recovery_proposal") or {}).get("steps") or []:
         lines.append(f"  {s['step']}. {s['action']}: {s['detail']}")
     return "\n".join(lines)

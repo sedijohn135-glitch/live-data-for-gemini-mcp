@@ -145,9 +145,11 @@ The original proposal in this section was superseded. **Do not follow the old VA
 sequence.** Current behavior is documented in
 [`STORAGE_CLEANUP_GROWTH_AUDIT.md`](STORAGE_CLEANUP_GROWTH_AUDIT.md):
 
-- only old `zf_agent_reports` rows are pruned, keeping the newest 5 per setup version;
-- cleanup runs before migrations at startup and every 6 hours, in batches of at most 100 with
-  initial/per-batch `wal_checkpoint(TRUNCATE)`;
+- old `zf_agent_reports` rows are pruned, keeping the newest 5 per `(setup_id, setup_version)`;
+  old `zf_agent_policy_shadow` rows are also pruned, keeping the newest 5 per `setup_id` only;
+- cleanup runs at most one batch per table before startup returns, finishes any remainder in a
+  background thread with a separate SQLite connection, and repeats every 6 hours in batches of
+  at most 100 with initial/per-batch `wal_checkpoint(TRUNCATE)`;
 - `ZF_V6_PRUNE_REPORTS=false` opts out; no VACUUM, backup, or other-table deletion runs;
 - the explicit manual prune wrapper remains dry-run by default. Its immutable dry-run refuses a
   nonempty/unverifiable WAL/journal rather than reading stale pages or creating sidecars;

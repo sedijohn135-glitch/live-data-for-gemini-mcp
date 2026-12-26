@@ -8,10 +8,18 @@ Survives Railway restarts deterministically:
 """
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
-from .storage_cleanup import cleanup_agent_reports, log_cleanup_failure, prune_reports_enabled
+from .storage_cleanup import (
+    PRUNABLE_TABLES,
+    STARTUP_MAX_BATCHES_PER_TABLE,
+    cleanup_agent_reports,
+    log_cleanup_failure,
+    log_table_row_counts,
+    prune_reports_enabled,
+)
 
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 
@@ -23,18 +31,64 @@ class ZFDatabase:
         self.conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         # Opening SQLite may create an empty file, but no WAL/migration/application write happens
-        # before this best-effort cleanup of an EXISTING reports table. Cleanup errors are logged
-        # and returned in this attribute; they never escape into bot startup.
-        self.startup_cleanup_result = None
+        # before this bounded foreground cleanup of EXISTING diagnostic tables. Any remainder
+        # continues after the PRAGMAs on a separate connection. Errors never escape into startup.
+        self.startup_cleanup_result = None  # backwards-compatible report-specific result
+        self.startup_cleanup_results: dict[str, dict[str, Any]] = {}
+        self.startup_background_cleanup_results: dict[str, dict[str, Any]] = {}
+        self.startup_table_row_counts: dict[str, int | None] = {}
+        self.startup_cleanup_thread: threading.Thread | None = None
         if prune_reports_enabled():
-            try:
-                self.startup_cleanup_result = cleanup_agent_reports(self.conn, phase="startup")
-            except Exception as exc:  # defensive: argument/programming errors are non-fatal too
-                self.startup_cleanup_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                log_cleanup_failure("startup", exc, self.db_path, conn=self.conn)
+            for table in PRUNABLE_TABLES:
+                try:
+                    result = cleanup_agent_reports(
+                        self.conn, phase="startup", table=table,
+                        max_batches=STARTUP_MAX_BATCHES_PER_TABLE,
+                    )
+                except Exception as exc:  # argument/programming errors are non-fatal too
+                    result = {"ok": False, "completed": False, "background_required": False,
+                              "error": f"{type(exc).__name__}: {exc}"}
+                    log_cleanup_failure("startup", exc, self.db_path, conn=self.conn)
+                self.startup_cleanup_results[table] = result
+                if table == "zf_agent_reports":
+                    self.startup_cleanup_result = result
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.execute("PRAGMA busy_timeout=10000;")
+        if any(result.get("background_required") for result in self.startup_cleanup_results.values()):
+            # Use a separate connection: the startup connection remains owned by the caller's
+            # thread and SQLite's default same-thread check stays enabled.
+            self.startup_cleanup_thread = threading.Thread(
+                target=self._finish_startup_cleanup,
+                name="zf-storage-startup-cleanup",
+                daemon=True,
+            )
+            self.startup_cleanup_thread.start()
+
+    def _finish_startup_cleanup(self) -> None:
+        """Finish only tables whose bounded foreground pass left committed work remaining."""
+        for table in PRUNABLE_TABLES:
+            foreground = self.startup_cleanup_results.get(table) or {}
+            if not foreground.get("background_required"):
+                continue
+            try:
+                result = cleanup_agent_reports(
+                    self.db_path, phase="startup_background", table=table,
+                )
+            except Exception as exc:  # defensive: maintenance must never kill the process
+                result = {"ok": False, "completed": False,
+                          "error": f"{type(exc).__name__}: {exc}"}
+                log_cleanup_failure("startup_background", exc, self.db_path)
+            self.startup_background_cleanup_results[table] = result
+
+    def wait_for_startup_cleanup(self, timeout: float | None = None) -> bool:
+        """Wait for background retention (used by tests/shutdown); False means still running."""
+        thread = self.startup_cleanup_thread
+        if thread is None:
+            return True
+        if thread is not threading.current_thread():
+            thread.join(timeout)
+        return not thread.is_alive()
 
     def close(self) -> None:
         self.conn.close()
@@ -75,6 +129,8 @@ class ZFDatabase:
             except Exception:
                 self.conn.execute("ROLLBACK")
                 raise
+        # Called on every open (even when no migration is pending), after all tables exist.
+        self.startup_table_row_counts = log_table_row_counts(self.conn)
         return newly
 
     def schema_version(self) -> int:

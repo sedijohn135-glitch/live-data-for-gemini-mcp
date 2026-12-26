@@ -1100,8 +1100,14 @@ def test_shadow_and_consolidated_never_call_notifier_or_alter_champion_state(mon
     for mode in ("shadow", "consolidated"):
         out, db, state = results[mode]
         assert out.final_decision == base_out.final_decision == "ENTER NOW", mode
-        # champion state / cooldown / setup row byte-identical
-        assert state["state_json"] == base_state["state_json"], mode
+        # All champion/authoritative state remains identical. Only the explicit shadow-write
+        # bookkeeping is additional; it is not an input to gates, decisions or emission.
+        champion_state = json.loads(state["state_json"])
+        baseline_state = json.loads(base_state["state_json"])
+        for key in ("agent_policy_shadow_sig", "agent_policy_shadow_ts_ms",
+                    "agent_policy_shadow_writes"):
+            champion_state.pop(key, None)
+        assert champion_state == baseline_state, mode
         assert state["updated_at_ms"] == base_state["updated_at_ms"], mode
         # outbox / signals / post-signal rows identical to the champion baseline (no extra writes)
         assert db.list_outbox() == base_db.list_outbox(), mode

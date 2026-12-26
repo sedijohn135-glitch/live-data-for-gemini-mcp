@@ -71,7 +71,8 @@ jobs:
             test_v6_analysis_supersession.py \
             test_standard_displacement_profile.py \
             test_storage_bounded_agent_reports.py \
-            test_storage_cleanup.py
+            test_storage_cleanup.py \
+            test_storage_shadow_followup.py
           do
             echo "=== $f ==="
             python "$f"
