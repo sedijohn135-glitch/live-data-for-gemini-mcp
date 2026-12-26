@@ -204,9 +204,10 @@ in the Python 3.13 CI workflow:
 6. Every table's exact row count was present in startup logs and matched a direct SQL count.
 
 The follow-up local run passed **all 30 workflow scripts plus the Telegram unittest (31/31)**
-and the targeted pytest selection (**158 passed**) on Python 3.11.2. The previous PR baseline
-also passed its complete CI script list and hosted Python 3.13 checks. Those historical hosted
-results do not replace the follow-up hosted run.
+and the targeted pytest selection (**158 passed**) on Python 3.11.2. Hosted Python 3.13 also
+passed for code commit `17bf189`: push run **51978323002** and pull-request run **51978330326**,
+including the complete script list and 158 targeted tests. The previous PR baseline had its own
+green hosted runs; those historical results were not treated as follow-up evidence.
 
 ## What was NOT proven
 
@@ -223,7 +224,7 @@ results do not replace the follow-up hosted run.
   startup can overlap application writes; SQLite locking/busy handling applies, but Railway
   timing and lock contention were not measured.
 - Cross-restart alert deduplication is not guaranteed when all state writes fail.
-- Local follow-up validation used Python 3.11.2. Hosted Python 3.13 must be checked on the pull
-  request before claiming that compatibility for this follow-up.
+- Local and hosted Python 3.13 CI validate the synthetic suites, not Railway hardware, proxy,
+  production data, or real service timing.
 - No other growth candidate was deleted or modified; their production significance remains
   unmeasured and requires explicit user approval before any future retention change.
