@@ -20,11 +20,13 @@ from .conditions import (
     NOT_APPLICABLE,
     PASS,
     PENDING,
+    UNKNOWN,
     evaluate_condition,
 )
 from .conflicts import canonical_paper_resolutions, is_approved_for_live, resolve_conflict
 from .decimal_utils import SymbolSpec, fmt_price, to_decimal
 from .fvg import evaluate_opposing_fvg_gate
+from .htf_facts import aggregate_alignment, bias_alignment, legacy_bias_alignment
 from .market_feed import Bar, DataHealthReport, SessionState, Tick, check_data_health, closed_only, session_state
 from .models import compute_model_execution_zone, evaluate_model_filters
 from .pda import evaluate_pda
@@ -94,7 +96,6 @@ def _tf_bias(bars: list[Bar], k: int = 2) -> dict:
 
 def compute_live_htf_context(bars_by_tf: dict[str, list[Bar]], setup_side: str, digits: int = 2) -> dict:
     """Live broker D1/H4/H1/M15 structure, PDH/PDL, liquidity pools & opposing breaker check."""
-    want_bias = "BULLISH" if setup_side.upper() == "LONG" else "BEARISH"
     d1 = _tf_bias(bars_by_tf.get("D1") or [], k=1)
     h4 = _tf_bias(bars_by_tf.get("H4") or [], k=2)
     h1 = _tf_bias(bars_by_tf.get("H1") or [], k=2)
@@ -120,20 +121,17 @@ def compute_live_htf_context(bars_by_tf: dict[str, list[Bar]], setup_side: str, 
 
     # HTF availability: missing H4 AND missing D1 is explicitly UNAVAILABLE (never ALIGNED!)
     htf_available = d1["available"] or h4["available"]
-    opposing_bias = "BEARISH" if want_bias == "BULLISH" else "BULLISH"
-    # Tri-state HTF alignment facts: True = available & aligned, False = available &
-    # affirmatively opposed, None = HTF data unavailable. Missing data is NOT evidence of
-    # misalignment: it must evaluate as UNKNOWN, never as a False that could satisfy a
-    # thesis_invalidation_conditions check via equals:false.
-    d1_aligned = (d1["bias"] == want_bias) if d1["available"] else None
-    h4_aligned = (h4["bias"] == want_bias) if h4["available"] else None
-    h1_aligned = (h1["bias"] == want_bias) if h1["available"] else None
-    h4_opposes = h4["available"] and h4["bias"] == opposing_bias
+    # Only the per-TF evidence changes: NEUTRAL/missing is None/UNKNOWN, not opposition.
+    # Aggregate and status retain the legacy boolean behavior for entry compatibility.
+    d1_aligned = bias_alignment(d1["bias"], setup_side, available=d1["available"])
+    h4_aligned = bias_alignment(h4["bias"], setup_side, available=h4["available"])
+    h1_aligned = bias_alignment(h1["bias"], setup_side, available=h1["available"])
+    live_aligned = aggregate_alignment(d1_aligned, h4_aligned, h1_aligned)
 
     if not htf_available:
         live_aligned = False
         alignment_status = "UNAVAILABLE"
-    elif (d1_aligned or h4_aligned) and not h4_opposes:
+    elif live_aligned:
         live_aligned = True
         alignment_status = "ALIGNED"
     else:
@@ -293,7 +291,7 @@ def evaluate_ilos_v2(
     req_col_hit_ts = _check_level_swept(obj_col_req) if obj_col_req else None
 
     # Use LIVE broker HTF bias when available. Per-timeframe alignment is tri-state
-    # (True = available & aligned, False = available & opposed, None = unavailable): pass the
+    # (True = aligned, False = opposed, None = non-directional/unavailable): pass the
     # producer's values through unchanged. An unavailable timeframe is UNKNOWN — it must never
     # be forced to False, or missing data would satisfy equals:false thesis-invalidation
     # conditions as if it were genuine opposing evidence.
@@ -330,6 +328,22 @@ def evaluate_ilos_v2(
 
     rel_res = evaluate_condition(ilos["relevant_htf_conditions"], htf_facts)
     thesis_inv_res = evaluate_condition(ilos["thesis_invalidation_conditions"], htf_facts)
+    legacy_thesis_inv_res = None
+    if not thesis_inv_res.is_pass():
+        legacy_facts = dict(htf_facts)
+        for key, tf in (("d1_aligned", "d1"), ("h4_aligned", "h4"), ("h1_aligned", "h1")):
+            if extra_facts and key in extra_facts:
+                continue
+            raw_tf = live_htf.get(tf) or {}
+            if isinstance(raw_tf, dict) and "bias" in raw_tf:
+                legacy_value = legacy_bias_alignment(
+                    raw_tf["bias"], side, available=bool(raw_tf.get("available")),
+                )
+            else:
+                # Aggregate-only/legacy callers cannot prove that None was NEUTRAL.
+                legacy_value = htf_facts[key]["value"]
+            legacy_facts[key] = {**htf_facts[key], "value": legacy_value}
+        legacy_thesis_inv_res = evaluate_condition(ilos["thesis_invalidation_conditions"], legacy_facts)
 
     # Check if Scenario B opposite-to-original-objective has an authorized transition
     transition_audit = {
@@ -431,6 +445,22 @@ def evaluate_ilos_v2(
         transition_audit["transition_authorized"] = True
         transition_audit["transition_status"] = "TRANSITION_VERIFIED"
         transition_audit["transition_detail"] = tr_res.detail
+
+    # Do not turn a neutral-only legacy invalidation into a new ENTER NOW.
+    # Missing-only UNKNOWN and genuine opposing False retain their old outcomes.
+    if (legacy_thesis_inv_res is not None and legacy_thesis_inv_res.is_pass()
+            and not thesis_inv_res.is_pass() and rel_res.status != FAIL
+            and not any(value is False for value in (d1_ok, h4_ok, h1_ok))):
+        return {
+            "status": UNKNOWN,
+            "objective_status": ilos["objective_lock_status"],
+            "htf_aligned": htf_aligned,
+            "needs_reanalysis": False,
+            "reason": f"ILOS thesis invalidation condition {thesis_inv_res.status}: {thesis_inv_res.detail}",
+            "transition_audit": transition_audit,
+            "htf_ast": rel_res.to_dict(),
+            "thesis_inv_ast": thesis_inv_res.to_dict(),
+        }
 
     if not rel_res.is_pass():
         return {

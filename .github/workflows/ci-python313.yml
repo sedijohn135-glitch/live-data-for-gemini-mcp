@@ -12,6 +12,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Required by the actual f7567db old-vs-new HTF differential test
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
@@ -56,6 +58,7 @@ jobs:
             test_missed_entry_guard.py \
             test_htf_fact_tristate.py \
             test_htf_available_and_conflict_diag.py \
+            test_htf_neutral_unavailable.py \
             test_registration_acknowledgement.py \
             test_lifecycle_notifications.py \
             test_readiness_blockers.py \
