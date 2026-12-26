@@ -1005,4 +1005,3 @@ def test_consolidated_exception_fails_closed(monkeypatch):
     assert out.should_enqueue_outbox is False and out.should_emit_live is False
     assert _confirmations(db) == [] and db.list_signals() == []
     db.close()
-
