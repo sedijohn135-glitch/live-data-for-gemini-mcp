@@ -17,15 +17,37 @@ from collections.abc import Awaitable, Callable
 from .config import ZFConfig
 from .db import ZFDatabase
 from .decimal_utils import to_decimal
+from .emission_authority import (
+    is_consolidated_config,
+    validate_fresh_dispatch_audit,
+    validate_persisted_emission_identity,
+)
 from .market_feed import Tick
 from .registration_ack import is_registration_ack
 from .lifecycle_notify import is_lifecycle_notification
 
 
+def _is_entry_ticket_text(text: object) -> bool:
+    """Recognize entry layouts without trusting an informational outbox-id prefix.
+
+    V13 has no zf_outbox producer, so unlike the legacy confirmation transport there is no
+    V13 exemption here.  An entry-shaped REG:/NOTIF: row must go through entry proof checks.
+    """
+    lines = str(text or "").splitlines()
+    first = lines[0].strip() if lines else ""
+    return (first.startswith("🟢 REAL CONFIRMATION — ENTER NOW")
+            or (first.startswith("MULTISNIPER07 v6.") and len(lines) > 1
+                and lines[1].strip() == "REAL CONFIRMATION — ENTER NOW"))
+
+
 def is_informational(item: dict) -> bool:
-    """REG: registration acknowledgements and NOTIF: lifecycle notifications are
-    informational messages dispatched by the informational dispatchers only."""
-    return is_registration_ack(item) or is_lifecycle_notification(item)
+    """Only genuine non-entry REG:/NOTIF: rows use the informational dispatchers.
+
+    Prefixes alone are not authority: an entry-shaped row remains in ``dispatch_pending`` and
+    therefore requires the consolidated persisted/fresh proof instead of bypassing it.
+    """
+    return ((is_registration_ack(item) or is_lifecycle_notification(item))
+            and not _is_entry_ticket_text(item.get("telegram_text")))
 
 
 class OutboxDispatcher:
@@ -51,6 +73,7 @@ class OutboxDispatcher:
         # are informational and dispatched by dispatch_registration_acks /
         # dispatch_lifecycle_notifications only - they never enter the ENTER NOW paths below.
         pending_items = [i for i in pending_items if not is_informational(i)]
+        consolidated = is_consolidated_config(self.config)
         if (self.config.mode != "live" or not self.config.live_enter_now_enabled
                 or getattr(self.config, "operating_mode", "") == "UNIFIED_SHADOW"):
             # Unified ENTER NOW is never delivered in paper/shadow: truthful SUPPRESSED_PAPER
@@ -66,11 +89,48 @@ class OutboxDispatcher:
                 results.append({"outbox_id": item["outbox_id"], "state": "SUPPRESSED_PAPER", "sent": False})
             return results
 
+        if consolidated and getattr(self.config, "operating_mode", "") != "UNIFIED_LIVE":
+            # Direct ZFConfig construction bypasses load_config normalization.  Consolidated
+            # live delivery is valid only in the explicit UNIFIED_LIVE operating mode.
+            for item in pending_items:
+                now = now_ms_fn()
+                reason = "CONSOLIDATED_LIVE_CONFIG=FAIL: OPERATING_MODE must be UNIFIED_LIVE"
+                self.db.update_outbox_state(item["outbox_id"], "FAILED_EXPIRED", now, last_error=reason)
+                if on_abort_fn is not None:
+                    on_abort_fn(item, reason, now)
+                results.append({"outbox_id": item["outbox_id"], "state": "FAILED_EXPIRED", "sent": False, "reason": reason})
+            return results
+
         for item in pending_items:
             now = now_ms_fn()
             oid = item["outbox_id"]
             sym = item["symbol"]
             side = item["side"]
+
+            if consolidated:
+                # A pending row without its own persisted UnifiedAuthority proof is not
+                # dispatchable, including rows left by an older version or a compatibility writer.
+                authorization = self.db.get_emission_authorization(item["dedup_key"])
+                signal = self.db.get_signal(item["dedup_key"])
+                proof_ok, proof_reason = validate_persisted_emission_identity(
+                    authorization, item, signal,
+                )
+                if item.get("mode") != "live":
+                    proof_ok, proof_reason = False, "consolidated outbox row is not live"
+                if not proof_ok:
+                    reason = f"CONSOLIDATED_PROVENANCE=FAIL: {proof_reason}"
+                    self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                    if on_abort_fn is not None:
+                        on_abort_fn(item, reason, now)
+                    results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": reason})
+                    continue
+                if revalidate_dispatch_fn is None:
+                    reason = "CONSOLIDATED_REVALIDATION=FAIL: fresh UnifiedAuthority revalidation is required"
+                    self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                    if on_abort_fn is not None:
+                        on_abort_fn(item, reason, now)
+                    results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": reason})
+                    continue
 
             self.db.update_outbox_state(oid, "DISPATCH_REVALIDATING", now)
 
@@ -129,7 +189,29 @@ class OutboxDispatcher:
             text_to_send = item["telegram_text"]
             dispatch_audit: dict | None = None
             if revalidate_dispatch_fn is not None:
-                ok_reval, reval_reason, fresh_text, dispatch_audit = revalidate_dispatch_fn(item, tick, now)
+                try:
+                    ok_reval, reval_reason, fresh_text, dispatch_audit = revalidate_dispatch_fn(item, tick, now)
+                except Exception as exc:
+                    if not consolidated:
+                        raise
+                    reason = f"CONSOLIDATED_REVALIDATION=FAIL: {type(exc).__name__}: {exc}"
+                    self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                    if on_abort_fn is not None:
+                        on_abort_fn(item, reason, now)
+                    results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": reason})
+                    continue
+                if consolidated:
+                    fresh_ok, fresh_reason = validate_fresh_dispatch_audit(
+                        dispatch_audit, setup_id=item["setup_id"], setup_version=item["setup_version"],
+                        dedup_key=item["dedup_key"], symbol=sym, quote_symbol=tick.symbol,
+                        side=item["side"], mode=item["mode"],
+                        telegram_text=fresh_text, now_ms=now, quote_ts_ms=tick.effective_ts_ms,
+                        confirmation_ts_ms=item["confirmation_ts_ms"],
+                        event_id=tick.event_id or f"EV:{sym}:{now}", bid=tick.bid, ask=tick.ask,
+                    )
+                    if not fresh_ok:
+                        ok_reval = False
+                        reval_reason = f"CONSOLIDATED_FRESH_PROVENANCE=FAIL: {fresh_reason}"
                 if not ok_reval:
                     reason = f"DISPATCH_REVALIDATION_ABORT: {reval_reason}"
                     self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
@@ -259,7 +341,9 @@ class OutboxDispatcher:
     ) -> list[dict]:
         """Drain PENDING registration acknowledgement items (outbox_id "REG:...") only."""
         return await self._dispatch_informational(
-            predicate=is_registration_ack, send_fn=send_fn, now_ms_fn=now_ms_fn)
+            predicate=lambda item: is_registration_ack(item) and is_informational(item),
+            send_fn=send_fn, now_ms_fn=now_ms_fn,
+        )
 
     async def dispatch_lifecycle_notifications(
         self,
@@ -269,4 +353,6 @@ class OutboxDispatcher:
     ) -> list[dict]:
         """Drain PENDING Unified lifecycle notification items (outbox_id "NOTIF:...") only."""
         return await self._dispatch_informational(
-            predicate=is_lifecycle_notification, send_fn=send_fn, now_ms_fn=now_ms_fn)
+            predicate=lambda item: is_lifecycle_notification(item) and is_informational(item),
+            send_fn=send_fn, now_ms_fn=now_ms_fn,
+        )

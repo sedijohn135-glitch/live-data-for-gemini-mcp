@@ -15,7 +15,7 @@ status_text / health for the read-only views."""
 import asyncio
 import logging
 
-from old import flush
+from old import flush, is_v6_enter_now_text
 from v6 import stamp
 
 from . import after, orchestrator, state
@@ -116,9 +116,12 @@ def _drop_pending_for(box, records):
         return any(f"Pair: {symbol}" in text and first.startswith("👁 MULTI-AGENT CONFIRMATION")
                    and f"· {source}" in first for symbol, source in announcements)
 
-    before = len(box["outbox"])
-    box["outbox"][:] = [item for item in box["outbox"] if not obsolete(item)]
-    return before - len(box["outbox"])
+    keys = ("outbox", state.CONSOLIDATED_V13_OUTBOX)
+    before = sum(len(box.get(key) or []) for key in keys)
+    for key in keys:
+        if key in box:
+            box[key][:] = [item for item in box[key] if not obsolete(item)]
+    return before - sum(len(box.get(key) or []) for key in keys)
 
 
 def _cancel(box, rec, reason, now, notify=True):
@@ -273,18 +276,31 @@ def unfollow(box, symbol, v13=False):
             r["follow"] = None
 
 
+def _queue_trusted_v13(box, text, now):
+    outbox = box.setdefault(state.CONSOLIDATED_V13_OUTBOX, [])
+    outbox.append([now, text])
+    del outbox[:-state.OUTBOX]
+
+
 def act(box, rec, actions, now, cfg):
     """The follow-up's actions: a message to queue, or a new setup born from it (a stop hunt, a retest)."""
     correlated = state.is_unified_correlated(box, rec)
+    consolidated = getattr(cfg, "consolidated_single_authority", False)
+    consolidated_v6 = consolidated and not is_v13(rec)
+    consolidated_v13 = consolidated and is_v13(rec)
     for a in actions:
         if a[0] == "send":
-            if correlated:
+            if correlated or (consolidated_v6 and is_v6_enter_now_text(a[1])):
                 # Task 21: follow-up/after messages (trade health, stop hunt, outcome, retest)
                 # for a Unified-correlated record stay internal - Unified owns every
                 # user-facing lifecycle notification. Evaluation/persistence is unchanged.
+                # Consolidated mode additionally suppresses independent V6 entry tickets.
                 JOURNAL.write("follow_suppressed", setupId=rec["id"], text=a[1])
                 continue
-            box["outbox"].append([now, a[1]])
+            if consolidated_v13 and is_v6_enter_now_text(a[1]):
+                _queue_trusted_v13(box, a[1], now)
+            else:
+                box["outbox"].append([now, a[1]])
             JOURNAL.write("follow", setupId=rec["id"], text=a[1])
             continue
         raw, text = a[1], a[2]
@@ -296,7 +312,12 @@ def act(box, rec, actions, now, cfg):
         if text and not correlated:
             # The derived setup dict copies shadowCorrelationId, so the derived record itself
             # is correlated too - Unified owns its notifications as well (Task 21).
-            box["outbox"].append([now, text])
+            if consolidated_v6 and is_v6_enter_now_text(text):
+                JOURNAL.write("follow_suppressed", setupId=rec["id"], text=text)
+            elif consolidated_v13 and is_v6_enter_now_text(text):
+                _queue_trusted_v13(box, text, now)
+            else:
+                box["outbox"].append([now, text])
         JOURNAL.write("derived", setupId=raw["setupId"], origin=rec["id"], accepted=bool(new), text=text)
     del box["outbox"][:-state.OUTBOX]
 
@@ -400,11 +421,19 @@ async def send_loop(deps, cfg, box):
         JOURNAL.write("message", mode="simulation", text=text)
         return True
     send = deps.telegram if cfg.mode == "live" else logged
+    v13_send = getattr(deps, "telegram_v13", send) if cfg.mode == "live" else send
     while True:
         await asyncio.sleep(2)
-        if box["outbox"]:
+        if box["outbox"] or box.get(state.CONSOLIDATED_V13_OUTBOX):
             try:
-                await flush(box, deps.now(), send, deps.save)
+                if box["outbox"]:
+                    await flush(box, deps.now(), send, deps.save,
+                                consolidated_single_authority=getattr(cfg, "consolidated_single_authority", False))
+                if box.get(state.CONSOLIDATED_V13_OUTBOX):
+                    # This queue is writable only by trusted V13 record paths.  Its explicit
+                    # sender is not a title/source-label exemption in generic transport.
+                    await flush(box, deps.now(), v13_send, deps.save,
+                                outbox_key=state.CONSOLIDATED_V13_OUTBOX)
             except Exception:
                 log.exception("confirmation telegram")
 
@@ -513,7 +542,8 @@ def status_text(root):
 def health(root):
     cfg = settings()
     box = ensure_state(root)
-    return {"enabled": cfg.enabled, "mode": cfg.mode, "outbox": len(box["outbox"]),
+    return {"enabled": cfg.enabled, "mode": cfg.mode,
+            "outbox": len(box["outbox"]) + len(box.get(state.CONSOLIDATED_V13_OUTBOX) or []),
             "active": sum(r["state"] not in state.TERMINAL for r in box["records"].values()),
             "finished": sum(r["state"] in state.TERMINAL for r in box["records"].values()),
             "following": sum(bool(r.get("follow")) for r in box["records"].values()),

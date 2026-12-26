@@ -20,7 +20,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from .agent_policy_registry import LEGACY_VALUE, resolve_policy_mode
+from .agent_policy_registry import CONSOLIDATED_VALUE, LEGACY_VALUE, resolve_policy_mode
 from .conflicts import APPROVED_LIVE_POLICIES, STRATEGY_CONFLICTS
 
 OPERATING_MODES = (
@@ -66,6 +66,16 @@ def effective_operating_mode() -> str:
     if zf_mode == "paper":
         return "UNIFIED_PAPER"
     return "LEGACY_COMPATIBILITY"
+
+
+def consolidated_policy_enabled() -> bool:
+    """Whether independent legacy V6 entry delivery must be fail-closed right now.
+
+    This is intentionally separate from OPERATING_MODE: the consolidation flag is the rollback
+    boundary requested for the 33-role policy, and legacy/shadow retain their prior send paths.
+    Unknown values resolve to legacy through the same parser used by ``load_config``.
+    """
+    return resolve_policy_mode(_env("ZF_V6_AGENT_POLICY", LEGACY_VALUE)) == CONSOLIDATED_VALUE
 
 
 @dataclass(frozen=True)

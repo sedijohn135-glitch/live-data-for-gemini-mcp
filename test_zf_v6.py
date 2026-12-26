@@ -517,7 +517,7 @@ def test_19_edge_scenarios():
         db1.close()
         db2 = ZFDatabase(p)
         e2 = ZeroFloatEngine(db2, ZFConfig(mode="paper", live_enter_now_enabled=False))
-        assert e2.db.schema_version() == 6
+        assert e2.db.schema_version() == 7
         res_out = e2.evaluate_setup("RESTART-1", 1, tick=t_now, raw_bars_by_tf=bars, connected=True, now_ms=T0 + 15 * MIN_MS)
         assert res_out.engine_status == "EXECUTABLE_ALERTED"
         db2.close()

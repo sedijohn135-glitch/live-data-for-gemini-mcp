@@ -690,8 +690,8 @@ def test_rollback_flag_restores_legacy_without_losing_state_or_duplicate_signals
 
 def test_migration_006_shadow_table_isolated_and_constrained(tmp_path):
     db = ZFDatabase(str(tmp_path / "m006.db"))
-    assert db.migrate() == [1, 2, 3, 4, 5, 6]
-    assert db.schema_version() == 6
+    assert db.migrate() == [1, 2, 3, 4, 5, 6, 7]
+    assert db.schema_version() == 7
     assert db.migrate() == []  # idempotent
     cols = {r["name"] for r in db.conn.execute("PRAGMA table_info(zf_agent_policy_shadow)").fetchall()}
     for col in ("shadow_id", "setup_id", "setup_version", "legacy_decision", "proposed_decision",
@@ -801,8 +801,8 @@ def test_schema_v5_to_v6_upgrade_is_additive_and_non_destructive(tmp_path, monke
     assert "zf_agent_policy_shadow" not in tables_v5
     assert len(tables_v5) >= 10  # a real v5 schema was built, not an empty database
 
-    # --- upgrade v5 -> v6 in place with the real migrations dir ---
-    monkeypatch.setattr(dbmod, "MIGRATIONS_DIR", real_dir)
+    # --- upgrade v5 -> v6 in place; cap this historical test at migration 006 ---
+    monkeypatch.setattr(dbmod, "MIGRATIONS_DIR", _migrations_upto(tmp_path, 6))
     assert db.migrate() == [6]
     assert db.schema_version() == 6
     assert db.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
@@ -1033,7 +1033,7 @@ def test_shadow_counterfactual_would_relax_advisory_veto_but_zero_emission():
 
     # persistence: counterfactual row stored, zero outbox/signals, emission_allowed = 0
     db = ZFDatabase(":memory:")
-    assert db.migrate() == [1, 2, 3, 4, 5, 6]
+    assert db.migrate() == [1, 2, 3, 4, 5, 6, 7]
     record_policy_shadow(db, contract=tu.scenario_a_short(), shared=shared, agent_res=res,
                          decision="WAIT", engine_status="WATCHING", now_ms=T0, policy_mode="shadow")
     row = db.list_agent_policy_shadow()[0]

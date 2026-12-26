@@ -4,6 +4,7 @@ liquidity levels computed exactly from those candles. It never trades. Its other
 plan's entry zone and send the user one Telegram message, HYR TANI with SL and TPs, when the entry confirms; and log
 every plan, entry and NO TRADE silently for one Telegram report on Sunday evening."""
 import asyncio
+import contextvars
 import difflib
 import functools
 import hashlib
@@ -44,12 +45,14 @@ from core import aggregate, bucket, ny_ms, server_time
 from ctrader import PERIOD_MIN, CTrader, CTraderError
 from zf_v6.config import (
     check_unified_live_readiness as zf_check_live_readiness,
+    consolidated_policy_enabled,
     load_config as zf_load_config,
 )
 from zf_v6.conflicts import conflict_report as zf_conflict_report
 from zf_v6.contract import export_json_schema as zf_export_schema
 from zf_v6.db import ZFDatabase
 from zf_v6.decimal_utils import SymbolSpec, default_symbol_spec
+from zf_v6.emission_authority import UNIFIED_AUTHORITY
 from zf_v6.event_stream import EventMarketCache, LatencyTracker, OrderedEventQueue
 from zf_v6.market_feed import Bar as ZFBar, Tick as ZFTick
 from zf_v6.models import list_model_registry as zf_model_registry
@@ -176,8 +179,29 @@ ct = CTrader(env("CTRADER_CLIENT_ID"), env("CTRADER_CLIENT_SECRET"), ctrader_tok
              env("CTRADER_ACCOUNT_ID") or env("CTRADER_ACCOUNT"), store_tokens)
 
 
-async def _telegram_send(text, archive=True):
+# Set only around the individual send_fn invocation after OutboxDispatcher has completed its
+# persisted/fresh proof checks.  Context variables are task-local, so unrelated ILOS/V13/report
+# tasks and other callbacks in the drain never inherit this permit.
+_ZF_VALIDATED_OUTBOX_SEND = contextvars.ContextVar("zf_validated_outbox_send", default=False)
+
+
+def _consolidated_transport_required() -> bool:
+    """Fail closed during flag/config mismatch; only a full legacy restart rolls transport back."""
+    if consolidated_policy_enabled():
+        return True
+    runtime = globals().get("_ZF_RUNTIME") or {}
+    cfg = runtime.get("config") or getattr(runtime.get("engine"), "config", None)
+    return getattr(cfg, "agent_policy", "legacy") == "consolidated"
+
+
+async def _telegram_send(text, archive=True, _trusted_v13=False):
     """Send text; archive only delivered, setup-identified messages, never command responses."""
+    if (_consolidated_transport_required() and old.is_v6_enter_now_text(text)
+            and not _trusted_v13):
+        # No title/source/setup label is a strategy permit.  Only the explicit trusted V13
+        # record-queue sender below may deliver the shared confirmation title outside Unified.
+        log.warning("consolidated authority: suppressed non-Unified ENTER NOW ticket")
+        return False
     log.info("telegram: %s", text.splitlines()[0][:200])
     token, chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
     if not (token and chat):
@@ -207,6 +231,14 @@ async def telegram(text):
     return await _telegram_send(text)
 
 
+async def _telegram_v13_confirmation(text):
+    """Transport for the confirmation package's trusted V13-record queue only.
+
+    This private path is wired through CONFIRM.telegram_v13; message text alone never selects it.
+    """
+    return await _telegram_send(text, _trusted_v13=True)
+
+
 async def telegram_reply(text):
     return await _telegram_send(text, archive=False)
 
@@ -219,6 +251,12 @@ async def telegram_once(text):
     duplicate a delivered ENTER NOW. Transport errors therefore propagate to
     the dispatcher instead of being retried or swallowed here.
     """
+    if (_consolidated_transport_required() and old.is_v6_enter_now_text(text)
+            and not _ZF_VALIDATED_OUTBOX_SEND.get()):
+        # A text "Authority" label is forgeable and is NOT a permit.  Only the task-local
+        # scope around the dispatcher's individual post-proof send can deliver a V6 entry ticket.
+        log.warning("consolidated authority: refused non-Unified ENTER NOW transport")
+        return False
     token, chat = env("TELEGRAM_BOT_TOKEN"), env("TELEGRAM_CHAT_ID")
     if not (token and chat):
         log.warning("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID missing")
@@ -653,6 +691,8 @@ async def log_no_trade(
 
 
 async def send_hyr(symbol, side, price, sl, tps, digits, why, limit=False):
+    # ILOS/QM (and their limits/follow-ups) are a separate required strategy, not independent
+    # consolidated V6 confirmation tickets; their existing sender must remain unchanged.
     num = lambda x: f"{x:.{digits}f}"  # noqa: E731
     head = f"{side.upper()} LIMIT — {symbol}\nLimit" if limit else f"HYR TANI — {side.upper()} {symbol}\nÇmimi"
     await telegram(f"🎯 {head}: {num(price)}\nSL: {num(sl)}\n"
@@ -1743,6 +1783,14 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
             "dispatch_validation_result": "APPROVED" if ok else "ABORTED",
             "blocking_reasons": fresh_out.blocking_reasons[:6],
         }
+        if getattr(engine.config, "agent_policy", "legacy") == "consolidated":
+            audit.update({
+                "authority": UNIFIED_AUTHORITY,
+                "final_decision": fresh_out.final_decision,
+                "inspector_approved": fresh_out.inspector_result.get("approved") is True,
+                "dispatch_quote_ts_ms": fresh_out.trace_event.get("quote_ts_ms"),
+                "emission_provenance": fresh_out.evidence.get("emission_provenance"),
+            })
         return ok, (", ".join(fresh_out.blocking_reasons[:3]) if not ok else "OK"), fresh_out.telegram_text, audit
 
     def _on_delivery(item: dict, delivery: str, ts_done: int, audit: dict | None) -> None:
@@ -1776,8 +1824,23 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
 
     ack_results = await outbox.dispatch_registration_acks(send_fn=telegram_once, now_ms_fn=now_ms)
     ack_results += await outbox.dispatch_lifecycle_notifications(send_fn=telegram_once, now_ms_fn=now_ms)
+    validated_consolidated = (
+        consolidated_policy_enabled()
+        and getattr(engine.config, "agent_policy", "legacy") == "consolidated"
+    )
+
+    async def _send_validated_outbox(text: str) -> bool:
+        # The dispatcher invokes this only after all persisted and fresh dispatch checks pass.
+        # Keeping the permit inside this wrapper prevents revalidation/delivery callbacks or a
+        # later item in the same drain from borrowing authority for an unrelated direct send.
+        permit = _ZF_VALIDATED_OUTBOX_SEND.set(validated_consolidated)
+        try:
+            return await telegram_once(text)
+        finally:
+            _ZF_VALIDATED_OUTBOX_SEND.reset(permit)
+
     results = await outbox.dispatch_pending(
-        send_fn=telegram_once,
+        send_fn=_send_validated_outbox,
         latest_tick_fn=cache.latest_tick,
         safety_ok_fn=_safety_ok,
         now_ms_fn=now_ms,
@@ -2592,8 +2655,8 @@ HYBRID = SimpleNamespace(  # the hybrid mode shares this process's cTrader conne
     snapshot=lambda symbol: sniper_json(symbol))
 CONFIRM = SimpleNamespace(  # the multi-agent confirmation reads the same read-only helpers; it has no order code
     state=state, save=save, quote=quote, history=history, trend=v6_trend, news=hybrid_news,
-    telegram=lambda text: telegram(text), ready=lambda: ct.ready.is_set(), now=now_ms,
-    log_path=DATA / "confirmation.jsonl")
+    telegram=lambda text: telegram(text), telegram_v13=lambda text: _telegram_v13_confirmation(text),
+    ready=lambda: ct.ready.is_set(), now=now_ms, log_path=DATA / "confirmation.jsonl")
 
 
 async def history_csv(request):
