@@ -566,7 +566,7 @@ Entry = PDA me rank MË TË LARTË valid.
 
 **Limite sipas instrumentit:**
 
-  - XAUUSD: 10–30 pips (>20 kërkon arsye)
+  - XAUUSD: SL = 30–60 pips ($3–$6), përfshirës; 1 SL pip = $0.10. Brenda range-it pa `sl_override_reason`; jashtë range-it refuzo edhe me override. Kurrë mos zgjero/ngushto SL-në strukturore për të kaluar filtrin.
   - BTCUSD: $50 deri 1.2% e entry-t (>$150 kërkon arsye)
   - RR: TP1 ≥ 2R dhe DOL ≥ 3R
 

@@ -11,11 +11,19 @@ Hard rules:
 from decimal import Decimal, ROUND_DOWN
 
 from .conflicts import resolve_conflict
-from .decimal_utils import SymbolSpec, fmt_price, fmt_ratio, to_decimal
+from .decimal_utils import XAUUSD_SL_PIP_SIZE, SymbolSpec, fmt_price, fmt_ratio, to_decimal
 from .market_feed import Tick, executable_quote
 
 DISPLAY_ROUNDING = "ROUND_DOWN"
 AUTH_COMPARISON = "UNROUNDED_DECIMAL"
+
+# Authorized XAUUSD-only SL policy. The pip unit is deliberately independent of
+# SymbolSpec.pip_size: broker pip_position controls display/tick conversion, not
+# the fixed gold SL unit (1 SL pip = 0.10 price units = $0.10 for XAUUSD).
+XAUUSD_SL_MIN_PIPS = Decimal("30")
+XAUUSD_SL_MAX_PIPS = Decimal("60")
+XAUUSD_SL_MIN_USD = XAUUSD_SL_PIP_SIZE * XAUUSD_SL_MIN_PIPS
+XAUUSD_SL_MAX_USD = XAUUSD_SL_PIP_SIZE * XAUUSD_SL_MAX_PIPS
 
 
 def _fmt_rr_down(val: Decimal | None) -> str | None:
@@ -162,24 +170,31 @@ def evaluate_risk_and_rr(
             )
             sl_ok = False
     elif symbol == "XAUUSD":
+        # C13 remains a required compatibility declaration, but no declared label or
+        # broker pip_position can change the authorized fixed SL-pip conversion.
         c13 = resolve_conflict(resolutions, "C13_XAUUSD_PIP_SIZE")
         if c13 is None:
-            sl_issues.append("C13_XAUUSD_PIP_SIZE unresolved: confirm IC Markets gold pip size ($0.10 vs $1.00)")
+            sl_issues.append("C13_XAUUSD_PIP_SIZE unresolved: confirm fixed XAUUSD SL pip $0.10")
+            sl_ok = False
+        elif c13 == "XAU_PIP_1_00":
+            # Deprecated contradictory label: retain schema compatibility, but never
+            # silently treat it as authorization for a different SL dollar policy.
+            sl_issues.append("C13_XAUUSD_PIP_SIZE XAU_PIP_1_00 is deprecated; fixed SL pip is $0.10")
             sl_ok = False
         else:
-            pip_size = spec.pip_size if c13 == "BROKER_PIP_POSITION" else (
-                Decimal("0.10") if c13 == "XAU_PIP_0_10" else Decimal("1.00")
-            )
-            sl_pips = risk / pip_size
-            if sl_pips < Decimal("10"):
-                sl_issues.append(f"XAUUSD SL {sl_pips:.1f} pips below ADDITIONS 3 min 10 pips")
+            sl_pips = risk / XAUUSD_SL_PIP_SIZE
+            if risk < XAUUSD_SL_MIN_USD:
+                sl_issues.append(
+                    f"XAUUSD SL {sl_pips:.1f} pips (${risk:.2f}) below 30 pips ($3.00) minimum"
+                )
                 sl_ok = False
-            elif sl_pips > Decimal("30"):
-                sl_issues.append(f"XAUUSD SL {sl_pips:.1f} pips exceeds ADDITIONS 3 expansion max 30 pips")
+            elif risk > XAUUSD_SL_MAX_USD:
+                sl_issues.append(
+                    f"XAUUSD SL {sl_pips:.1f} pips (${risk:.2f}) above 60 pips ($6.00) maximum"
+                )
                 sl_ok = False
-            elif sl_pips > Decimal("20") and not sl_override_reason:
-                sl_issues.append(f"XAUUSD SL {sl_pips:.1f} pips > 20 pips requires explicit sl_override_reason")
-                sl_ok = False
+            # Never widen/narrow structural_sl to fit. An override reason cannot
+            # authorize a distance outside this inclusive range.
 
     # Check C01: UNROUNDED Decimal gate comparisons!
     c01 = resolve_conflict(resolutions, "C01_MIN_RR")

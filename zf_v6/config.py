@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .agent_policy_registry import CONSOLIDATED_VALUE, LEGACY_VALUE, resolve_policy_mode
 from .conflicts import APPROVED_LIVE_POLICIES, STRATEGY_CONFLICTS
+from .decimal_utils import XAUUSD_SL_PIP_SIZE, to_decimal
 
 OPERATING_MODES = (
     "LEGACY_COMPATIBILITY",
@@ -124,6 +125,22 @@ def check_unified_live_readiness(
     unverified_syms = [s for s in critical_symbols if not (specs.get(s) or {}).get("tick_size_verified")]
     if unverified_syms:
         blockers.append(f"broker tick_size_verified=False for: {','.join(unverified_syms)}")
+    if "XAUUSD" in critical_symbols:
+        # Readiness may receive an explicit effective_sl_pip_size assertion from
+        # deployment diagnostics. It defaults to the authorized fixed policy and
+        # NEVER derives SL pip from broker pip_position/pip_size.
+        raw_sl_pip = (specs.get("XAUUSD") or {}).get(
+            "effective_sl_pip_size", XAUUSD_SL_PIP_SIZE
+        )
+        try:
+            effective_sl_pip = to_decimal(raw_sl_pip)
+        except ValueError:
+            effective_sl_pip = None
+        if effective_sl_pip != XAUUSD_SL_PIP_SIZE:
+            blockers.append(
+                "XAUUSD effective_sl_pip_size="
+                f"{raw_sl_pip!r} (must be exactly {XAUUSD_SL_PIP_SIZE})"
+            )
     return {"ready": not blockers, "blockers": blockers}
 
 
