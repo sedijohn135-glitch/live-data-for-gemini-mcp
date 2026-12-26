@@ -1,15 +1,15 @@
 """Task 23 — Unified v6.1 storage: unbounded producer, truthful storage errors, read-only diagnostic.
 
 Deterministic SYNTHETIC fixtures only. Zero production access, zero production writes, zero real
-Telegram, zero live broker calls, zero order code, zero data deletion.
+Telegram, zero live broker calls, zero order code, zero production data deletion.
 
 Covers:
 (a) the unbounded `zf_agent_reports` producer is bounded: repeated evaluations of an unchanged
     market picture no longer insert one ~17 KB row per setup per tick, while the first snapshot
     and every REAL decision-relevant transition are still recorded immediately, and a bounded
     heartbeat still writes periodically;
-(b) existing snapshot rows are NEVER deleted by the fix (all setup/contract/audit/dedup state
-    preserved);
+(b) the evaluation producer itself never deletes snapshot rows (all setup/contract/audit/dedup
+    state preserved); separate automatic retention is covered by test_storage_cleanup.py;
 (c) `sqlite3.OperationalError` (e.g. "database or disk is full") is reported as
     STORAGE_ERROR / stage "persistence" - never INVALID_REQUEST / contract_validation;
 (d) the persistence statement is truthful and matches DB ground truth in all three cases:
@@ -358,7 +358,12 @@ def check_f_storage_report_is_read_only_and_accurate():
     assert rep["tables"]["zf_outbox"]["protected"] is True
     assert rep["agent_reports"]["rows"] >= 1
     assert rep["inventory"]["setups_total"] == 1
-    assert rep["recovery_proposal"]["nothing_runs_automatically"] is True
+    assert rep["recovery_proposal"]["nothing_runs_automatically"] is False
+    automatic = rep["recovery_proposal"]["automatic_cleanup"]
+    assert automatic["startup_before_migrations"] is True
+    assert automatic["interval_seconds"] == 6 * 60 * 60
+    assert automatic["keep_last_per_setup"] == 5 and automatic["batch_size"] == 100
+    assert automatic["checkpoint_mode"] == "TRUNCATE"
     assert "zf_setups" in rep["recovery_proposal"]["protected_tables"]
     assert "zf_agent_reports" in rep["recovery_proposal"]["prunable_tables"]
     # STRICTLY read-only: the file was not written to
@@ -390,7 +395,18 @@ def check_g_retention_is_dry_run_and_protects_state():
     res = prune_agent_reports(dbp, keep_last_per_setup=1)
     assert res["dry_run"] is True and res["rows_deleted"] == 0
     assert res["rows_before"] == total_before and res["rows_after"] == total_before
-    assert agent_rows(ZFDatabase(dbp)) == total_before
+    # Isolate this manual-helper test from the new automatic startup retention.
+    previous_prune_env = os.environ.get("ZF_V6_PRUNE_REPORTS")
+    os.environ["ZF_V6_PRUNE_REPORTS"] = "false"
+    try:
+        chk = ZFDatabase(dbp)
+        assert agent_rows(chk) == total_before
+        chk.close()
+    finally:
+        if previous_prune_env is None:
+            os.environ.pop("ZF_V6_PRUNE_REPORTS", None)
+        else:
+            os.environ["ZF_V6_PRUNE_REPORTS"] = previous_prune_env
 
     # refuses every protected table outright
     for table in PROTECTED_TABLES:

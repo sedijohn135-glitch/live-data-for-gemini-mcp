@@ -58,6 +58,7 @@ from zf_v6.market_feed import Bar as ZFBar, Tick as ZFTick
 from zf_v6.models import list_model_registry as zf_model_registry
 from zf_v6.outbox import OutboxDispatcher
 from zf_v6.policy import export_policy_matrix as zf_policy_matrix
+from zf_v6 import storage_cleanup as zf_storage_cleanup
 from zf_v6.standard_profile import (
     STANDARD_DISPLACEMENT_PROFILE_ID,
     standard_displacement_profile_report,
@@ -1885,6 +1886,72 @@ async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
     return []
 
 
+async def _zf_prune_once(phase: str = "periodic"):
+    """Run blocking SQLite maintenance off the event loop; return its measured result."""
+    cfg = _ZF_RUNTIME.get("config") or zf_load_config(DATA)
+    return await asyncio.to_thread(
+        zf_storage_cleanup.cleanup_agent_reports, cfg.db_path, phase=phase,
+    )
+
+
+async def zf_v6_prune_worker():
+    """Startup pruning happens in ZFDatabase; subsequent runs are six hours apart."""
+    while True:
+        await asyncio.sleep(zf_storage_cleanup.PRUNE_INTERVAL_SECONDS)
+        if not zf_storage_cleanup.prune_reports_enabled():
+            continue
+        try:
+            await _zf_prune_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            cfg = _ZF_RUNTIME.get("config")
+            zf_storage_cleanup.log_cleanup_failure(
+                "periodic_worker", exc, getattr(cfg, "db_path", None),
+            )
+
+
+async def _zf_volume_alert_check(gate, *, send_fn=None, directory=None, now=None, usage=None):
+    """Send a direct, non-archived Telegram alert above 80%, at most once per Tirana day."""
+    usage = usage if usage is not None else zf_storage_cleanup.volume_usage(directory or DATA)
+    percent = usage.get("used_percent_exact")
+    if percent is None:
+        percent = usage.get("used_percent")
+    if percent is None:
+        log.warning("STORAGE_CLEANUP volume usage unavailable: %s", usage.get("error", "UNKNOWN"))
+        return False
+    now = now_ms() if now is None else now
+    if percent <= zf_storage_cleanup.VOLUME_ALERT_THRESHOLD_PERCENT or not gate.allows(now):
+        return False
+    text = (
+        f"STORAGE_CLEANUP ⚠️ volumi {usage.get('path')} është {percent:.2f}% plot "
+        f"({usage.get('used_mib')} / {usage.get('total_mib')} MiB; "
+        f"free {usage.get('free_mib')} MiB). Kontrolloni hapësirën; pastrimi automatik prek "
+        "vetëm zf_agent_reports dhe nuk bën VACUUM/backup."
+    )
+    sender = send_fn or telegram_reply  # archive=False: no state.json save and no DB dependency
+    sent = await sender(text)
+    if sent:
+        gate.mark(now)  # memory-first; a failed state-file write cannot block future alerts
+    else:
+        log.warning("STORAGE_CLEANUP volume alert was not delivered; will retry next check")
+    return bool(sent)
+
+
+async def zf_v6_volume_alert_worker(gate=None):
+    """Independent of SQLite init/cleanup, so volume alerts still work on a full disk."""
+    if gate is None:
+        gate = zf_storage_cleanup.DailyAlertGate(DATA / zf_storage_cleanup.ALERT_STATE_FILENAME)
+    while True:
+        try:
+            await _zf_volume_alert_check(gate)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.exception("STORAGE_CLEANUP volume alert worker failed error=%s; bot continues", exc)
+        await asyncio.sleep(zf_storage_cleanup.ALERT_CHECK_INTERVAL_SECONDS)
+
+
 async def zf_v6_dispatch_worker():
     wakeup = asyncio.Event()
     _ZF_RUNTIME["dispatch_wakeup"] = wakeup
@@ -2952,8 +3019,20 @@ async def main():
     cid = env("CTRADER_CLIENT_ID")  # not a secret (it appears in OAuth links); the shape explains auth failures
     log.info("cTrader client id %s…%s, %d chars, %s", cid[:6], cid[-3:], len(cid),
              "format ok" if re.fullmatch(r"\d+_[A-Za-z0-9]+", cid) else "UNEXPECTED format (expected 12345_abc…)")
+    # Create the alert gate without SQLite. If DB initialization fails on a full disk, make a
+    # direct archive=False delivery attempt BEFORE the existing Unified fail-closed abort.
+    volume_alert_gate = zf_storage_cleanup.DailyAlertGate(
+        DATA / zf_storage_cleanup.ALERT_STATE_FILENAME,
+    )
+    boot_volume_usage = zf_storage_cleanup.volume_usage(DATA)
     _, _, zf_boot_err = _get_zf_safe()  # initialize SQLite migrations & log readiness immediately (fail-safe for LEGACY_COMPATIBILITY!)
     if zf_boot_err:
+        try:
+            await _zf_volume_alert_check(volume_alert_gate, usage=boot_volume_usage)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.exception("STORAGE_CLEANUP boot volume alert failed error=%s; existing boot handling continues", exc)
         boot_cfg = _ZF_RUNTIME.get("config") or zf_load_config(DATA)
         if boot_cfg.operating_mode in ("UNIFIED_PAPER", "UNIFIED_LIVE"):
             log.critical("Aborting startup in %s because SQLite initialization failed: %s", boot_cfg.operating_mode, zf_boot_err)
@@ -2963,7 +3042,8 @@ async def main():
     # access_log off: every request line would print the secret URL into the logs
     port = int(env("PORT") or env("SERVER_PORT") or "8080")   # SERVER_PORT: the port a panel such as Wispbyte assigns
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=port, access_log=False))
-    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), zf_v6_event_loop(), zf_v6_dispatch_worker(), telegram_check(), live.run(HYBRID),
+    tasks = [asyncio.create_task(c) for c in (ct.run(), warm_up(), watch(), zf_v6_event_loop(), zf_v6_dispatch_worker(),
+                                              zf_v6_prune_worker(), zf_v6_volume_alert_worker(volume_alert_gate), telegram_check(), live.run(HYBRID),
                                               confirmation.run(CONFIRM), tunnel(port),
                                               telegram_commands.poll(state, lambda: env("TELEGRAM_BOT_TOKEN"),
                                                                      lambda: env("TELEGRAM_CHAT_ID"), save,

@@ -11,6 +11,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from .storage_cleanup import cleanup_agent_reports, log_cleanup_failure, prune_reports_enabled
+
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 
 
@@ -20,6 +22,16 @@ class ZFDatabase:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
+        # Opening SQLite may create an empty file, but no WAL/migration/application write happens
+        # before this best-effort cleanup of an EXISTING reports table. Cleanup errors are logged
+        # and returned in this attribute; they never escape into bot startup.
+        self.startup_cleanup_result = None
+        if prune_reports_enabled():
+            try:
+                self.startup_cleanup_result = cleanup_agent_reports(self.conn, phase="startup")
+            except Exception as exc:  # defensive: argument/programming errors are non-fatal too
+                self.startup_cleanup_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                log_cleanup_failure("startup", exc, self.db_path, conn=self.conn)
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute("PRAGMA foreign_keys=ON;")
         self.conn.execute("PRAGMA busy_timeout=10000;")
