@@ -27,6 +27,8 @@ from .conflicts import canonical_paper_resolutions, is_approved_for_live, resolv
 from .decimal_utils import SymbolSpec, fmt_price, to_decimal
 from .fvg import evaluate_opposing_fvg_gate
 from .htf_facts import aggregate_alignment, bias_alignment, legacy_bias_alignment
+from .lir import apply_lir_htf, apply_lir_session, lir_relaxed_contract
+from .mode_store import lir_active
 from .market_feed import Bar, DataHealthReport, SessionState, Tick, check_data_health, closed_only, session_state
 from .models import compute_model_execution_zone, evaluate_model_filters
 from .pda import evaluate_pda
@@ -519,6 +521,11 @@ def build_shared_facts(
     symbol = ident["symbol"]
     eff_resolutions, paper_assumptions = _effective_resolutions(contract, mode, paper_dev_profile)
     eff_contract = {**contract, "conflict_resolutions": eff_resolutions}
+    lir_on = lir_active()
+    if lir_on:
+        # /lir: shadow-delta (3x tail + doji) requirement off + RR/SL-limit minimums neutralized
+        # in the consumed contract copy; the persisted rows are never modified.
+        eff_contract = lir_relaxed_contract(eff_contract)
 
     # Strictly strip forming bars BEFORE any structural/trap/collection/FVG/invalidation check
     bars_by_tf = {tf: closed_only(bs, now_ms) for tf, bs in raw_bars_by_tf.items()}
@@ -550,12 +557,18 @@ def build_shared_facts(
 
     # Session (DST-aware NY ET)
     sess: SessionState = session_state(now_ms, symbol)
+    if lir_on:
+        # /lir: the clock, the session, the NY lunch and the weekend are removed.
+        apply_lir_session(sess)
 
     # Permanent invalidation vs zone degradation
     inv_res = evaluate_invalidation_v2(eff_contract, bars_by_tf, ident["created_at_ms"], eff_resolutions)
 
     # Live HTF context (D1/H4/H1/M15 from broker cache — missing HTF != ALIGNED!)
     live_htf = compute_live_htf_context(bars_by_tf, side, spec.digits)
+    if lir_on:
+        # /lir: direction/trend/HTF (d1/h4/h1_aligned, C09) removed — Gemini's own direction.
+        apply_lir_htf(live_htf, side)
 
     # Opposing FVG preliminary scan
     approach_start = ident["created_at_ms"]

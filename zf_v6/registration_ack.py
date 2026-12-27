@@ -52,6 +52,18 @@ def build_registration_ack_text(contract: dict[str, Any],
     ident = contract["identity"]
     lv = contract["original_levels"]
     zone = f"{lv['real_zone_low']}–{lv['real_zone_high']}"
+    try:
+        from .mode_store import lir_active
+        if lir_active():
+            word = "BLEJ" if ident["side"] == "LONG" else "SHIT"
+            return "\n".join([
+                f"📌 Zona u regjistrua — {word} {ident['symbol']}",
+                f"Zona: {zone}",
+                "Po ndiqet. Prit prekjen dhe konfirmimin. Hyrja ende e lejuar? JO.",
+                f"ID: {ident['setup_id']} · v{ident['setup_version']}",
+            ])
+    except Exception:
+        pass
     return "\n".join([
         "SETUP REGISTERED — WATCHING",
         "",

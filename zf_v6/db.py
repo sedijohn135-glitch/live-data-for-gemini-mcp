@@ -697,6 +697,95 @@ class ZFDatabase:
             "schema_version": self.schema_version(),
         }
 
+    # ------------------------------------------------------------------
+    # /lir mode: once-per-zone emission registry + zone models A/B state.
+    # Additive only: nothing existing is ever modified or deleted by these.
+    # ------------------------------------------------------------------
+    def record_zone_emission(self, *, zone_key: str, setup_id: str, setup_version: int,
+                             symbol: str, side: str, source: str, model_label: str,
+                             dedup_key: str, now_ms: int, telegram_text: str) -> bool:
+        """Durably mark the zone as signaled (INSERT OR IGNORE). True only for the FIRST
+        confirmer — the primary key is the once-per-zone gate for old system, model A and B."""
+        cur = self.conn.execute(
+            """
+            INSERT OR IGNORE INTO zf_zone_emissions (
+                zone_key, setup_id, setup_version, symbol, side, source, model_label,
+                dedup_key, emitted_at_ms, telegram_text
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (zone_key, setup_id, setup_version, symbol, side, source, model_label,
+             dedup_key, int(now_ms), telegram_text),
+        )
+        return cur.rowcount == 1
+
+    def get_zone_emission(self, zone_key: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM zf_zone_emissions WHERE zone_key = ?", (zone_key,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_trackable_setups(self, symbol: str | None = None) -> list[dict]:
+        """Rows the /lir zone models A and B still follow: the two active pre-entry states
+        PLUS the two states where the old system stopped but A/B keep following
+        (NEEDS_REANALYSIS, MISSED_ENTRY). Terminal states are excluded here; A/B stop on them
+        through sync() (the unified lifecycle notifications already covered the transition)."""
+        statuses = ("WATCHING", "CONFIRMED_AWAITING_ENTRY", "NEEDS_REANALYSIS", "MISSED_ENTRY")
+        placeholders = ",".join("?" for _ in statuses)
+        params: list[Any] = [*statuses]
+        where = f"engine_status IN ({placeholders})"
+        if symbol:
+            where += " AND symbol = ?"
+            params.append(symbol.upper())
+        rows = self.conn.execute(
+            f"SELECT * FROM zf_setups WHERE {where} ORDER BY symbol, created_at_ms DESC",
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_ab_state(self, zone_key: str, model: str, symbol: str, side: str,
+                      state_json: str, now_ms: int) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO zf_ab_state (zone_key, model, symbol, side, state_json, updated_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(zone_key, model) DO UPDATE SET
+                symbol=excluded.symbol, side=excluded.side,
+                state_json=excluded.state_json, updated_at_ms=excluded.updated_at_ms
+            """,
+            (zone_key, model, symbol, side, state_json, int(now_ms)),
+        )
+
+    def load_ab_states(self) -> list[dict]:
+        rows = self.conn.execute("SELECT * FROM zf_ab_state ORDER BY zone_key, model").fetchall()
+        return [dict(r) for r in rows]
+
+    def count_outbox_with_prefix(self, prefix: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM zf_outbox WHERE outbox_id LIKE ? || '%'", (prefix,)
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def last_outbox_created_at(self, prefix: str) -> int | None:
+        row = self.conn.execute(
+            "SELECT MAX(created_at_ms) AS m FROM zf_outbox WHERE outbox_id LIKE ? || '%'", (prefix,)
+        ).fetchone()
+        return int(row["m"]) if row and row["m"] is not None else None
+
+    def has_delivered_unified_outbox(self, setup_id: str, setup_version: int) -> bool:
+        """True when a Unified ENTER NOW outbox row for this setup was delivered (or may have
+        been: AMBIGUOUS counts as possibly-delivered, same as the journal follow rule)."""
+        row = self.conn.execute(
+            """
+            SELECT 1 AS x FROM zf_outbox
+            WHERE setup_id = ? AND setup_version = ?
+              AND outbox_id LIKE 'OBX:%'
+              AND state IN ('SENT', 'AMBIGUOUS_MANUAL_CHECK')
+            LIMIT 1
+            """,
+            (setup_id, setup_version),
+        ).fetchone()
+        return row is not None
+
 
 def _split_sql(sql: str) -> list[str]:
     """Split a migration SQL script into executable statements, ignoring comment-only fragments."""

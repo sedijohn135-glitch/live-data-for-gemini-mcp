@@ -283,7 +283,7 @@ def check_startup_failure_is_nonfatal():
             db = ZFDatabase(path)
             assert db.startup_cleanup_result["ok"] is False
             db.migrate()
-            assert db.schema_version() == 7
+            assert db.schema_version() == 8
             db.close()
     finally:
         db_module.cleanup_agent_reports = original

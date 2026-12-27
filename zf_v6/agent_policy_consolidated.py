@@ -300,15 +300,23 @@ def _g05_feed_and_data_health(p, ctx):
 def _g06_hard_safety_news_spread(p, ctx):
     a = ctx["agent_res"]
     fails, unknowns = [], []
+    lir_on = False
+    try:
+        from .mode_store import lir_active
+        lir_on = lir_active()
+    except Exception:
+        lir_on = False
+    news_prefixes = ("ABNORMAL_SPREAD",) if lir_on else ("HIGH_IMPACT_NEWS", "ABNORMAL_SPREAD")
+    unknown_prefixes = ("SPREAD_BASELINE_PENDING",) if lir_on else ("NEWS_CALENDAR_UNAVAILABLE", "SPREAD_BASELINE_PENDING")
     for b in _as_list(a.get("safety_blocks")):
-        if str(b).startswith(("HIGH_IMPACT_NEWS", "ABNORMAL_SPREAD")):
+        if str(b).startswith(news_prefixes):
             fails.append(str(b))
     for m in _as_list(a.get("missing_required")):
-        if str(m).startswith(("NEWS_CALENDAR_UNAVAILABLE", "SPREAD_BASELINE_PENDING")):
+        if str(m).startswith(unknown_prefixes):
             unknowns.append(str(m))
     news_eff = _rec(ctx, "news").get("effective_status")
     spread_eff = _rec(ctx, "spread").get("effective_status")
-    if news_eff == "BLOCK":
+    if news_eff == "BLOCK" and not lir_on:
         fails.append("news=BLOCK")
     if spread_eff == "BLOCK":
         fails.append("spread=BLOCK")
@@ -318,7 +326,11 @@ def _g06_hard_safety_news_spread(p, ctx):
         return FAIL, "; ".join(fails)
     if unknowns:
         return UNKNOWN, "; ".join(unknowns)
-    if not news_eff or not spread_eff:
+    if not spread_eff:
+        return UNKNOWN, "spread reconciled output missing"
+    if lir_on:
+        return PASS, f"LIR: news removed; spread={spread_eff} spread_ok={p['risk'].get('spread_ok')}"
+    if not news_eff:
         return UNKNOWN, "news/spread reconciled output missing"
     return PASS, f"news={news_eff} spread={spread_eff} spread_ok={p['risk'].get('spread_ok')}"
 
@@ -343,6 +355,12 @@ def _g08_session_kill_zone(p, ctx):
     if kz is None or lunch is None or weekend is None:
         return UNKNOWN, "session data missing"
     ok = bool(kz) and not bool(lunch) and not bool(weekend)
+    try:
+        from .mode_store import lir_active
+        if lir_active():
+            return PASS, f"LIR: clock/session/NY lunch/weekend removed (kz_ok={kz} lunch={lunch} weekend={weekend})"
+    except Exception:
+        pass
     return (PASS if ok else FAIL), f"kz_ok={kz} lunch={lunch} weekend={weekend} ny={s.get('ny_time')}"
 
 
@@ -423,10 +441,18 @@ def _g17_manipulation_traps(p, ctx):
 
 
 def _g18_pda(p, ctx):
-    st = p["pda"].get("status")
+    pda = p["pda"]
+    st = pda.get("status")
     if not st:
         return UNKNOWN, "pda status missing"
-    return (PASS if st == PASS else _norm(st)), str(p["pda"].get("reason") or st)
+    try:
+        from .mode_store import lir_active
+        if lir_active() and st == FAIL and pda.get("zone_consumed"):
+            # /lir: touch limit + "PDA zone consumed" removed — the zone stays valid.
+            return PASS, f"LIR: touch limit removed ({pda.get('touches')} touches); zone stays valid"
+    except Exception:
+        pass
+    return (PASS if st == PASS else _norm(st)), str(pda.get("reason") or st)
 
 
 def _g19_false_confirm(p, ctx):
@@ -459,6 +485,15 @@ def _g21_risk_rr(p, ctx):
     st = p["risk"].get("status")
     if not st:
         return UNKNOWN, "risk status missing"
+    try:
+        from .mode_store import lir_active
+        if lir_active():
+            # /lir: RR minimums and SL limits removed — only the spread stays (point 3).
+            if p["risk"].get("spread_ok") is False:
+                return FAIL, f"LIR: spread {p['risk'].get('spread')} exceeds contract maximum"
+            return PASS, "LIR: RR/SL limits removed; spread within maximum"
+    except Exception:
+        pass
     return (PASS if st == PASS else _norm(st)), f"risk={st}"
 
 
@@ -511,6 +546,12 @@ def _g24_required_model_deps(p, ctx):
 
 
 def _g25_live_htf(p, ctx):
+    try:
+        from .mode_store import lir_active
+        if lir_active():
+            return PASS, "LIR: direction/trend/HTF removed (Gemini's own direction)"
+    except Exception:
+        pass
     missing = [str(m) for m in _as_list(ctx["agent_res"].get("missing_required")) if "HTF_BARS_UNAVAILABLE" in str(m)]
     if missing:
         return UNKNOWN, "; ".join(missing)

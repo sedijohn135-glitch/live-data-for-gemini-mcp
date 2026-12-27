@@ -51,7 +51,8 @@ from zf_v6.config import (
 from zf_v6.conflicts import conflict_report as zf_conflict_report
 from zf_v6.contract import export_json_schema as zf_export_schema
 from zf_v6.db import ZFDatabase
-from zf_v6.decimal_utils import SymbolSpec, default_symbol_spec
+from zf_v6.decimal_utils import SymbolSpec, default_symbol_spec, fmt_price
+from decimal import Decimal
 from zf_v6.emission_authority import UNIFIED_AUTHORITY
 from zf_v6.event_stream import EventMarketCache, LatencyTracker, OrderedEventQueue
 from zf_v6.market_feed import Bar as ZFBar, Tick as ZFTick
@@ -59,6 +60,9 @@ from zf_v6.models import list_model_registry as zf_model_registry
 from zf_v6.outbox import OutboxDispatcher
 from zf_v6.policy import export_policy_matrix as zf_policy_matrix
 from zf_v6 import storage_cleanup as zf_storage_cleanup
+from zf_v6 import lir as zf_lir
+from zf_v6 import mode_store as zf_mode_store
+from zf_v6 import zone_models as zf_zone_models
 from zf_v6.standard_profile import (
     STANDARD_DISPLACEMENT_PROFILE_ID,
     standard_displacement_profile_report,
@@ -1351,6 +1355,7 @@ _ZF_RUNTIME = {
     "outbox": None,
     "post_signal": None,
     "latency": None,
+    "ab_runner": None,
     "wakeup": None,
     "dispatch_wakeup": None,
     "last_cache_sync_ms": {},
@@ -1457,6 +1462,7 @@ def _get_zf():
     """
     if _ZF_RUNTIME["engine"] is None:
         cfg = zf_load_config(DATA)
+        zf_mode_store.configure(DATA)
         _ZF_RUNTIME["config"] = cfg
         try:
             db = ZFDatabase(cfg.db_path)
@@ -1468,6 +1474,7 @@ def _get_zf():
             _ZF_RUNTIME["outbox"] = OutboxDispatcher(db, cfg)
             _ZF_RUNTIME["post_signal"] = PostSignalMonitor(db)
             _ZF_RUNTIME["latency"] = LatencyTracker()
+            _ZF_RUNTIME["ab_runner"] = zf_zone_models.build_ab_runner(db, cfg)
             _ZF_RUNTIME["init_error"] = None
             _zf_refresh_unified_correlation_ids(db)
             db_info = db.readiness_info()
@@ -1475,8 +1482,10 @@ def _get_zf():
             live_check = zf_check_live_readiness(cfg, _zf_broker_specs())
             log.info(
                 "zf_v6 ready: operating_mode=%s zf_mode=%s live_enter_now=%s allow_legacy_v6=%s "
+                "lir_mode=%s "
                 "db_path=%s db_source=%s journal_mode=%s schema_v=%d live_ready=%s blockers=%s",
                 cfg.operating_mode, cfg.mode, cfg.live_enter_now_enabled, c_cfg.allow_legacy_v6,
+                zf_mode_store.current_mode(),
                 db_info["path"], cfg.db_path_source, db_info["journal_mode"], db_info["schema_version"],
                 live_check["ready"], live_check["blockers"],
             )
@@ -1641,6 +1650,9 @@ async def _zf_evaluate_symbol(
         cache.ingest_tick(tick)
     active = db.list_setups(symbol=symbol, active_only=True)
     if not active:
+        # /lir: A/B keep following zones the old system stopped evaluating (NEEDS_REANALYSIS,
+        # MISSED_ENTRY) even when NO active setup remains for this symbol.
+        _lir_ab_tick(symbol, tick, now)
         return
     if tick is None:
         meta = ct.latest_tick_meta(symbol)
@@ -1716,6 +1728,11 @@ async def _zf_evaluate_symbol(
                 now_ms=now,
             )
 
+    # /lir: the independent zone models A/B run on EVERY price, outside the old gate chain.
+    # They keep following zones the old system refuses (NEEDS_REANALYSIS / MISSED_ENTRY) and
+    # are suppressed entirely in /vjeter. Alerting only — the bot never opens orders.
+    _lir_ab_tick(symbol, tick, now, bars_by_tf)
+
     if allow_dispatch:
         _zf_notify_dispatch()
     t1 = _time.perf_counter() * 1000.0
@@ -1731,6 +1748,62 @@ def _zf_notify_dispatch() -> None:
     wakeup = _ZF_RUNTIME.get("dispatch_wakeup")
     if wakeup is not None:
         wakeup.set()
+
+
+def _lir_ab_tick(symbol: str, tick: ZFTick | None, now: int, bars_by_tf: dict | None = None) -> None:
+    """/lir: run the zone models A/B for one symbol on one price (alerting only, no orders)."""
+    if not zf_mode_store.lir_active() or tick is None:
+        return
+    runner = _ZF_RUNTIME.get("ab_runner")
+    if runner is None:
+        return
+    try:
+        runner.sync(now)
+        bars = bars_by_tf if bars_by_tf is not None else _ZF_RUNTIME["cache"].bars_by_tf(symbol, now)
+        if runner.on_tick(symbol, tick, bars, now, ct.ready.is_set()):
+            _zf_notify_dispatch()
+    except Exception:
+        log.exception("lir zone models A/B failed for %s", symbol)
+
+
+def _lir_revalidate_ab_dispatch(item: dict, fresh_tick: ZFTick | None, ts_now: int,
+                                runner, *, connected: bool) -> tuple[bool, str, str | None, dict]:
+    """/lir pre-send recheck for zone-model A/B rows: ONLY the point-3 conditions —
+    fresh quote, spread within the contract maximum, the entry price still inside the
+    ticket's zone, and never beyond SL/TP1. The old gate chain is intentionally NOT
+    consulted for these rows (module-level so tests can call it directly)."""
+    audit: dict = {
+        "dispatch_timestamp": ts_now,
+        "authority": "LIR_ZONE_MODELS",
+        "dispatch_validation_result": "ABORTED",
+    }
+    if fresh_tick is None or fresh_tick.bid <= 0 or fresh_tick.ask <= 0:
+        audit["blocking_reasons"] = ["no fresh quote before dispatch"]
+        return False, "no fresh quote before dispatch", item["telegram_text"], audit
+    price = fresh_tick.ask if str(item.get("quote_side") or "ASK").upper() == "ASK" else fresh_tick.bid
+    audit.update({"dispatch_quote": price, "dispatch_spread": fresh_tick.spread})
+    tr = runner.zones.get(zf_zone_models.zone_key_of(item["setup_id"], item["setup_version"])) if runner else None
+    reasons: list[str] = []
+    if tr is not None and tr.max_spread > 0 and fresh_tick.spread > tr.max_spread:
+        reasons.append(f"spread {fmt_price(fresh_tick.spread, tr.digits)} > max {fmt_price(tr.max_spread, tr.digits)}")
+    low, high = item.get("valid_entry_low"), item.get("valid_entry_high")
+    if not (isinstance(low, str) and isinstance(high, str) and low and high):
+        reasons.append("missing valid entry band")
+    else:
+        in_band = Decimal(str(low)) <= Decimal(str(price)) <= Decimal(str(high))
+        if zf_zone_models.is_ab_warning(item):
+            in_band = True  # informational rows carry no entry price
+        elif not in_band:
+            reasons.append(f"entry price {price} outside valid entry {low}–{high}")
+        if tr is not None and tr.tps and not zf_zone_models.is_ab_warning(item):
+            px, f = Decimal(str(price)), tr.f()
+            if f > 0 and (px > tr.tps[0] or px <= tr.sl):
+                reasons.append("entry beyond TP1/SL before dispatch")
+            if f < 0 and (px < tr.tps[0] or px >= tr.sl):
+                reasons.append("entry beyond TP1/SL before dispatch")
+    audit["dispatch_validation_result"] = "APPROVED" if not reasons else "ABORTED"
+    audit["blocking_reasons"] = reasons[:6]
+    return (not reasons), (", ".join(reasons[:3]) or "OK"), item["telegram_text"], audit
 
 
 async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
@@ -1749,6 +1822,10 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
             return False, "broker disconnected before dispatch"
         if q.fault_for(sym) or q.is_reconnect_uncertain(sym):
             return False, "queue fault or reconnect uncertainty before dispatch"
+        if zf_mode_store.lir_active():
+            # /lir: point-3 conditions only — spread, fresh price, connection, no duplication
+            # (session/news/HTF/RR/SL-limit/touch/shadow checks are removed in /lir).
+            return True, "lir: point-3 conditions only"
         if engine.config.operating_mode == "UNIFIED_LIVE":
             chk = zf_check_live_readiness(engine.config, _zf_broker_specs(), critical_symbols=(sym.upper(),))
             if not chk["ready"]:
@@ -1759,6 +1836,13 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
         sym = item["symbol"]
         sid = item["setup_id"]
         ver = item["setup_version"]
+        if zf_mode_store.lir_active() and zf_zone_models.is_ab_item(item):
+            # /lir zone-model A/B tickets: the pre-send recheck verifies ONLY the point-3
+            # conditions — fresh quote, spread within the contract maximum, the entry price
+            # still inside the ticket's zone, and never beyond SL/TP1. The old gate chain
+            # (engine.evaluate) is intentionally NOT consulted for these rows.
+            return _lir_revalidate_ab_dispatch(item, latest_tick, ts_now, _ZF_RUNTIME.get("ab_runner"),
+                                               connected=ct.ready.is_set())
         fresh_out = engine.evaluate(
             sid, ver,
             tick=latest_tick,
@@ -1807,15 +1891,19 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
             reference_alert_price=(audit or {}).get("dispatch_quote") or item["candidate_exec_price"],
             sl=None, tp1=None, tp2=None, tp3=None, now_ms=ts_done, note=f"outbox:{delivery}",
         )
-        # an ambiguous send may well have reached the user, so it is followed too
-        if delivery in ("DELIVERY_ACKNOWLEDGED", "DELIVERY_AMBIGUOUS"):
+        # an ambiguous send may well have reached the user, so it is followed too —
+        # but /lir zone-model A/B rows are alerts, not unified entries: no follow record.
+        if delivery in ("DELIVERY_ACKNOWLEDGED", "DELIVERY_AMBIGUOUS") and not zf_zone_models.is_ab_item(item):
             try:
                 follow_unified_entry(db, item, audit, ts_done)
             except Exception:
                 log.exception("TP/SL follow not started for %s", item["dedup_key"])
 
     def _on_abort(item: dict, reason: str, ts_done: int) -> None:
-        engine.rearm_after_aborted_dispatch(item["setup_id"], item["setup_version"], reason, ts_done)
+        if not zf_zone_models.is_ab_item(item):
+            # /lir A/B rows are independent of the old candidate: an aborted alert must not
+            # re-arm or re-label the old system's candidate.
+            engine.rearm_after_aborted_dispatch(item["setup_id"], item["setup_version"], reason, ts_done)
         ps.record_lifecycle_event(
             setup_id=item["setup_id"], setup_version=item["setup_version"],
             symbol=item["symbol"], side=item["side"], status="DISPATCH_ABORTED",

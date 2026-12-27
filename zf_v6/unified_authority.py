@@ -49,7 +49,9 @@ from .emission_authority import (
     validate_consolidated_provenance,
 )
 from . import lifecycle_notify as ln
+from .lir import lir_contract_defaults, lir_filter_agent_blocks
 from .market_feed import Bar, Tick, executable_quote
+from .mode_store import lir_active
 from .shared_facts import build_shared_facts
 
 NY = ZoneInfo("America/New_York")
@@ -149,6 +151,7 @@ def unified_inspector(
     lv = contract["original_levels"]
     risk = shared["risk"]
     model = shared["model"]
+    lir_on = lir_active()
 
     def _chk(ok: bool, msg: str) -> None:
         nonlocal checked
@@ -162,7 +165,8 @@ def unified_inspector(
     _chk(not agent_res["supervisor_stuck"], f"supervisor stuck workers: {agent_res['supervisor_stuck']}")
     _chk(model.get("model_trigger_verified", False), "primary model trigger not verified")
     _chk(model.get("execution_price_valid", False), "current live executable price not valid")
-    _chk(risk["status"] == PASS, f"risk/SL/RR failed: {risk['reason']}")
+    # /lir: RR minimums and SL limits are removed — the live price vs SL/TP1 checks below stay.
+    _chk(risk["status"] == PASS or lir_on, f"risk/SL/RR failed: {risk['reason']}")
     _chk(confirmation_ts_ms is not None and quote_ts_ms is not None and quote_ts_ms >= confirmation_ts_ms,
          "quote timestamp predates technical confirmation (no retroactive fill)")
     _chk(not is_duplicate, "duplicate signal blocked by dedup guard")
@@ -521,7 +525,7 @@ class UnifiedV6Pipeline:
         Validation and idempotent re-registration return/raise before any write. Direct
         pipeline/replay callers keep the old default.
         """
-        contract = parse_and_validate_contract(execution_json, spec)
+        contract = parse_and_validate_contract(lir_contract_defaults(execution_json), spec)
         ident = contract["identity"]
         sid, ver = ident["setup_id"], ident["setup_version"]
         canon_json = json.dumps(contract, ensure_ascii=False, sort_keys=True)
@@ -727,6 +731,9 @@ class UnifiedV6Pipeline:
 
         # 2. Run ALL 32 existing specialized agents + Supervisor on the SAME shared snapshot
         agent_res = run_unified_agents(shared, daily_losses_today=daily_losses_today)
+        if lir_active():
+            # /lir: the news check is removed from the reconciled agent output (spread/feed stay).
+            agent_res = lir_filter_agent_blocks(agent_res)
 
         # 3. Assemble Unified Gate Matrix (U01..U33 — mapped cleanly from all 32 old + 30 zf_v6 + runtime!)
         gates: dict[str, dict] = {}
@@ -762,11 +769,22 @@ class UnifiedV6Pipeline:
              "feed reliable" if shared["feed_reliable"] else ", ".join(shared["feed_issues"]))
 
         # News & spread safety gate (missing/stale news != PASS; missing spread baseline != NORMAL)
+        # /lir: the news check is removed — only the spread and feed blocks remain hard.
+        lir_on = lir_active()
         hard_safety_issues = list(agent_res["safety_blocks"])
+        if lir_on:
+            hard_safety_issues = [
+                b for b in hard_safety_issues
+                if not str(b).startswith(("HIGH_IMPACT_NEWS", "NEWS_"))
+            ]
         if self.config.require_news_calendar and "NEWS_CALENDAR_UNAVAILABLE" in agent_res["missing_required"]:
             hard_safety_issues.append("NEWS_CALENDAR_UNAVAILABLE (missing calendar != proof of no news)")
         if self.config.require_spread_baseline and "SPREAD_BASELINE_PENDING" in agent_res["missing_required"]:
             hard_safety_issues.append("SPREAD_BASELINE_PENDING (missing baseline != proof spread is normal)")
+        if lir_on:
+            hard_safety_issues = [
+                b for b in hard_safety_issues if not str(b).startswith("NEWS_CALENDAR_UNAVAILABLE")
+            ]
         if tick is not None and not risk_res.get("spread_ok", False):
             hard_safety_issues.append(f"SPREAD_LIMIT_EXCEEDED({risk_res.get('spread')})")
         gate("U06_HARD_SAFETY_BLOCKS", FAIL if hard_safety_issues else PASS,
@@ -784,9 +802,12 @@ class UnifiedV6Pipeline:
              FAIL if (inv_res["invalidated"] or same_ts_race) else inv_res["status"],
              inv_res["reason"] + (" [same-ts race]" if same_ts_race else ""))
 
-        gate("U08_SESSION_KILL_ZONE",
-             PASS if (shared["kz_ok"] and not sess.is_ny_lunch and not sess.is_weekend_closed) else FAIL,
-             f"NY={sess.ny_time}, lunch={sess.is_ny_lunch}, closed={sess.is_weekend_closed}, active={list(sess.active_kill_zones)}")
+        if lir_on:
+            gate("U08_SESSION_KILL_ZONE", PASS, "LIR: clock/session/NY lunch/weekend removed")
+        else:
+            gate("U08_SESSION_KILL_ZONE",
+                 PASS if (shared["kz_ok"] and not sess.is_ny_lunch and not sess.is_weekend_closed) else FAIL,
+                 f"NY={sess.ny_time}, lunch={sess.is_ny_lunch}, closed={sess.is_weekend_closed}, active={list(sess.active_kill_zones)}")
         gate("U09_ILOS_THESIS_AND_OBJECTIVE", ilos_res["status"], ilos_res["reason"])
         gate("U10_TRAP_CYCLE_COMPLETE", trap_res["status"], f"{trap_res['phase']}: {trap_res['reason']}")
         gate("U11_COLLECTION_SWEEP", col_res["sweep"]["status"], col_res["sweep"]["detail"])
@@ -804,7 +825,12 @@ class UnifiedV6Pipeline:
              ),
              f"type4={ifvg_res['type4_trap_detected']}, lures={trap_res['lure_bar_ids']}, "
              f"hrc={filt['model_16_high_resistance']['detail']}")
-        gate("U18_PDA_AND_ZONE_VALID", pda_res["status"], pda_res["reason"])
+        if lir_on and pda_res["status"] == FAIL and pda_res.get("zone_consumed"):
+            # /lir: the touch limit and "PDA zone consumed" are removed — the zone stays valid.
+            gate("U18_PDA_AND_ZONE_VALID", PASS,
+                 f"LIR: touch limit removed ({pda_res.get('touches')} touches); zone stays valid")
+        else:
+            gate("U18_PDA_AND_ZONE_VALID", pda_res["status"], pda_res["reason"])
 
         fc_eff = agent_res["reconciled"]["falseConfirm"]["effective_status"]
         gate("U19_FALSE_CONFIRM_PROOF", FAIL if fc_eff == "BLOCK" else PASS,
@@ -812,7 +838,15 @@ class UnifiedV6Pipeline:
         gate("U20_QC_AND_SUPERVISOR_OK",
              FAIL if (agent_res["supervisor_stuck"] or agent_res["reconciled"]["qc"]["effective_status"] == "BLOCK") else PASS,
              f"stuck={agent_res['supervisor_stuck']}, qc={agent_res['reconciled']['qc']['effective_status']}")
-        gate("U21_SL_AND_LIVE_RR", risk_res["status"], risk_res["reason"])
+        if lir_on:
+            # /lir: RR minimums and SL limits are removed — only the spread stays (point 3).
+            if tick is not None and not risk_res.get("spread_ok", False):
+                gate("U21_SL_AND_LIVE_RR", FAIL,
+                     f"LIR: spread {risk_res.get('spread')} exceeds contract maximum")
+            else:
+                gate("U21_SL_AND_LIVE_RR", PASS, "LIR: RR/SL limits removed; spread within maximum")
+        else:
+            gate("U21_SL_AND_LIVE_RR", risk_res["status"], risk_res["reason"])
 
         # Contract AST gates
         macro_facts = {
@@ -851,6 +885,9 @@ class UnifiedV6Pipeline:
             ("U28_HTF_LIVE_CONTEXT", "htf"),
             ("U29_ADVISORY_HISTORIAN", "historian"),
         ):
+            if gkey == "U28_HTF_LIVE_CONTEXT" and lir_on:
+                gate(gkey, PASS, "LIR: direction/trend/HTF removed (Gemini's own)", hard=False)
+                continue
             rec_a = agent_res["reconciled"][akey]
             is_hard = rec_a["effective_status"] == "FAIL"
             gate(gkey, rec_a["effective_status"], rec_a["note"], hard=is_hard)
