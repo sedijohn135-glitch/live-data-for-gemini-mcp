@@ -96,7 +96,7 @@ def test_model_c_sweep_reclaim_confirm_buy(tmp_path):
     assert "C — pastrim+rikthim (b)" in item["telegram_text"]  # optional (b): 6 of 7 quotes up
     st = json.loads(db.conn.execute(
         "SELECT state_json FROM zf_ab_state WHERE model='C'").fetchone()[0])
-    assert st["phase"] == "DONE"
+    assert st["phase"] == "ARMED"  # machines keep running: late confirms stay visible
 
 
 def test_model_c_no_reclaim_within_45s_fails_then_restarts(tmp_path):
@@ -171,7 +171,7 @@ def test_model_d_higher_low_break_confirm_buy(tmp_path):
     assert "D — dysheme më e lartë (a)" in item["telegram_text"]  # pullback slower than the leg
     st = json.loads(db.conn.execute(
         "SELECT state_json FROM zf_ab_state WHERE model='D'").fetchone()[0])
-    assert st["phase"] == "DONE"
+    assert st["phase"] == "ARMED"  # machines keep running: late confirms stay visible
 
 
 def test_model_d_retrace_over_070_restarts_the_leg(tmp_path):
@@ -208,7 +208,7 @@ def test_model_e_absorption_base_breakout_confirm_buy(tmp_path):
     assert item["outbox_id"] == f"ABX:{zk}:E"
     assert item["candidate_exec_price"] == "2401.95" and item["quote_side"] == "ASK"
     assert "E — baza e absorbimit (b)" in item["telegram_text"]  # spread no wider than frozen
-    assert _state(runner, zk, "E")["phase"] == "DONE"
+    assert _state(runner, zk, "E")["phase"] == "ARMED"
 
 
 def test_model_e_slow_base_never_qualifies_then_waits_return(tmp_path):
@@ -248,7 +248,7 @@ def test_model_f_rejection_candle_break_confirm_buy(tmp_path):
     assert item["outbox_id"] == f"ABX:{zk}:F"
     assert item["candidate_exec_price"] == "2402.15" and item["quote_side"] == "ASK"
     assert "F — qiri refuzues (b)" in item["telegram_text"]  # closed higher than the previous
-    assert _state(runner, zk, "F")["phase"] == "DONE"
+    assert _state(runner, zk, "F")["phase"] == "ARMED"
 
 
 def test_model_f_weak_close_stays_idle_no_late_confirm(tmp_path):
@@ -340,11 +340,17 @@ def test_cf_once_per_zone_across_all_models(tmp_path):
     seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
            (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
            (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
-    assert len(_feed(runner, bars, seq)) == 1  # C confirms first
+    assert len(_feed(runner, bars, seq)) == 1  # C confirms first: the only 🟢 ticket
     more = _feed(runner, bars, [(B + 20000, 2400.40), (B + 21000, 2400.45),
                                 (B + 22000, 2400.50), (B + 23000, 2400.55)])
-    assert more == []
-    assert len(_rows(db)) == 1  # D/E/F never get a second word for this zone
+    late = [r for r in more if "LATECONF" in r["outbox_id"]]
+    assert [r["outbox_id"] for r in late] == [f"ABX:{zk}:W:LATECONF-A"]  # A also completed: 🟡
+    assert all("candidate_exec_price" not in r or not r["candidate_exec_price"] for r in late)
+    assert any("I pari: Modeli C" in r["telegram_text"] for r in late)
+    again = _feed(runner, bars, [(B + 26000, 2400.44), (B + 27000, 2400.48)])
+    assert [r for r in again if "LATECONF" in r["outbox_id"]] == []  # once per model per zone
+    tickets = [r for r in _rows(db) if r["candidate_exec_price"]]
+    assert [r["outbox_id"] for r in tickets] == [f"ABX:{zk}:C"]  # still exactly one 🟢
 
 
 def test_cf_state_restored_from_zf_ab_state_continues_the_hold(tmp_path):
@@ -367,6 +373,66 @@ def test_cf_state_restored_from_zf_ab_state_continues_the_hold(tmp_path):
     assert _state(runner2, zk, "C")["phase"] == "HOLD"  # restored, held time still counting
     emitted = _feed(runner2, bars, [(B + 15000, 2400.40)])
     assert len(emitted) == 1 and emitted[0]["outbox_id"] == f"ABX:{zk}:C"
+
+
+def test_cf_late_confirm_from_another_model_once(tmp_path):
+    """C wins the zone; later model D completes its higher-low sequence and reports itself
+    exactly once with a 🟡 informational row (no second entry ticket)."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45)]
+    assert _feed(runner, bars, seq) == []
+    tickets = _feed(runner, bars, [(B + 15500, 2400.50)])
+    assert [r["outbox_id"] for r in tickets] == [f"ABX:{zk}:C"]  # C wins the race
+    # post-emission: D finishes TURN + the held break of H1 and reports itself once
+    late = _feed(runner, bars, [(B + 20000, 2400.40), (B + 21000, 2400.45), (B + 22000, 2400.50),
+                                (B + 23000, 2400.55), (B + 25000, 2400.25), (B + 27000, 2400.20),
+                                (B + 29000, 2400.50), (B + 30000, 2400.70), (B + 31000, 2400.75),
+                                (B + 32000, 2400.80)])
+    # A (10 s sustained + fast reversal) AND D (higher-low + held break) both complete: 🟡 each
+    assert [r["outbox_id"] for r in late] == [f"ABX:{zk}:W:LATECONF-A", f"ABX:{zk}:W:LATECONF-D"]
+    assert all(r["candidate_exec_price"] == "" for r in late)  # informational, never entries
+    d_row = late[-1]
+    assert "🟡 Konfirmoi edhe Modeli D — D — dysheme më e lartë" in d_row["telegram_text"]
+    assert "I pari: Modeli C" in d_row["telegram_text"]
+    a_row = late[0]
+    assert "A — " in a_row["telegram_text"] and "I pari: Modeli C" in a_row["telegram_text"]
+    again = _feed(runner, bars, [(B + 35000, 2400.70), (B + 36000, 2400.75)])
+    assert [r for r in again if "LATECONF" in r["outbox_id"]] == []  # once per model per zone
+    tickets2 = [r for r in _rows(db) if r["candidate_exec_price"]]
+    assert [r["outbox_id"] for r in tickets2] == [f"ABX:{zk}:C"]  # still exactly one 🟢
+
+
+def test_cf_restart_with_delivered_model_ticket_sends_no_second_ticket(tmp_path):
+    """After a restart the delivered ABX ticket itself proves the zone is done: no second
+    🟢, and the winner stays known (🟡 attribution keeps working)."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    assert len(_feed(runner, bars, seq)) == 1
+    db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 16000, dispatch_ts_ms=B + 16000)
+
+    runner2 = zone_models.ZoneModelRunner(db, _live_cfg())  # a fresh process
+    runner2.sync(B + 17000)
+    tr2 = runner2.zones[zk]
+    assert tr2.emitted is True and tr2.emitted_by == "C"
+    emission = db.get_zone_emission(zk)  # registry healed with the model source
+    assert emission is not None and emission["source"] == "MODEL_C"
+    rows = _feed(runner2, bars, seq)  # same conditions again: still no second 🟢 ticket
+    assert all(not r["candidate_exec_price"] for r in rows)  # only 🟡 informational rows
+    assert f"ABX:{zk}:W:LATECONF-C" not in [r["outbox_id"] for r in rows]  # winner never self-reports
+    tickets = [r for r in _rows(db) if r["candidate_exec_price"]]
+    assert [r["outbox_id"] for r in tickets] == [f"ABX:{zk}:C"]
 
 
 def test_cf_return_warning_once_per_arming_then_confirms_in_region(tmp_path):

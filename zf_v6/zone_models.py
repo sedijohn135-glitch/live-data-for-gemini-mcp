@@ -28,8 +28,11 @@ Model B (mid; W = zone width, S = spread), only in the bottom 40% of the zone:
   - entry: Ask still in the bottom 40%.
 
 Whichever of the old system, A, B, C, D, E or F confirms first sends 🟢 HYR TANI — ONCE per zone
-(zf_zone_emissions is the durable first-wins gate shared with the old system; the dispatcher
-claims it before transport, so no confirmer can ever double-send).
+(zf_zone_emissions is the durable first-wins registry shared with the old system; the delivered
+outbox rows prove the winner across restarts, so no confirmer can ever double-send).
+Every OTHER model that completes its conditions AFTER the first 🟢 sends exactly one 🟡
+"Konfirmoi edhe Modeli X" informational row (no entry price, once per model per zone) — the
+owner sees who else confirmed and who lost the race; the first 🟢 stays the only entry ticket.
 An SL touch before the entry only warns (⚠️, once). All numbers live in zf_v6/lir.py.
 
 Models C-F share one set of conventions (flipped BUY-terms space, S = raw spread):
@@ -69,6 +72,11 @@ AB_OUTBOX_PREFIX = "ABX:"
 SOURCE_OLD = "OLD"
 SOURCE_MODEL_A = "MODEL_A"
 SOURCE_MODEL_B = "MODEL_B"
+SOURCE_MODEL_C = "MODEL_C"
+SOURCE_MODEL_D = "MODEL_D"
+SOURCE_MODEL_E = "MODEL_E"
+SOURCE_MODEL_F = "MODEL_F"
+FIRST_CONFIRMER_OLD = "OLD"  # tr.emitted_by value when the old system confirmed first
 
 MODEL_A_LABEL = "A"
 MODEL_B_LABEL = "B"
@@ -80,6 +88,17 @@ MODEL_LABELS = (MODEL_A_LABEL, MODEL_B_LABEL, MODEL_C_LABEL, MODEL_D_LABEL,
                 MODEL_E_LABEL, MODEL_F_LABEL)
 MODEL_CF_LABELS = (MODEL_C_LABEL, MODEL_D_LABEL, MODEL_E_LABEL, MODEL_F_LABEL)
 MODEL_B_TEXT = "B — ritest + 3 kuota lart"
+
+SOURCE_OF_MODEL = {
+    MODEL_A_LABEL: SOURCE_MODEL_A, MODEL_B_LABEL: SOURCE_MODEL_B,
+    MODEL_C_LABEL: SOURCE_MODEL_C, MODEL_D_LABEL: SOURCE_MODEL_D,
+    MODEL_E_LABEL: SOURCE_MODEL_E, MODEL_F_LABEL: SOURCE_MODEL_F,
+}
+MODEL_OF_SOURCE = {
+    SOURCE_MODEL_A: MODEL_A_LABEL, SOURCE_MODEL_B: MODEL_B_LABEL,
+    SOURCE_MODEL_C: MODEL_C_LABEL, SOURCE_MODEL_D: MODEL_D_LABEL,
+    SOURCE_MODEL_E: MODEL_E_LABEL, SOURCE_MODEL_F: MODEL_F_LABEL,
+}
 
 # The old system stops evaluating these two states, but A and B keep following the zone and
 # own the expiry / invalidation cancellation messages themselves (no duplicates: the unified
@@ -142,6 +161,7 @@ class ZoneTracker:
         self.status = row["engine_status"]
         self.row_updated = row["updated_at_ms"]
         self.emitted = False
+        self.emitted_by: str | None = None  # "OLD" or the model label of the FIRST ticket
         self.warned_sl = False
         self.cancel_kind: str | None = None
         self.last_m5_check_ms: int | None = None
@@ -318,21 +338,31 @@ class ZoneModelRunner:
             elif tr.row_updated != row["updated_at_ms"]:
                 tr.refresh(row)
             if not tr.emitted:
-                # The old system already signaled for this zone: A/B stay silent forever.
+                # The zone already has its first ticket (old system OR a zone model, durably
+                # proven by delivered outbox rows): the models never send a second 🟢, and the
+                # winner stays known for the 🟡 late-confirm notices after a restart.
                 try:
                     state = json.loads(row.get("state_json") or "{}")
                 except Exception:
                     state = {}
                 delivered = self.db.has_delivered_unified_outbox(row["setup_id"], row["setup_version"])
-                if state.get("alerted_dedup_key") or delivered:
+                ab_oid = self.db.first_delivered_ab_entry(zk)
+                if state.get("alerted_dedup_key") or delivered or ab_oid:
                     tr.emitted = True
-                    if delivered and self.db.get_zone_emission(zk) is None:
+                    if delivered or state.get("alerted_dedup_key"):
+                        tr.emitted_by = FIRST_CONFIRMER_OLD
+                    elif ab_oid:
+                        tr.emitted_by = str(ab_oid).rsplit(":", 1)[-1]
+                    if (delivered or ab_oid) and self.db.get_zone_emission(zk) is None:
+                        source = SOURCE_OLD if tr.emitted_by == FIRST_CONFIRMER_OLD \
+                            else SOURCE_OF_MODEL.get(tr.emitted_by, SOURCE_OLD)
+                        label = tr.old_model_label if source == SOURCE_OLD else f"Modeli {tr.emitted_by}"
                         try:  # heal the once-per-zone registry if delivery recording was missed
                             self.db.record_zone_emission(
                                 zone_key=zk, setup_id=row["setup_id"],
                                 setup_version=int(row["setup_version"]), symbol=row["symbol"],
-                                side=row["side"], source=SOURCE_OLD, model_label=tr.old_model_label,
-                                dedup_key=str(state.get("alerted_dedup_key") or zk),
+                                side=row["side"], source=source, model_label=label,
+                                dedup_key=str(state.get("alerted_dedup_key") or ab_oid or zk),
                                 now_ms=now_ms, telegram_text="")
                         except Exception:
                             log.exception("zone emission reconcile failed for %s", zk)
@@ -365,7 +395,9 @@ class ZoneModelRunner:
         bars_m5 = closed_only(bars_by_tf.get("M5") or [], now_ms)
         atr = self._atr14(bars_m1, now_ms)
         for zk, tr in list(self.zones.items()):
-            if tr.symbol != str(symbol).upper() or tr.emitted or tr.cancel_kind:
+            # emitted zones keep being evaluated: every OTHER model that completes its
+            # conditions after the first 🟢 sends one 🟡 late-confirm notice (no second ticket)
+            if tr.symbol != str(symbol).upper() or tr.cancel_kind:
                 continue
             if tr.status in AB_OWNED_STATUSES:
                 item = self._ab_owned_cancellation(tr, bars_m5, now_ms)
@@ -422,7 +454,7 @@ class ZoneModelRunner:
         top, bottom = tr.top_bottom()
 
         # ⚠️ SL touch before the entry only warns (once per zone); tracking continues.
-        if not tr.warned_sl and bid <= tr.sl_flipped():
+        if not tr.warned_sl and not tr.emitted and bid <= tr.sl_flipped():
             tr.warned_sl = True
             self._persist(tr, "A", st, now_ms)
             return self._warn_item(tr, "SLWARN", self._sl_warn_text(tr, tick), now_ms)
@@ -534,6 +566,8 @@ class ZoneModelRunner:
         count = sum(1 for k in ("a_ok", "b_ok", "c_ok", "d_ok") if st.get(k))
         if not (mandatory_ok and count >= 2):
             return None
+        if tr.emitted:  # the zone already has its first 🟢: report this model once (🟡)
+            return self._late_confirm(tr, MODEL_A_LABEL, self._a_label(st), tick, now_ms)
         if bottom <= ask <= top:
             return self._emit(tr, MODEL_A_LABEL, self._a_label(st), tick, now_ms)
         if st.get("warned_return_E") != st["E"]:
@@ -648,6 +682,8 @@ class ZoneModelRunner:
 
         if not (hold_ok and up_ok):
             return None
+        if tr.emitted:  # the zone already has its first 🟢: report this model once (🟡)
+            return self._late_confirm(tr, MODEL_B_LABEL, MODEL_B_TEXT, tick, now_ms)
         if bottom <= ask <= region_high:
             return self._emit(tr, MODEL_B_LABEL, MODEL_B_TEXT, tick, now_ms)
         if st.get("warned_return_E") != st["E"]:
@@ -794,6 +830,9 @@ class ZoneModelRunner:
             st["phase"] = "IDLE"
             self._persist(tr, model, st, env["now_ms"])
             return None
+        if tr.emitted:  # the zone already has its first 🟢: report this model once (🟡)
+            return self._late_confirm(tr, model, self._cf_label(model, st), env["tick"],
+                                      env["now_ms"])
         if not env["spread_ok"] or env["width"] < lir.zone_spread_mult() * env["s_ref"]:
             return None
         if env["bottom"] <= env["p"] <= region_high:
@@ -806,12 +845,8 @@ class ZoneModelRunner:
         return None
 
     def _emit_cf(self, tr: ZoneTracker, model: str, st: dict, env: dict) -> dict | None:
-        item = self._emit(tr, model, self._cf_label(model, st), env["tick"], env["now_ms"])
-        if item is not None:
-            for m in MODEL_CF_LABELS:  # the zone is done: every C-F machine stops
-                tr.state_of(m)["phase"] = "DONE"
-            self._persist_states(tr, env["now_ms"])
-        return item
+        # the other machines keep running: each completing model later reports itself once (🟡)
+        return self._emit(tr, model, self._cf_label(model, st), env["tick"], env["now_ms"])
 
     @staticmethod
     def _cf_label(model: str, st: dict) -> str:
@@ -1316,8 +1351,11 @@ class ZoneModelRunner:
         taken by the dispatcher right before transport (no duplicate is ever possible)."""
         if tr.emitted:
             return None
-        if self.db.get_zone_emission(tr.zone_key) is not None or tr.old_alerted:
+        emission = self.db.get_zone_emission(tr.zone_key)
+        if emission is not None or tr.old_alerted:
             tr.emitted = True
+            tr.emitted_by = (MODEL_OF_SOURCE.get(str(emission["source"]), FIRST_CONFIRMER_OLD)
+                             if emission is not None else FIRST_CONFIRMER_OLD)
             return None
         state = "PENDING" if self._live_delivery_enabled() else "SUPPRESSED_PAPER"
         f = tr.f()
@@ -1359,10 +1397,42 @@ class ZoneModelRunner:
         }
         if self.db.enqueue_outbox(item):
             tr.emitted = True
+            tr.emitted_by = model
+            try:  # durable once-per-zone record (source MODEL_A..F after migration 010)
+                self.db.record_zone_emission(
+                    zone_key=tr.zone_key, setup_id=tr.setup_id,
+                    setup_version=tr.setup_version, symbol=tr.symbol, side=tr.side,
+                    source=SOURCE_OF_MODEL[model], model_label=label,
+                    dedup_key=item["dedup_key"], now_ms=now_ms, telegram_text=text)
+            except Exception:
+                log.exception("zone emission record failed for %s", tr.zone_key)
             self._persist(tr, model, tr.state_of(model), now_ms)
             log.info("lir zone model %s confirmed %s (%s)", model, tr.zone_key, label)
             return item
         return None
+
+    def _late_confirm(self, tr: ZoneTracker, model: str, label: str, tick: Tick,
+                      now_ms: int) -> dict | None:
+        """After the zone's first 🟢 ticket, every OTHER model that completes its conditions
+        sends exactly one 🟡 informational row (no entry price, never an entry ticket) —
+        the owner sees who else confirmed and who lost the once-per-zone race."""
+        if tr.emitted_by == model:
+            return None  # the first confirmer does not report itself
+        if tr.emitted_by == FIRST_CONFIRMER_OLD:
+            first_line = f"I pari: sistemi i vjetër ({tr.old_model_label})"
+        elif tr.emitted_by:
+            first_line = f"I pari: Modeli {tr.emitted_by}"
+        else:
+            first_line = "I pari: (i panjohur — zona u konfirmua më parë)"
+        text = "\n".join([
+            f"🟡 Konfirmoi edhe Modeli {model} — {label}",
+            first_line,
+            self._side_line(tr, tick),
+            f"Zona: {self._zone_line(tr)}",
+            "Vetëm njoftim: 🟢 e parë mbetet tiketa e vetme e hyrjes për këtë zonë.",
+            f"ID: {tr.setup_id} · v{tr.setup_version}",
+        ])
+        return self._warn_item(tr, f"LATECONF-{model}", text, now_ms)
 
     def _warn_item(self, tr: ZoneTracker, kind: str, text: str, now_ms: int) -> dict | None:
         """An informational /lir warning (⚠️ SL, ↩️ return, ⌛, ❌) through the same outbox."""

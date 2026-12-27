@@ -271,9 +271,9 @@ def test_model_a_buy_braking_plus_break_emits_once(tmp_path):
     assert db.conn.execute("SELECT COUNT(*) c FROM zf_outbox").fetchone()["c"] == 1
 
 
-def test_cf_migration_009_widens_ab_state_to_models_a_f_and_preserves_rows(tmp_path):
+def test_cf_migrations_009_010_widen_ab_state_and_emission_sources(tmp_path):
     db = _db(tmp_path)
-    assert db.schema_version() == 9
+    assert db.schema_version() == 10
     db.conn.execute("DROP TABLE zf_ab_state")  # simulate the pre-009 shape (CHECK A,B only)
     db.conn.execute(
         "CREATE TABLE zf_ab_state (zone_key TEXT NOT NULL, model TEXT NOT NULL "
@@ -299,6 +299,12 @@ def test_cf_migration_009_widens_ab_state_to_models_a_f_and_preserves_rows(tmp_p
     assert rows["A"]["E"] == "2401.9" and rows["B"]["E"] == "2401.0"
     assert rows["C"] == {"phase": "HOLD"} and rows["D"] == {"phase": "TURN"}
     assert rows["E"] == {"phase": "QUALIFIED"} and rows["F"] == {"phase": "ARMED"}
+    # migration 010: the once-per-zone registry also accepts the MODEL_C..MODEL_F sources
+    db.record_zone_emission(zone_key="Z:v9", setup_id="Z", setup_version=9, symbol="XAUUSD",
+                            side="LONG", source="MODEL_F", model_label="Modeli F",
+                            dedup_key="Z:v9:AB:F:a0", now_ms=T0, telegram_text="")
+    assert db.get_zone_emission("Z:v9")["source"] == "MODEL_F"
+    assert db.first_delivered_ab_entry("Z:v1") is None
 
 
 def test_model_a_sell_trap_plus_break_emits_once(tmp_path):
@@ -532,14 +538,17 @@ def test_no_signal_twice_when_old_system_already_alerted(tmp_path):
     _insert_setup(db, contract, state={"alerted_dedup_key": f"{contract['identity']['setup_id']}:v1:OLD"}, now_ms=T0)
     runner = zone_models.ZoneModelRunner(db, _live_cfg())
     runner.sync(T0)
-    bars = _atr_bars(2402.0, 2401.0)
+    bars = _atr_bars(2402.0, 2401.0) + [_bar("M1", MINUTE - MIN, 2401.5, 2402.0, 2401.0, 2401.5)]
     seq = [(T0, 2403.90, 2404.00), (T0 + 1000, 2402.00, 2402.10), (T0 + 2000, 2402.60, 2402.70),
            (T0 + 3000, 2402.05, 2402.15), (T0 + 4000, 2402.55, 2402.65), (T0 + 5000, 2402.62, 2402.72),
            (T0 + 16000, 2402.70, 2402.80)]
     rows = []
     for ts, bid, ask in seq:
         rows += runner.on_tick("XAUUSD", _tick(bid, ask, ts), {"M1": bars, "M5": []}, ts, connected=True)
-    assert rows == []  # the old system already sent for this zone: A/B stay silent
+    # the old system already sent: A never gets a second 🟢 ticket, but it reports itself once (🟡)
+    assert [r["outbox_id"] for r in rows] == [f"ABX:{contract['identity']['setup_id']}:v1:W:LATECONF-A"]
+    assert rows[0]["candidate_exec_price"] == ""
+    assert "I pari: sistemi i vjetër" in rows[0]["telegram_text"]
 
     # a DELIVERED unified ENTER NOW also silences A/B forever and heals the once-per-zone registry
     db2 = _db(tmp_path / "delivered")
@@ -560,14 +569,16 @@ def test_no_signal_twice_when_old_system_already_alerted(tmp_path):
     tr2 = runner2.zones[zk2]
     assert tr2.emitted is True
     assert db2.get_zone_emission(zk2) is not None
-    bars = _atr_bars(2402.0, 2401.0)
+    bars = _atr_bars(2402.0, 2401.0) + [_bar("M1", MINUTE - MIN, 2401.5, 2402.0, 2401.0, 2401.5)]
     seq2 = [(T0, 2403.90, 2404.00), (T0 + 1000, 2402.00, 2402.10), (T0 + 2000, 2402.60, 2402.70),
             (T0 + 3000, 2402.05, 2402.15), (T0 + 4000, 2402.55, 2402.65), (T0 + 5000, 2402.62, 2402.72),
             (T0 + 16000, 2402.70, 2402.80)]
     rows2 = []
     for ts, bid, ask in seq2:
         rows2 += runner2.on_tick("XAUUSD", _tick(bid, ask, ts), {"M1": bars, "M5": []}, ts, connected=True)
-    assert rows2 == []
+    assert [r["outbox_id"] for r in rows2] == [f"ABX:{contract2['identity']['setup_id']}:v1:W:LATECONF-A"]
+    assert "I pari: sistemi i vjetër" in rows2[0]["telegram_text"]
+    assert tr2.emitted_by == "OLD"
 
 
 def test_zone_emission_registry_is_first_wins(tmp_path):
