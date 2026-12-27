@@ -62,6 +62,9 @@ LIR_SETTINGS: dict[str, object] = {
     # Post-ticket management (decide-yourself alerts on the profit path)
     "mg_mid_frac": "0.5",          # half-way to TP1 obstacle + the favorable-move minimum
     "mg_turn_retrace": "0.40",     # turn alert: retraced 40% of the excursion from the best
+    "mg_rearm": 1,                 # one re-arm per zone: a second (last) ticket after the cycle
+    "mg_obs_max": 3,               # structural obstacles listed on the ticket and alerted
+    "mg_obs_merge": "0.15",        # obstacle clustering tolerance, fraction of entry→TP1
     # Model C — Pastrim dhe Rikthim (sweep below the zone's far edge, held reclaim)
     "c_min_depth_atr": "0.15",     # min_depth = max(0.15×ATR, 1.5×S_ref)
     "c_min_depth_s": "1.5",
@@ -250,6 +253,18 @@ def mg_mid_frac() -> Decimal:
 
 def mg_turn_retrace() -> Decimal:
     return _dec("mg_turn_retrace")
+
+
+def mg_rearm_enabled() -> bool:
+    return bool(_int("mg_rearm"))
+
+
+def mg_obs_max() -> int:
+    return _int("mg_obs_max")
+
+
+def mg_obs_merge() -> Decimal:
+    return _dec("mg_obs_merge")
 
 
 def atr_min_candles() -> int:

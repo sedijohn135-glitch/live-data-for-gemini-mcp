@@ -461,7 +461,7 @@ def test_cf_manage_tp_sl_breakeven_alerts_after_delivery(tmp_path):
     ])
     mg = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
     late = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" in r["outbox_id"]]
-    assert mg == ["MIDHIT", "TP1HIT", "TP2HIT", "TURN-1", "ZONEHIT", "BEEXIT", "SLHIT"]
+    assert mg == ["MIDHIT", "TP1HIT", "TP2HIT", "TURN-1", "ZONEHIT", "BEEXIT", "REARM", "SLHIT"]
     assert late == ["LATECONF-A"]  # A also reports itself once (visibility, no price)
     assert all(r["candidate_exec_price"] == "" for r in rows)  # alerts never carry entry evidence
     txt = {k: next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":" + k))
@@ -481,7 +481,8 @@ def test_cf_manage_tp_sl_breakeven_alerts_after_delivery(tmp_path):
 
 def test_cf_manage_restart_after_sl_hit_stays_silent(tmp_path):
     """The management state rides the persisted A state: after a restart the SL-hit zone
-    stays dead (no second alerts, no late confirms, no second ticket)."""
+    sends no duplicate alerts and no second ticket — the only new row is the single 🔄
+    re-arm (a second ticket needs a brand-new FULL confirmation, not a replay)."""
     db = _db(tmp_path)
     runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
     bars = _atr_bars(2402.60, 2401.40)
@@ -498,9 +499,10 @@ def test_cf_manage_restart_after_sl_hit_stays_silent(tmp_path):
     runner2.sync(B + 90000)
     tr2 = runner2.zones[zk]
     assert tr2.a["mg"]["done"] is True
-    assert _feed(runner2, bars, seq + [(B + 100000, 2395.80)]) == []  # silence after the SL
+    rows2 = _feed(runner2, bars, seq + [(B + 100000, 2395.80)])
+    assert [r["outbox_id"].rsplit(":", 1)[-1] for r in rows2] == ["REARM"]  # and nothing else
     tickets = [r for r in _rows(db) if r["candidate_exec_price"]]
-    assert [r["outbox_id"] for r in tickets] == [f"ABX:{zk}:C"]
+    assert [r["outbox_id"] for r in tickets] == [f"ABX:{zk}:C"]  # mid-move reset: no replay ticket
 
 
 def test_cf_manage_short_side_exit_alerts_use_the_ask(tmp_path):
@@ -553,3 +555,98 @@ if __name__ == "__main__":
     import sys
     import subprocess
     sys.exit(subprocess.call([sys.executable, "-m", "pytest", __file__, "-q"] + sys.argv[1:]))
+
+
+def test_cf_obstacles_on_the_profit_path_ticket_line_and_alerts(tmp_path):
+    """The bot maps the structural obstacles (M5 swing highs on the profit path) into the
+    🟢 ticket (🧱 line) and alerts once when the price reaches each one."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    highs = [2402.0, 2403.0, 2405.0, 2403.0, 2402.0, 2403.0, 2409.0, 2404.0, 2403.0]
+    m5 = [_bar("M5", T0 - (len(highs) - k) * 5 * MIN, h - 0.8, h, h - 1.0, h - 0.5)
+          for k, h in enumerate(highs)]  # swings at 2405.00 and 2409.00 (entry→TP1 2412.00)
+
+    def feed5(seq):
+        out = []
+        for ts, bid in seq:
+            out += runner.on_tick("XAUUSD", _tk(bid, ts), {"M1": bars, "M5": m5}, ts,
+                                  connected=True)
+        return out
+
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    emitted = feed5(seq)
+    assert len(emitted) == 1
+    assert "🧱 Pengesa në rrugë: 2405.00 · 2409.00" in emitted[0]["telegram_text"]
+    mg = runner.zones[zk].a["mg"]
+    assert [Decimal(o) for o in mg["obs"]] == [Decimal("2405.0"), Decimal("2409.0")]
+    db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
+    rows = feed5([(B + 70000, 2405.00),   # first obstacle reached (exit Bid 2405.00)
+                  (B + 74000, 2409.05),   # second obstacle (before the half-way alert)
+                  (B + 76000, 2409.00),   # the half-way alert follows on the next tick
+                  (B + 78000, 2409.10)])  # a new best only: no repeats
+    kinds = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
+    assert kinds == ["OBS1HIT", "OBS2HIT", "MIDHIT"]
+    obs1 = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":OBS1HIT"))
+    assert "🧱 Pengesë strukturore në 2405.00 — çmimi e arriti" in obs1
+    assert "mbyll disa dhe vendos SL në breakeven" in obs1
+
+
+def test_cf_zone_rearm_sends_one_second_ticket_with_sweep_note(tmp_path):
+    """The evening re-test of a morning zone: after the first trade's cycle ends (💰 BE)
+    and the price leaves the zone, 🔄 re-arms the six machines; a brand-new full C
+    confirmation sends the ONE ticket 2/2 (with the 🔁 shallower-second-sweep note),
+    its own T2 alerts run, and after its SL the zone is finished for good. The re-arm
+    survives a restart."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    assert len(_feed(runner, bars, seq)) == 1  # ticket 1 (C), entry Ask 2400.70
+    db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
+    rows = _feed(runner, bars, [(B + 70000, 2406.60),   # half-way (5.90 of 11.30)
+                                (B + 74000, 2400.70),   # turn from the best
+                                (B + 76000, 2400.70),   # back inside the zone
+                                (B + 78000, 2400.70),   # back at the entry: the cycle is over
+                                (B + 80000, 2399.75)])  # the price leaves the zone → 🔄
+    kinds = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
+    assert kinds == ["MIDHIT", "TURN-1", "ZONEHIT", "BEEXIT", "REARM"]
+    rearm_txt = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":REARM"))
+    assert "🔄 Zona u ri-armua" in rearm_txt and "NJË tiketë e dytë (2/2)" in rearm_txt
+
+    runner2 = zone_models.ZoneModelRunner(db, _live_cfg())  # a fresh process: durability
+    runner2.sync(B + 90000)
+    tr2 = runner2.zones[zk]
+    assert tr2.emitted is True and tr2.emitted_by == "C"
+    assert (tr2.a.get("rearm") or {}).get("armed") is True  # the re-arm survives a restart
+    OFF = 300000  # the second, SHALLOWER sweep: 2399.60 against the first 2399.50
+    _warmup(runner2, bars, B + OFF - 2000)
+    seq2 = [(B + OFF, 2400.80), (B + OFF + 3000, 2400.30), (B + OFF + 5000, 2399.90),
+            (B + OFF + 7000, 2399.60), (B + OFF + 9000, 2399.70), (B + OFF + 10000, 2399.95),
+            (B + OFF + 11000, 2400.25), (B + OFF + 12000, 2400.35), (B + OFF + 13000, 2400.30),
+            (B + OFF + 14000, 2400.45), (B + OFF + 15500, 2400.50)]
+    rows2 = [r for r in _feed(runner2, bars, seq2) if r["candidate_exec_price"]]
+    assert len(rows2) == 1  # exactly ONE second ticket
+    r2 = rows2[0]
+    assert r2["outbox_id"] == f"ABX:{zk}:R2:C" and r2["dedup_key"] == f"{zk}:AB:C:r2a0"
+    assert "🔄 Tiketa 2/2 — zona u ri-armua" in r2["telegram_text"]
+    assert "🔁 Pastrim i dytë i zonës — fund më i lartë se i pari" in r2["telegram_text"]
+    assert tr2.a["mg"]["oid"] == f"ABX:{zk}:R2:C" and tr2.a["rearm"]["used"] is True
+    assert tr2.emitted_by == "C"  # the FIRST winner's attribution is never rewritten
+
+    db.update_outbox_state(f"ABX:{zk}:R2:C", "SENT", B + OFF + 18000,
+                           dispatch_ts_ms=B + OFF + 18000)
+    rows3 = _feed(runner2, bars, [(B + OFF + 70000, 2406.60), (B + OFF + 74000, 2395.90)])
+    kinds3 = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows3 if "LATECONF" not in r["outbox_id"]]
+    assert kinds3 == ["T2MIDHIT", "T2SLHIT"]  # trade 2 has its own alert ids
+    assert _feed(runner2, bars, [(B + OFF + 78000, 2400.50)]) == []  # the zone is finished
+    tickets = [r for r in _rows(db) if r["candidate_exec_price"]]
+    assert [r["outbox_id"] for r in tickets] == [f"ABX:{zk}:C", f"ABX:{zk}:R2:C"]
