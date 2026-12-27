@@ -517,6 +517,57 @@ async def test_5_telegram_owner_only_diagnostics_no_secrets():
     print("OK 6.5: All 10 owner-only read-only Telegram diagnostic commands verified & zero secret leaks")
 
 
+def test_6b_v6watch_explains_why_a_setup_left_the_active_list():
+    """active=0 must never be a mystery: /v6watch lists the recently deactivated setups
+    WITH the recorded reason (superseded / expired / invalidated), and /v6why picks the
+    most recently touched row."""
+    def _row(sid, ver, status, *, reanalysis=None, invalidation=None, upd):
+        return {
+            "setup_id": sid, "setup_version": ver, "strategy_version": "6.1",
+            "contract_version": "6.1", "symbol": "BTCUSD", "side": "SHORT",
+            "scenario_priority": 1, "scenario_status": "ACTIVE", "engine_status": status,
+            "setup_valid": 1, "confirmation_complete": 0, "execution_valid": 0,
+            "zero_float_status": "WATCHING" if status == "WATCHING" else "DENIED",
+            "permanent_invalidation": 1 if invalidation else 0,
+            "invalidation_reason": invalidation, "invalidation_ts_ms": None,
+            "needs_reanalysis_reason": reanalysis, "objective_status": "LOCKED",
+            "created_at_ms": T_ACTIVE, "valid_until_ms": T_ACTIVE + 3_600_000,
+            "last_tick_ms": None, "last_tick_seq": None, "last_closed_bar_ms_json": "{}",
+            "contract_json": "{}", "state_json": "{}", "updated_at_ms": upd,
+        }
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = ZFConfig(mode="paper", live_enter_now_enabled=False, operating_mode="UNIFIED_LIVE",
+                       db_path=str(Path(tmp) / "zf_v6.db"), db_path_source="DATA_DIR")
+        db, eng, q, cache, outbox, ps, lat = _reset_main_with_db(Path(cfg.db_path), cfg)
+        try:
+            db.upsert_setup(_row("BTC-OLD", 1, "CANCELLED",
+                                 reanalysis="superseded by BTC-NEW v1", upd=T_ACTIVE + 1000))
+            db.upsert_setup(_row("BTC-EXP", 1, "EXPIRED", upd=T_ACTIVE + 2000))
+            db.upsert_setup(_row("BTC-INV", 1, "INVALIDATED",
+                                 invalidation="closed M5 beyond invalidation", upd=T_ACTIVE + 3000))
+            db.conn.commit()
+            diag = main._build_v6_telegram_diagnostics()
+            txt = diag["watch"]()
+            assert "active=0" in txt and "No active v6.1 contracts registered." in txt
+            assert "Të hequra së fundmi" in txt and "/v6why" in txt
+            assert "superseded by BTC-NEW v1" in txt          # WHO removed it: the newer analysis
+            assert "skadoi sipas valid_until" in txt          # expiry explained in plain words
+            assert "closed M5 beyond invalidation" in txt
+            assert txt.index("BTC-INV") < txt.index("BTC-EXP") < txt.index("BTC-OLD")  # newest first
+            why = diag["why"]("BTCUSD")
+            assert "BTC-INV v1" in why     # /v6why picks the most recently touched row
+            assert "closed M5 beyond invalidation" in why
+            # An active setup still heads the list and the history stays below it
+            db.upsert_setup(_row("BTC-NEW", 1, "WATCHING", upd=T_ACTIVE + 4000))
+            db.conn.commit()
+            txt2 = diag["watch"]()
+            assert "active=1" in txt2 and "BTC-NEW v1" in txt2
+            assert txt2.index("BTC-NEW v1") < txt2.index("Të hequra së fundmi")
+        finally:
+            db.close()
+    print("OK 6.6b: /v6watch explains exactly who deactivated each setup; /v6why picks the latest row")
+
+
 async def test_7_shadow_same_setup_correlation():
     """Verify UNIFIED_SHADOW tracks the EXACT SAME setup identity in both legacy confirmation and unified shadow."""
     snap = _saved_env()
@@ -650,6 +701,7 @@ if __name__ == "__main__":
     asyncio.run(test_3_entry_precision_batch_leakage_and_10500_ticks())
     test_4_back_into_zone_retracement_precision()
     asyncio.run(test_5_telegram_owner_only_diagnostics_no_secrets())
+    test_6b_v6watch_explains_why_a_setup_left_the_active_list()
     asyncio.run(test_7_shadow_same_setup_correlation())
     test_8_sqlite_init_failure_resilience()
     print("\nALL PHASE 6 PRODUCTION-READINESS TESTS PASSED!")

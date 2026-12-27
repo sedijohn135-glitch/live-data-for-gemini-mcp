@@ -2926,6 +2926,23 @@ def _build_v6_telegram_diagnostics() -> dict:
             lines.append("No active v6.1 contracts registered.")
         for r in rows[:20]:
             lines.append(f"• {r['setup_id']} v{r['setup_version']} · {r['symbol']} {r['side']} · {r['engine_status']} · zf={r['zero_float_status']}")
+        # Why-it-left history: nothing is ever deleted — a setup only changes status. Show the
+        # most recent non-active rows WITH the recorded reason, so a sudden active=0 explains itself.
+        inactive = sorted((r for r in db.list_setups() if r["engine_status"]
+                           not in ("WATCHING", "CONFIRMED_AWAITING_ENTRY")),
+                          key=lambda r: r["updated_at_ms"] or 0, reverse=True)
+        if inactive:
+            lines.append("")
+            lines.append("Të hequra së fundmi (asgjë nuk fshihet — vetëm ndryshon statusi; /v6why <SIMBOL> për detaje):")
+            for r in inactive[:5]:
+                reason = (r.get("needs_reanalysis_reason") or r.get("invalidation_reason")
+                          or {"EXPIRED": "skadoi sipas valid_until të kontratës",
+                              "EXECUTABLE_ALERTED": "alerta u dërgua — kaloi në ndjekje pas-sinjali",
+                              "MISSED_ENTRY": "hyrja u humb (çmimi iku pa konfirmim të plotë)",
+                              "CANCELLED": "anuluar"}.get(r["engine_status"], r["engine_status"]))
+                when = time.strftime("%d.%m %H:%M", time.gmtime((r["updated_at_ms"] or 0) / 1000))
+                lines.append(f"• {r['setup_id']} v{r['setup_version']} · {r['symbol']} {r['side']} · "
+                             f"{r['engine_status']} ({when} UTC) — {reason}")
         leg = v6.ensure_state(state)["watches"]
         if leg:
             lines.append("")
@@ -2947,7 +2964,7 @@ def _build_v6_telegram_diagnostics() -> dict:
                 return f"WHY {sym}: no unified v6.1 setups or legacy confirmation records found."
             lr = leg_recs[-1]
             return f"WHY {sym}: no unified v6.1 setup. Legacy record {lr.get('id')} state={lr.get('state')} decision={lr.get('decision') or 'PENDING'}."
-        row = rows[-1]
+        row = max(rows, key=lambda r: r["updated_at_ms"] or 0)  # the most recently touched setup
         st = json.loads(row.get("state_json") or "{}")
         blocks = st.get("blocking_reasons") or []
         lines = [
