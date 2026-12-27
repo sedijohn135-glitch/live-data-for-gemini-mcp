@@ -59,6 +59,9 @@ LIR_SETTINGS: dict[str, object] = {
     "spread_spike_mult": "2",      # spread_ok: S <= 2 x S_ref
     "zone_spread_mult": "5",       # no confirmation when W < 5 x S_ref
     "atr_min_candles": 15,         # C-F ATR needs at least 15 closed contiguous M1 candles
+    # Post-ticket management (decide-yourself alerts on the profit path)
+    "mg_mid_frac": "0.5",          # half-way to TP1 obstacle + the favorable-move minimum
+    "mg_turn_retrace": "0.40",     # turn alert: retraced 40% of the excursion from the best
     # Model C — Pastrim dhe Rikthim (sweep below the zone's far edge, held reclaim)
     "c_min_depth_atr": "0.15",     # min_depth = max(0.15×ATR, 1.5×S_ref)
     "c_min_depth_s": "1.5",
@@ -239,6 +242,14 @@ def spread_spike_mult() -> Decimal:
 
 def zone_spread_mult() -> Decimal:
     return _dec("zone_spread_mult")
+
+
+def mg_mid_frac() -> Decimal:
+    return _dec("mg_mid_frac")
+
+
+def mg_turn_retrace() -> Decimal:
+    return _dec("mg_turn_retrace")
 
 
 def atr_min_candles() -> int:

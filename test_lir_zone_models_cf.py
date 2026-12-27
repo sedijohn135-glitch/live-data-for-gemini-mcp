@@ -448,24 +448,35 @@ def test_cf_manage_tp_sl_breakeven_alerts_after_delivery(tmp_path):
            (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
            (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
     assert len(_feed(runner, bars, seq)) == 1  # C confirms at Ask 2400.70
-    assert _feed(runner, bars, [(B + 17000, 2412.10)]) == []  # ticket not delivered yet: silent
+    assert _feed(runner, bars, [(B + 17000, 2406.50)]) == []  # ticket not delivered yet: silent
     db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
-    rows = _feed(runner, bars, [(B + 70000, 2412.10), (B + 74000, 2418.50),
-                                (B + 78000, 2400.60), (B + 82000, 2395.90)])
+    rows = _feed(runner, bars, [
+        (B + 70000, 2406.50),   # half-way to TP1 (5.65 of 11.30): the scale-out obstacle
+        (B + 74000, 2412.20),   # TP1
+        (B + 78000, 2418.50),   # TP2 (best 2418.50, turn armed again)
+        (B + 82000, 2408.00),   # retrace 10.5 >= 40% of 17.8: turn from the best
+        (B + 86000, 2400.40),   # back inside the zone
+        (B + 90000, 2399.80),   # back at the entry: breakeven chance
+        (B + 94000, 2395.90),   # SL touched: close everything, alerts stop
+    ])
     mg = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
     late = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" in r["outbox_id"]]
-    assert mg == ["TP1HIT", "TP2HIT", "BEEXIT", "SLHIT"]
+    assert mg == ["MIDHIT", "TP1HIT", "TP2HIT", "TURN-1", "ZONEHIT", "BEEXIT", "SLHIT"]
     assert late == ["LATECONF-A"]  # A also reports itself once (visibility, no price)
     assert all(r["candidate_exec_price"] == "" for r in rows)  # alerts never carry entry evidence
-    assert "🎯 TP1 u arrit — vendos vetë: mbyll disa ose la të vijojë" in \
-        next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":TP1HIT"))
-    assert "🎯 TP2 u arrit" in next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":TP2HIT"))
-    assert "💰 Mundësi kthese" in next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":BEEXIT"))
-    assert "⚠️ SL u prek pas hyrjes — vendos vetë: mbyll të gjitha ose rifikso" in \
-        next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":SLHIT"))
-    assert _feed(runner, bars, [(B + 86000, 2418.60)]) == []  # each alert once; SL stops everything
+    txt = {k: next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":" + k))
+           for k in mg}
+    assert "🎯 Gjysma e rrugës drejt TP1 — pengesë" in txt["MIDHIT"]
+    assert "🎯 TP1 u arrit — vendos vetë: mbyll disa ose la të vijojë" in txt["TP1HIT"]
+    assert "🎯 TP2 u arrit" in txt["TP2HIT"]
+    assert "💰 Kthim nga maja" in txt["TURN-1"] and "nga niveli më i mirë 2418.50" in txt["TURN-1"]
+    assert "⚠️ Çmimi u kthye brenda zonës" in txt["ZONEHIT"]
+    assert "💰 Mundësi kthese" in txt["BEEXIT"]
+    assert "⚠️ SL u prek pas hyrjes — vendos vetë: mbyll të gjitha ose rifikso" in txt["SLHIT"]
+    assert _feed(runner, bars, [(B + 98000, 2418.60)]) == []  # each alert once; SL stops everything
     tr = runner.zones[zk]
     assert tr.a["mg"]["done"] is True and tr.a["mg"]["tp_hit"] == ["TP1HIT", "TP2HIT"]
+    assert tr.a["mg"]["turn_n"] == 1 and Decimal(tr.a["mg"]["best"]) == Decimal("2418.50")
 
 
 def test_cf_manage_restart_after_sl_hit_stays_silent(tmp_path):
@@ -503,10 +514,17 @@ def test_cf_manage_short_side_exit_alerts_use_the_ask(tmp_path):
     assert runner._emit(tr, "A", "A — gracka + thyerje", _tk(2400.50, B), B) is not None
     assert tr.a["mg"]["entry"] == "2400.50"  # the SHORT entry quote is the Bid
     db.update_outbox_state(f"ABX:{zk}:A", "SENT", B + 1000, dispatch_ts_ms=B + 1000)
-    rows = _feed(runner, bars, [(B + 4000, 2400.40), (B + 8000, 2393.80),
-                                (B + 12000, 2400.40), (B + 16000, 2407.90)])
-    assert [r["outbox_id"].rsplit(":", 1)[-1] for r in rows] == ["TP1HIT", "BEEXIT", "SLHIT"]
+    rows = _feed(runner, bars, [(B + 4000, 2400.40), (B + 8000, 2393.80),   # TP1 at ask 2394.00
+                                (B + 12000, 2400.40),                        # turn from the best
+                                (B + 14000, 2392.00), (B + 15000, 2396.00),  # new best -> TURN-2
+                                (B + 16000, 2407.90)])                       # SL (ask above it)
+    mg = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
+    # B+14000 makes the new best AND crosses half-way (MIDHIT had not fired yet); TURN-2 next
+    assert mg == ["TP1HIT", "TURN-1", "MIDHIT", "TURN-2", "SLHIT"]
     assert rows[0]["telegram_text"].count("TP1: 2394.00") == 1
+    turn1 = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":TURN-1"))
+    assert "nga niveli më i mirë 2394.00" in turn1  # the SHORT best price is an ASK level
+    assert runner.zones[zk].a["mg"]["turn_n"] == 2
 
 
 def test_cf_return_warning_once_per_arming_then_confirms_in_region(tmp_path):
