@@ -1396,7 +1396,7 @@ class ZoneModelRunner:
             extra.append("🔄 Tiketa 2/2 — zona u ri-armua pas mbylljes së ciklit të parë.")
         if obs:
             extra.append("🧱 Pengesa në rrugë: "
-                         + " · ".join(fmt_price(o, tr.digits) for o in obs))
+                         + " · ".join(f"{fmt_price(px, tr.digits)} ({why})" for px, why in obs))
         note = self._second_sweep_note(tr)
         if note:
             extra.append(note)
@@ -1437,7 +1437,8 @@ class ZoneModelRunner:
                 "last_check_ms": 0, "mfe": "0", "best": None, "turn_armed": False,
                 "turn_n": 0, "mid_done": False, "zone_done": False, "tp_hit": [],
                 "be_done": False, "done": False, "oid": outbox_id,
-                "obs": [str(o) for o in obs], "obs_hit": [],
+                "obs": [str(px) for px, _ in obs], "obs_kind": [why for _, why in obs],
+                "obs_hit": [],
             }
             if second:
                 rearm = dict(tr.a.get("rearm") or {})
@@ -1538,7 +1539,9 @@ class ZoneModelRunner:
             if f * exit_px >= f * _d(o):  # a structural obstacle on the profit path reached
                 mg.setdefault("obs_hit", []).append(kind)
                 self._persist(tr, "A", tr.a, now_ms)
-                return self._warn_item(tr, kind, self._mg_obs_text(tr, _d(o), tick), now_ms)
+                kinds_l = mg.get("obs_kind") or []
+                why = kinds_l[i - 1] if i - 1 < len(kinds_l) else ""
+                return self._warn_item(tr, kind, self._mg_obs_text(tr, _d(o), why, tick), now_ms)
         if tr.tps and not mg.get("mid_done") and fav >= self._mg_be_min(tr, entry):
             mg["mid_done"] = True  # the half-way obstacle: the classic scale-out point
             self._persist(tr, "A", tr.a, now_ms)
@@ -1642,16 +1645,18 @@ class ZoneModelRunner:
         return None
 
     def _obstacles(self, tr: ZoneTracker, entry) -> list:
-        """Structural swing levels on the profit path (closed M5, 2-neighbor swings),
-        nearest to the entry first, clustered, TP/SL duplicates dropped, max N: the
-        levels where the price historically turned — the bot is not blind to them."""
+        """The turn-back map of the profit path (closed M5): WHERE the price tends to turn
+        and WHY. Three detectors — (1) swing highs/lows (2-neighbor), (2) UNFILLED opposing
+        FVGs (the imbalance zones that stopped both of today's BTC drops), (3) equal-level
+        clusters (EQ — resting stop liquidity). Returns (level, why) pairs nearest-first,
+        clustered, TP/SL duplicates dropped, max N."""
         bars = sorted(self._bars_m5.get(tr.symbol) or [], key=lambda b: b.open_ms)
         if len(bars) < 5 or not tr.tps:
             return []
         f = tr.f()
         entry = _d(entry)
         last_tp = tr.tps[-1]
-        cands: list[Decimal] = []
+        swings: list[Decimal] = []
         for i in range(2, len(bars) - 2):
             b = bars[i]
             if f > 0:
@@ -1659,27 +1664,50 @@ class ZoneModelRunner:
                 if (v >= max(x.high for x in bars[i - 2:i])
                         and v >= max(x.high for x in bars[i + 1:i + 3])
                         and entry < v < last_tp):
-                    cands.append(v)
+                    swings.append(v)
             else:
                 v = b.low
                 if (v <= min(x.low for x in bars[i - 2:i])
                         and v <= min(x.low for x in bars[i + 1:i + 3])
                         and last_tp < v < entry):
-                    cands.append(v)
+                    swings.append(v)
+        fvgs: list[Decimal] = []
+        for i in range(len(bars) - 2):
+            c1, c3 = bars[i], bars[i + 2]
+            if f > 0 and c1.low > c3.high:  # bearish gap above a LONG: unfilled resistance
+                lvl, far = c3.high, c1.low  # the rising price meets the gap's near edge first
+                if entry < lvl < last_tp and not any(b2.high >= far for b2 in bars[i + 3:]):
+                    fvgs.append(lvl)
+            elif f < 0 and c1.high < c3.low:  # bullish gap below a SHORT: unfilled support
+                lvl, far = c3.low, c1.high
+                if last_tp < lvl < entry and not any(b2.low <= far for b2 in bars[i + 3:]):
+                    fvgs.append(lvl)
+        tol = lir.mg_obs_merge() * abs(entry - tr.tps[0])
+        eq_tol = tol / 2
+        eqs: set[Decimal] = set()
+        for ia in range(len(swings)):
+            for ib in range(ia + 1, len(swings)):
+                if abs(swings[ia] - swings[ib]) <= eq_tol:  # a stop cluster, not one swing
+                    pair = (swings[ia], swings[ib])
+                    eqs.add(max(pair) if f > 0 else min(pair))
+        swing_word = "majë" if f > 0 else "fund"
+        cands: list[tuple[Decimal, str]] = (
+            [(v, "FVG") for v in fvgs] + [(v, "EQ") for v in sorted(eqs)]
+            + [(v, swing_word) for v in swings
+               if not any(abs(v - e) <= eq_tol for e in eqs)])
         if not cands:
             return []
-        tol = lir.mg_obs_merge() * abs(entry - tr.tps[0])
-        cands.sort(key=lambda v: abs(v - entry))  # nearest to the entry first
-        picked: list[Decimal] = []
-        for v in cands:
-            if any(abs(v - p) <= tol for p in picked):
+        cands.sort(key=lambda t: abs(t[0] - entry))  # nearest to the entry first
+        picked: list[tuple[Decimal, str]] = []
+        for v, why in cands:
+            if any(abs(v - p) <= tol for p, _ in picked):
                 continue  # clustered with an already-picked level
             if any(abs(v - t) <= tol for t in tr.tps) or abs(v - tr.sl) <= tol:
                 continue  # a TP/SL alert already covers that level
-            picked.append(v)
+            picked.append((v, why))
             if len(picked) >= lir.mg_obs_max():
                 break
-        return sorted(picked, key=lambda v: f * v)  # in profit-path order on the ticket
+        return sorted(picked, key=lambda t: f * t[0])  # in profit-path order on the ticket
 
     def _rearm_text(self, tr: ZoneTracker) -> str:
         return "\n".join([
@@ -1690,9 +1718,15 @@ class ZoneModelRunner:
             self._mg_footer(tr),
         ])
 
-    def _mg_obs_text(self, tr: ZoneTracker, o, tick: Tick) -> str:
+    def _mg_obs_text(self, tr: ZoneTracker, o, why: str, tick: Tick) -> str:
+        reason = {
+            "FVG": "FVG e pambushur — imbalancë ku çmimi shpesh kthehet",
+            "EQ": "nivele të barabarta — klaster likuiditeti (stop-e)",
+            "majë": "majë swing — pengesë strukturore",
+            "fund": "fund swing — pengesë strukturore",
+        }.get(why, "pengesë strukturore")
         return "\n".join([
-            f"🧱 Pengesë strukturore në {fmt_price(o, tr.digits)} — çmimi e arriti — "
+            f"🧱 Pengesë në {fmt_price(o, tr.digits)} ({reason}) — çmimi e arriti — "
             "vendos vetë: mbyll disa dhe vendos SL në breakeven",
             self._side_line(tr, tick),
             f"SL: {fmt_price(tr.sl, tr.digits)} · Zona: {self._zone_line(tr)}",

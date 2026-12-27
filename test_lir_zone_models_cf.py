@@ -558,8 +558,8 @@ if __name__ == "__main__":
 
 
 def test_cf_obstacles_on_the_profit_path_ticket_line_and_alerts(tmp_path):
-    """The bot maps the structural obstacles (M5 swing highs on the profit path) into the
-    🟢 ticket (🧱 line) and alerts once when the price reaches each one."""
+    """The bot maps the turn-back levels of the profit path (M5 swings + the unfilled
+    FVG imbalance) into the 🟢 ticket with WHY tags, and alerts once at each one."""
     db = _db(tmp_path)
     runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
     bars = _atr_bars(2402.60, 2401.40)
@@ -581,19 +581,61 @@ def test_cf_obstacles_on_the_profit_path_ticket_line_and_alerts(tmp_path):
            (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
     emitted = feed5(seq)
     assert len(emitted) == 1
-    assert "🧱 Pengesa në rrugë: 2405.00 · 2409.00" in emitted[0]["telegram_text"]
+    # the 2409→2404→2403 drop leaves an UNFILLED bearish M5 gap: its near edge 2403.00 is
+    # the first turn-back level; the 2405→2403→2402 gap was traversed later and is NOT listed
+    assert ("🧱 Pengesa në rrugë: 2403.00 (FVG) · 2405.00 (majë) · 2409.00 (majë)"
+            in emitted[0]["telegram_text"])
     mg = runner.zones[zk].a["mg"]
-    assert [Decimal(o) for o in mg["obs"]] == [Decimal("2405.0"), Decimal("2409.0")]
+    assert [Decimal(o) for o in mg["obs"]] == [Decimal("2403.0"), Decimal("2405.0"),
+                                               Decimal("2409.0")]
+    assert mg["obs_kind"] == ["FVG", "majë", "majë"]
     db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
-    rows = feed5([(B + 70000, 2405.00),   # first obstacle reached (exit Bid 2405.00)
-                  (B + 74000, 2409.05),   # second obstacle (before the half-way alert)
+    rows = feed5([(B + 70000, 2405.00),   # reaches the FVG edge AND the first swing...
+                  (B + 72000, 2405.00),   # ...one alert per tick: OBS1 then OBS2
+                  (B + 74000, 2409.05),   # the third obstacle (before the half-way alert)
                   (B + 76000, 2409.00),   # the half-way alert follows on the next tick
                   (B + 78000, 2409.10)])  # a new best only: no repeats
     kinds = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
-    assert kinds == ["OBS1HIT", "OBS2HIT", "MIDHIT"]
+    assert kinds == ["OBS1HIT", "OBS2HIT", "OBS3HIT", "MIDHIT"]
     obs1 = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":OBS1HIT"))
-    assert "🧱 Pengesë strukturore në 2405.00 — çmimi e arriti" in obs1
+    assert "🧱 Pengesë në 2403.00 (FVG e pambushur — imbalancë ku çmimi shpesh kthehet)" in obs1
     assert "mbyll disa dhe vendos SL në breakeven" in obs1
+    obs2 = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":OBS2HIT"))
+    assert "🧱 Pengesë në 2405.00 (majë swing — pengesë strukturore)" in obs2
+
+
+def test_cf_obstacles_equal_levels_cluster_and_filled_fvg_dropped(tmp_path):
+    """Two near-equal swing highs collapse into ONE EQ liquidity level (stop cluster); a
+    gap that was later traversed is dropped — only the UNFILLED imbalance is listed."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    highs = [2402.0, 2403.0, 2405.0, 2402.0, 2401.5, 2402.0, 2405.1, 2402.0, 2401.0]
+    m5 = [_bar("M5", T0 - (len(highs) - k) * 5 * MIN, h - 0.8, h, h - 1.0, h - 0.5)
+          for k, h in enumerate(highs)]
+
+    def feed5(seq):
+        out = []
+        for ts, bid in seq:
+            out += runner.on_tick("XAUUSD", _tk(bid, ts), {"M1": bars, "M5": m5}, ts,
+                                  connected=True)
+        return out
+
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    emitted = feed5(seq)
+    assert len(emitted) == 1
+    # the 2405.0/2405.1 pair is ONE EQ stop cluster; the filled 2401.50 gap is absent
+    assert "🧱 Pengesa në rrugë: 2401.00 (FVG) · 2405.10 (EQ)" in emitted[0]["telegram_text"]
+    db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
+    rows = feed5([(B + 70000, 2401.00), (B + 72000, 2405.10)])
+    kinds = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
+    assert kinds == ["OBS1HIT", "OBS2HIT"]
+    obs2 = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":OBS2HIT"))
+    assert "🧱 Pengesë në 2405.10 (nivele të barabarta — klaster likuiditeti (stop-e))" in obs2
 
 
 def test_cf_zone_rearm_sends_one_second_ticket_with_sweep_note(tmp_path):
