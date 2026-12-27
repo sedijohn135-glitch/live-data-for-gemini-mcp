@@ -754,12 +754,15 @@ def test_migration_007_is_additive_and_old_rows_fail_closed(tmp_path, monkeypatc
     db.close()
     monkeypatch.setattr(db_module, "MIGRATIONS_DIR", real_dir)
     upgraded = ZFDatabase(path)
-    assert upgraded.migrate() == [7] and upgraded.schema_version() == 7
+    assert upgraded.migrate() == [7, 8] and upgraded.schema_version() == 8
     after_schema = {row["name"]: row["sql"] for row in upgraded.conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
     assert all(after_schema.get(name) == sql for name, sql in before_schema.items())
     assert "zf_emission_authorizations" in after_schema
     assert "idx_zf_emission_authorizations_setup" in after_schema
+    # Migration 008 (/lir zone models) is strictly additive too: no existing table changed.
+    assert "zf_zone_emissions" in after_schema
+    assert "zf_ab_state" in after_schema
     assert upgraded.conn.execute("SELECT v FROM upgrade_probe WHERE k = 'alpha'").fetchone()[0] == "kept"
     assert upgraded.get_emission_authorization("missing") is None
     assert upgraded.migrate() == []

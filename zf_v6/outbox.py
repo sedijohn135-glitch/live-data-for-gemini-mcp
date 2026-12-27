@@ -25,6 +25,21 @@ from .emission_authority import (
 from .market_feed import Tick
 from .registration_ack import is_registration_ack
 from .lifecycle_notify import is_lifecycle_notification
+from .mode_store import lir_active
+from .zone_models import is_ab_item, is_ab_warning
+
+
+def is_lir_zone_model_row(item: dict) -> bool:
+    """/lir zone-model A/B row ("ABX:..." outbox ids, produced only by zf_v6/zone_models.py).
+
+    These rows are emitted ONLY in /lir mode, carry no UnifiedAuthority provenance by design
+    (they are the independent zone models, not the old gate chain), and their pre-send check
+    is the point-3-only LIR branch of main._revalidate_dispatch. Their first-wins, once-per-
+    zone gate is the zf_zone_emissions registry + the dispatcher's own SENT/AMBIGUOUS claim,
+    so no provenance bundle is required for them. In /vjeter this predicate is always False
+    and the dispatcher behaves exactly as before.
+    """
+    return bool(lir_active() and is_ab_item(item))
 
 
 def _is_entry_ticket_text(text: object) -> bool:
@@ -107,7 +122,7 @@ class OutboxDispatcher:
             sym = item["symbol"]
             side = item["side"]
 
-            if consolidated:
+            if consolidated and not is_lir_zone_model_row(item):
                 # A pending row without its own persisted UnifiedAuthority proof is not
                 # dispatchable, including rows left by an older version or a compatibility writer.
                 authorization = self.db.get_emission_authorization(item["dedup_key"])
@@ -131,6 +146,14 @@ class OutboxDispatcher:
                         on_abort_fn(item, reason, now)
                     results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": reason})
                     continue
+            elif consolidated and revalidate_dispatch_fn is None:
+                # /lir zone-model rows still require the point-3 pre-send revalidation.
+                reason = "LIR_REVALIDATION=FAIL: dispatch revalidation is required"
+                self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                if on_abort_fn is not None:
+                    on_abort_fn(item, reason, now)
+                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": reason})
+                continue
 
             self.db.update_outbox_state(oid, "DISPATCH_REVALIDATING", now)
 
@@ -164,15 +187,19 @@ class OutboxDispatcher:
                 continue
 
             live_px = tick.ask if side == "LONG" else tick.bid
-            v_lo = to_decimal(item["valid_entry_low"])
-            v_hi = to_decimal(item["valid_entry_high"])
-            if not (v_lo <= live_px <= v_hi):
-                reason = f"STALE_OUT_OF_RANGE: live {live_px} left [{v_lo}, {v_hi}] before dispatch"
-                self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
-                if on_abort_fn is not None:
-                    on_abort_fn(item, reason, now)
-                results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": reason})
-                continue
+            # /lir A/B informational rows (⌛ expired, ❌ invalidated, ↩️ return-to-zone, ⚠️ SL)
+            # carry no entry price: they must be delivered wherever price is, so the entry
+            # band check applies only to entry tickets.
+            if not (is_lir_zone_model_row(item) and is_ab_warning(item)):
+                v_lo = to_decimal(item["valid_entry_low"])
+                v_hi = to_decimal(item["valid_entry_high"])
+                if not (v_lo <= live_px <= v_hi):
+                    reason = f"STALE_OUT_OF_RANGE: live {live_px} left [{v_lo}, {v_hi}] before dispatch"
+                    self.db.update_outbox_state(oid, "FAILED_EXPIRED", now, last_error=reason)
+                    if on_abort_fn is not None:
+                        on_abort_fn(item, reason, now)
+                    results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "dispatch_state": "DISPATCH_ABORTED", "sent": False, "reason": reason})
+                    continue
 
             ok_safety, safety_reason = safety_ok_fn(item["setup_id"], sym, item["setup_version"])
             if not ok_safety:
@@ -200,7 +227,7 @@ class OutboxDispatcher:
                         on_abort_fn(item, reason, now)
                     results.append({"outbox_id": oid, "state": "FAILED_EXPIRED", "sent": False, "reason": reason})
                     continue
-                if consolidated:
+                if consolidated and not is_lir_zone_model_row(item):
                     fresh_ok, fresh_reason = validate_fresh_dispatch_audit(
                         dispatch_audit, setup_id=item["setup_id"], setup_version=item["setup_version"],
                         dedup_key=item["dedup_key"], symbol=sym, quote_symbol=tick.symbol,

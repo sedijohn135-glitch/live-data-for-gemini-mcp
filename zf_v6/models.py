@@ -544,6 +544,9 @@ def compute_model_execution_zone(
         trig_ts_cand = max(t for t in (shift_info.get("timestamp_ms"), disp_info.get("displacement_ts_ms")) if t is not None)
         allow_ext = bool(params.get("paper_allow_extended_ny_am", False))
         if not allow_ext:
+            from .mode_store import lir_active
+            allow_ext = lir_active()  # /lir: the clock is removed
+        if not allow_ext:
             ch, cm = _ny_hm(int(trig_ts_cand))
             in_win = (7 <= ch < 9) or (ch == 9 and cm == 0)
             if not in_win:
@@ -628,7 +631,10 @@ def compute_model_execution_zone(
 
     elif model_id in (6, 7, 8):  # Silver Bullets: exact 1h NY window + prior BMS/MSS + BODY FVG formed inside window
         need_sbs = SILVER_BULLET_WINDOWS[model_id]
-        if session is None or not any(w in session.active_silver_bullets for w in need_sbs):
+        from .mode_store import lir_active as _lir_clock_removed
+        if _lir_clock_removed():
+            active = list(session.active_silver_bullets) if session else []  # /lir: clock removed
+        elif session is None or not any(w in session.active_silver_bullets for w in need_sbs):
             active = list(session.active_silver_bullets) if session else []
             return {
                 **base,
@@ -651,7 +657,8 @@ def compute_model_execution_zone(
         # Verify the FVG was created inside the Silver Bullet window (strict NY clock check on created_at_ms!)
         from .market_feed import session_state as _ss
         fvg_sess = _ss(int(fvg_created["created_at_ms"]), ident["symbol"])
-        if not any(w in fvg_sess.active_silver_bullets for w in need_sbs):
+        from .mode_store import lir_active as _lir_clock_removed
+        if not _lir_clock_removed() and not any(w in fvg_sess.active_silver_bullets for w in need_sbs):
             return {
                 **base,
                 "status": "PENDING",

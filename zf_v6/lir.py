@@ -1,0 +1,401 @@
+"""/lir: the numbers (settings), the exact Telegram ticket, and the shared-fact removals.
+
+In /lir mode the bot keeps the trap (price passes the level, the M5 candle closes back behind),
+ILOS, spread, fresh price, connection, no duplication, no sending beyond SL/TP1, cancellation on
+a closed candle beyond invalidation_level, expiry and new-analysis replacement — but REMOVES
+(also inside the agents):
+
+- the clock, the session, the New York lunch and the weekend;
+- the news;
+- the direction/trend/HTF (d1/h4/h1_aligned, C09) — direction, SL and TP are Gemini's own;
+- the RR minimums (TP1 2R, DOL 3R) and the SL limits (gold 30-60 pips, BTC $50/$150);
+- the touch limit and "PDA zone consumed";
+- the 3× tail and the doji rule (shadow_delta / C08).
+
+Every number of the zone models A and B lives in LIR_SETTINGS below (overridable by the owner
+with a "settings" block inside DATA_DIR/mode.json — no deploy, no new env variables).
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from .mode_store import lir_active, mode_info
+
+# ----------------------------------------------------------------------------------
+# SETTINGS — every number of /lir and of the zone models A and B (owner-editable).
+# ----------------------------------------------------------------------------------
+LIR_SETTINGS: dict[str, object] = {
+    # Old-system removals (no numbers to tune; documented for completeness)
+    "remove_session": True,        # clock, session, NY lunch, weekend
+    "remove_news": True,           # high-impact USD news
+    "remove_htf": True,            # d1/h4/h1 trend alignment, C09
+    "remove_rr_min": True,         # TP1 2R / DOL 3R minimums
+    "remove_sl_limits": True,      # XAUUSD 30-60 pips / BTC $50-$150 SL bounds
+    "remove_touch_limit": True,    # PDA max touches + "PDA zone consumed"
+    "remove_shadow_delta": True,   # 3x tail + doji (shadow_delta / C08)
+    # Zone model A (Bid; ATR = ATR14 of closed M1 candles; BUY written, SELL mirrored)
+    "atr_period": 14,
+    "a_reach_atr": "0.6",          # E detyrueshme: Bid >= E + 0.6×ATR ...
+    "a_reach_seconds": 10,         # ... për 10 sekonda
+    "a_trap_lookback": 30,         # (a) E below the lowest low of 30 M1 candles before first touch
+    "a_speed_minutes": 10,         # (b) fall speed measured from the high of 10 minutes before t_E
+    "a_brake_width_atr": "0.2",    # (c) two bottoms within 0.2×ATR ...
+    "a_brake_rise_atr": "0.3",     # ... with a rise >= 0.3×ATR between them
+    "a_brake_confirm_atr": "0.1",  # hysteresis that marks a finished bottom
+    "a_max_bottoms": 24,           # bottoms remembered for braking
+    # Zone model B (mid; W = zone width, S = spread)
+    "b_region_share": "0.4",       # only the bottom 40% of the zone
+    "b_return_w": "0.08",          # return from E >= max(0.08×W, 1.5×S)
+    "b_return_s": "1.5",
+    "b_retest_seconds": 20,        # retest within 20 s ...
+    "b_retest_w": "0.03",          # ... up to 0.03×W from E, without passing it
+    "b_hold_seconds": 2,           # hold >= 2 s ...
+    "b_hold_quotes": 6,            # ... and 6 quotes without a new bottom
+    "b_up_quotes": 3,              # 3 consecutive quotes up (each above the previous) ...
+    "b_up_w": "0.04",              # ... total >= max(0.04×W, S)
+    # Messages
+    "wait_update_minutes": 15,     # ⏳ status updates: max one per 15 min, only when changed
+}
+
+# SL pip unit per symbol for "SL (edhe pips)" in the ticket. Gold: the authorized fixed
+# 1 pip = $0.10. BTC: 1 pip = $1.00 (independent of the broker's tick display).
+SL_PIP_SIZE = {"XAUUSD": Decimal("0.10"), "BTCUSD": Decimal("1.00")}
+
+TIRANA = "Europe/Tirane"
+
+
+def settings() -> dict:
+    """LIR_SETTINGS merged with the owner's optional 'settings' overrides in mode.json."""
+    merged = dict(LIR_SETTINGS)
+    try:
+        overrides = mode_info().get("settings")
+    except Exception:
+        overrides = None
+    if isinstance(overrides, dict):
+        for key, value in overrides.items():
+            if key in merged:
+                merged[key] = value
+    return merged
+
+
+def _dec(key: str) -> Decimal:
+    return Decimal(str(settings()[key]))
+
+
+def _int(key: str) -> int:
+    return int(settings()[key])
+
+
+def atr_period() -> int:
+    return _int("atr_period")
+
+
+def a_reach_atr() -> Decimal:
+    return _dec("a_reach_atr")
+
+
+def a_reach_seconds() -> int:
+    return _int("a_reach_seconds")
+
+
+def a_trap_lookback() -> int:
+    return _int("a_trap_lookback")
+
+
+def a_speed_minutes() -> int:
+    return _int("a_speed_minutes")
+
+
+def a_brake_width_atr() -> Decimal:
+    return _dec("a_brake_width_atr")
+
+
+def a_brake_rise_atr() -> Decimal:
+    return _dec("a_brake_rise_atr")
+
+
+def a_brake_confirm_atr() -> Decimal:
+    return _dec("a_brake_confirm_atr")
+
+
+def a_max_bottoms() -> int:
+    return _int("a_max_bottoms")
+
+
+def b_region_share() -> Decimal:
+    return _dec("b_region_share")
+
+
+def b_return_w() -> Decimal:
+    return _dec("b_return_w")
+
+
+def b_return_s() -> Decimal:
+    return _dec("b_return_s")
+
+
+def b_retest_seconds() -> int:
+    return _int("b_retest_seconds")
+
+
+def b_retest_w() -> Decimal:
+    return _dec("b_retest_w")
+
+
+def b_hold_seconds() -> int:
+    return _int("b_hold_seconds")
+
+
+def b_hold_quotes() -> int:
+    return _int("b_hold_quotes")
+
+
+def b_up_quotes() -> int:
+    return _int("b_up_quotes")
+
+
+def b_up_w() -> Decimal:
+    return _dec("b_up_w")
+
+
+def wait_update_minutes() -> int:
+    return _int("wait_update_minutes")
+
+
+# ----------------------------------------------------------------------------------
+# Telegram ticket — the exact /lir format (models A/B and the old system share it).
+# ----------------------------------------------------------------------------------
+TICKET_HEADER = "🟢 REAL CONFIRMATION — ENTER NOW · HYR TANI"
+
+LIR_TICKET_TOKENS = ("🟢 REAL CONFIRMATION — ENTER NOW · HYR TANI", "Modeli:",
+                     "BLEJ ", "SHIT ", "Çmimi:", "Zona:", "SL:", "TP1:", "Tiranë")
+
+
+def side_word(side: str) -> str:
+    return "BLEJ" if side == "LONG" else "SHIT"
+
+
+def sl_pips(distance: Decimal, symbol: str) -> Decimal:
+    """The SL distance expressed in the symbol's SL pips (gold 1 pip = $0.10, BTC = $1.00)."""
+    pip = SL_PIP_SIZE.get(str(symbol).upper())
+    if pip is None:
+        pip = Decimal("0.0001")
+    return (distance / pip).quantize(Decimal("0.1"))
+
+
+def tirana_stamp(now_ms: int) -> str:
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    dt = datetime.fromtimestamp(int(now_ms) / 1000, timezone.utc).astimezone(ZoneInfo(TIRANA))
+    return f"{dt:%d.%m.%Y %H:%M} Tiranë"
+
+
+def format_lir_ticket(
+    *,
+    model_line: str,
+    side: str,
+    symbol: str,
+    price: str,
+    quote_side: str,
+    zone_low: str,
+    zone_high: str,
+    sl: str,
+    tps: list[str],
+    digits: int,
+    now_ms: int,
+) -> str:
+    """The one /lir entry ticket: header, model, BLEJ/SHIT, price, zone, SL (+pips), TPs, time."""
+    word = side_word(side)
+    distance = abs(Decimal(str(price)) - Decimal(str(sl)))
+    pips = sl_pips(distance, symbol)
+    tp_line = " · ".join(f"TP{i}: {t}" for i, t in enumerate(tps, 1)) or "TP1: —"
+    quote_label = "Ask" if str(quote_side).upper() == "ASK" else "Bid"
+    return "\n".join([
+        TICKET_HEADER,
+        f"Modeli: {model_line}",
+        f"{word} {symbol} · Çmimi: {price} ({quote_label})",
+        f"Zona: {zone_low}–{zone_high}",
+        f"SL: {sl} ({pips} pips)",
+        tp_line,
+        f"Ora: {tirana_stamp(now_ms)}",
+    ])
+
+
+# ----------------------------------------------------------------------------------
+# /lir removals applied to ONE already-built shared-facts snapshot (in place).
+# ----------------------------------------------------------------------------------
+def lir_relaxed_contract(contract: dict) -> dict:
+    """The /lir-accepted contract: shadow-delta (3x tail + doji) requirement off; RR/SL-limit
+    minimums neutralized in the contract copy the pipeline consumes (persisted rows untouched;
+    Gemini's own direction/SL/TP remain the truth)."""
+    eff = {**contract}
+    if isinstance(eff.get("collection_requirements"), dict):
+        eff["collection_requirements"] = {
+            **eff["collection_requirements"],
+            "shadow_delta_requirement": {"required": False, "doji_policy": "REJECT"},
+        }
+    if isinstance(eff.get("final_gates"), dict):
+        eff["final_gates"] = {**eff["final_gates"], "minimum_rr": "0"}
+    return eff
+
+
+# Default maximum spread when the contract omits final_gates.maximum_spread (point 3 keeps
+# the spread check; only the source of the number differs).
+DEFAULT_MAX_SPREAD = {"XAUUSD": "0.50", "BTCUSD": "25.00"}
+DEFAULT_MAX_SPREAD_OTHER = "999999"
+
+_VACUOUS_PASS = {"op": "FACT", "key": "thesis_matches_side"}
+_THESIS_NOT_INVALIDATED = {"op": "FACT", "key": "objective_locked"}
+
+
+def lir_contract_defaults(raw: dict | str) -> dict | str:
+    """/lir contract acceptance (point 6): fill in defaults for the REMOVED check fields so a
+    contract that omits HTF / RR / shadow-delta / conviction fields (or has no spread limit of
+    its own) is still accepted and evaluated. Gemini's own direction, zone, SL and TPs are
+    never invented here — only the fields the /lir mode no longer enforces. In /vjeter this
+    returns the input untouched (strict validation exactly as before)."""
+    try:
+        if not lir_active():
+            return raw
+    except Exception:
+        return raw
+    if isinstance(raw, str):
+        import json as _json
+        try:
+            parsed = _json.loads(raw)
+        except Exception:
+            return raw
+        if not isinstance(parsed, dict):
+            return raw
+        raw = parsed
+        was_str = True
+    else:
+        raw = dict(raw)
+        was_str = False
+
+    ident = raw.get("identity") or {}
+    side = "LONG" if ident.get("side") == "LONG" else "SHORT"
+    symbol = str(ident.get("symbol", "")).upper()
+
+    ilos = raw.get("ilos_context")
+    if isinstance(ilos, dict):
+        ilos = dict(ilos)
+        ilos.setdefault("thesis_direction", side)
+        ilos.setdefault("d1_bias", "BULLISH" if side == "LONG" else "BEARISH")
+        ilos.setdefault("h4_bias", "BULLISH" if side == "LONG" else "BEARISH")
+        ilos.setdefault("h1_bias", "BULLISH" if side == "LONG" else "BEARISH")
+        ilos.setdefault("relevant_htf_conditions", _VACUOUS_PASS)
+        ilos.setdefault("thesis_invalidation_conditions", _THESIS_NOT_INVALIDATED)
+        raw["ilos_context"] = ilos
+
+    col = raw.get("collection_requirements")
+    if isinstance(col, dict):
+        col = dict(col)
+        col.setdefault("shadow_delta_requirement", {"required": False, "doji_policy": "REJECT"})
+        raw["collection_requirements"] = col
+
+    fg = raw.get("final_gates")
+    if isinstance(fg, dict):
+        fg = dict(fg)
+        fg.setdefault("allowed_kill_zones", ["NY_AM_KZ"])
+        fg.setdefault("macro_conditions", {"op": "FACT", "key": "zone_touched"})
+        fg.setdefault("collection_grade_required", ["A", "B"])
+        fg.setdefault("conviction_required", ["A", "B"])
+        fg.setdefault("minimum_rr", None)
+        fg.setdefault("minimum_rr_target", "UNRESOLVED")
+        fg.setdefault("maximum_spread",
+                      DEFAULT_MAX_SPREAD.get(symbol, DEFAULT_MAX_SPREAD_OTHER))
+        fg.setdefault("re_evaluation_conditions", {"op": "FACT", "key": "zone_touched"})
+        fg.setdefault("mandatory_gates", {"op": "FACT", "key": "zone_touched"})
+        fg.setdefault("forbidden_conditions", {"op": "FACT", "key": "is_late_ny"})
+        raw["final_gates"] = fg
+
+    if was_str:
+        import json as _json
+        return _json.dumps(raw, ensure_ascii=False)
+    return raw
+
+
+def lir_filter_agent_blocks(agent_res: dict) -> dict:
+    """/lir: strip the removed news checks from the reconciled agent output (spread/feed stay).
+
+    Applied once right after run_unified_agents so the U-gates, the G-gates and the
+    FinalInspector all see the same /lir-clean block list."""
+    def _keep(text) -> bool:
+        return not str(text).startswith(("HIGH_IMPACT_NEWS", "NEWS_"))
+
+    out = dict(agent_res)
+    out["safety_blocks"] = [b for b in (agent_res.get("safety_blocks") or []) if _keep(b)]
+    out["critical_flags"] = [c for c in (agent_res.get("critical_flags") or []) if _keep(c)]
+    out["missing_required"] = [m for m in (agent_res.get("missing_required") or []) if _keep(m)]
+    reconciled = dict(agent_res.get("reconciled") or {})
+    news = reconciled.get("news")
+    if isinstance(news, dict):
+        news_out = dict(news)
+        news_out["blocking_effect"] = "NONE"
+        if news_out.get("effective_status") in (None, "BLOCK", "UNAVAILABLE", "FAIL_REQUIRED"):
+            news_out["effective_status"] = "PASS"
+        if news_out.get("effective_status") == "CAUTION":
+            news_out["effective_status"] = "ADVISORY"
+        reconciled["news"] = news_out
+        out["reconciled"] = reconciled
+    return out
+
+
+def apply_lir_session(sess) -> None:
+    """/lir: neutralize one SessionState — no lunch, no weekend, every window 'active' so no
+    clock-dependent check or model can fail, and the macro AST facts are satisfied. The
+    SessionState is a frozen dataclass, so the fields are set through object.__setattr__."""
+    if sess is None:
+        return
+    for name, value in (("is_ny_lunch", False), ("is_weekend_closed", False),
+                        ("is_late_ny", False),
+                        ("active_kill_zones", ("LIR",)), ("active_silver_bullets", ("LIR",)),
+                        ("active_macros", ("LIR",)), ("active_opening_ranges", ("LIR",))):
+        try:
+            object.__setattr__(sess, name, value)
+        except Exception:
+            return
+
+
+def apply_lir_htf(htf: dict, side: str) -> None:
+    """/lir: direction/trend/HTF removed — force available+aligned (Gemini's own direction)."""
+    if isinstance(htf, dict):
+        htf["htf_available"] = True
+        htf["live_htf_aligned"] = True
+        htf["alignment_status"] = "LIR_REMOVED"
+        htf["d1_aligned"] = True
+        htf["h4_aligned"] = True
+        htf["h1_aligned"] = True
+        htf["h4"] = {**htf.get("h4", {}), "bias": "BULLISH" if side == "LONG" else "BEARISH",
+                     "available": True}
+
+
+def apply_lir_shared(shared: dict, contract: dict) -> None:
+    """Remove the excluded checks from the shared snapshot before any gate/agent consumes it.
+
+    - the clock/session/NY lunch/weekend: neutralized SessionState (all windows "active" so no
+      clock-dependent model can fail), kz_ok=True;
+    - the direction/trend/HTF: live HTF forced available+aligned (C09/conviction unaffected);
+    - the 3x tail + doji: shadow_delta_requirement replaced with required=False (C08 gone), so
+      the trap stays exactly 'price passes the level, the M5 candle closes back'.
+    Kept on purpose: spread, feed/freshness, invalidation (closed candle), ILOS, collection,
+    PDA structure, model trigger, dedup.
+    """
+    side = contract["identity"]["side"]
+
+    sess = shared.get("session")
+    if sess is not None:
+        apply_lir_session(sess)
+    shared["kz_ok"] = True
+
+    apply_lir_htf(shared.get("live_htf"), side)
+
+    eff = shared.get("effective_contract")
+    if isinstance(eff, dict) and isinstance(eff.get("collection_requirements"), dict):
+        eff["collection_requirements"] = {
+            **eff["collection_requirements"],
+            "shadow_delta_requirement": {"required": False, "doji_policy": "REJECT"},
+        }
+    if isinstance(eff, dict) and isinstance(eff.get("final_gates"), dict):
+        eff["final_gates"] = {**eff["final_gates"], "minimum_rr": "0"}

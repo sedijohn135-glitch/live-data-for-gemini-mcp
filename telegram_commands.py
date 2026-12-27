@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import urllib.request
 from datetime import datetime, timezone
 
@@ -46,6 +47,53 @@ def authorized(update, chat_id):
     return (bool(re.fullmatch(r"[1-9][0-9]*", str(chat_id or ""))) and chat.get("type") == "private"
             and str(chat.get("id")) == str(chat_id) and str(sender.get("id")) == str(chat_id)
             and not sender.get("is_bot") and isinstance(msg.get("text"), str))
+
+
+# ---- mode switch (/vjeter, /lir, /modi) — owner-only via authorized() above ---------------
+
+def _mode_store():
+    from zf_v6 import mode_store
+    return mode_store
+
+
+def mode_text() -> str:
+    """The /modi answer: which mode is active, when it was chosen, where it is stored."""
+    ms = _mode_store()
+    info = ms.mode_info()
+    if info["mode"] == ms.MODE_LIR:
+        head = ("Modi aktiv: 🕊️ LIR (i lirë)\n"
+                "Sistemi i vjetër punon pa orë/session/pushimin e NY/weekend, pa lajme, pa drejtim/HTF, "
+                "pa minimumet RR dhe kufijtë e SL, pa limitin e prekjeve/'zona e konsumuar' dhe pa rregullat e bishtit 3×/doji. "
+                "Gracka mbetet. Modelet A dhe B ndjekin çdo zonë dhe dërgojnë vetë 🟢 HYR TANI (një herë për zonë).")
+    else:
+        head = "Modi aktiv: 🧱 VJETER\nBoti punon saktësisht si më parë (sistemi i plotë me të gjitha kontrollat, pa modelet A/B)."
+    when = info.get("updated_at") or "— (e parazgjedhur pas merge)"
+    return (f"{head}\nZgjedhja e fundit: {when}\nRuajtja: {info['file']}\n\n"
+            "Komandat: /vjeter · /lir · /modi")
+
+
+async def switch_mode(cmd, send) -> None:
+    """Owner switches /vjeter ↔ /lir. Persisted in DATA_DIR (mode.json); nothing is deleted:
+    active zones stay, nothing is re-sent, today's messages stay untouched."""
+    ms = _mode_store()
+    from zf_v6.lir import tirana_stamp
+    mode = ms.MODE_VJETER if cmd == "/vjeter" else ms.MODE_LIR
+    now = int(time.time() * 1000)
+    info = ms.set_mode(mode, now, updated_at=tirana_stamp(now))
+    log.info("owner switched mode to %s via %s", info["mode"], cmd)
+    if mode == ms.MODE_LIR:
+        body = ("🕊️ Modi LIR aktiv.\n"
+                "Të hequra: orë/session/pushimi i NY/weekend · lajmet · drejtimi/HTF (d1/h4/h1) · "
+                "RR minimumet (TP1 2R, DOL 3R) dhe kufijtë e SL · limiti i prekjeve/'PDA e konsumuar' · "
+                "bishti 3× dhe doji.\n"
+                "Mbeten: gracka, ILOS, spreadi, çmimi i freskët, lidhja, pa dyfishime, dërgim vetëm brenda SL/TP1, "
+                "anulimi kur M5 mbyllet përtej invalidation_level, skadenca, analiza e re zëvendëson të vjetrën.\n"
+                "Modelet A dhe B ndjekin çdo zonë (edhe kur sistemi i vjetër thotë JO) dhe dërgojnë 🟢 HYR TANI — "
+                "një herë për zonë, kush e pari.\nBoti NUK hap asnjë urdhër në MT5 — ekzekutimi është manual.")
+    else:
+        body = ("🧱 Modi VJETER aktiv.\nBoti punon saktësisht si më parë, pa modelet A/B.\n"
+                "Zonat aktive mbeten; asgjë nuk u fshi; mesazhet e sotme nuk preken.")
+    await send(f"{body}\n\n{mode_text()}")
 
 
 def export_parts(setup_id, archive):
@@ -148,11 +196,18 @@ async def handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=None)
         return
     cmd = words[0].split("@", 1)[0].lower()
     if cmd in ("/start", "/ndihme"):
-        await send("Komandat private:\n/watch — watch-et aktive\n/setupet — lista e ID-ve\n/anulo V6 XAUUSD ose /anulo V13 XAUUSD — "
+        await send("Komandat private:\n/vjeter — boti punon saktësisht si më parë\n/lir — mënyra e lirë (pa orë/lajme/HTF/RR; modelet A dhe B)\n"
+                   "/modi — cili mënyrë është aktiv tani\n/watch — watch-et aktive\n/setupet — lista e ID-ve\n/anulo V6 XAUUSD ose /anulo V13 XAUUSD — "
                    "ndalon watch-et e atij burimi dhe simboli\n/eksporto SETUP_ID — mesazhet e arkivuara.\n"
                    "Diagnostika read-only v6.1:\n"
                    "/v6status · /v6agents · /v6models · /v6watch · /v6why BTCUSD · /v6latency · /v6feed · /v6shadow BTCUSD\n"
                    "Anulimi nuk hap, ndryshon apo mbyll pozicione në MT5. Nuk ka komandë për aktivizim live.")
+    elif cmd == "/vjeter":
+        await switch_mode("/vjeter", send)
+    elif cmd == "/lir":
+        await switch_mode("/lir", send)
+    elif cmd == "/modi":
+        await send(mode_text())
     elif cmd == "/v6status":
         await _send_diag(v6_diag, "status", None, send)
     elif cmd == "/v6agents":

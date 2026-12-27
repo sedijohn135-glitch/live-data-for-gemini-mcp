@@ -129,8 +129,68 @@ def build_needs_reanalysis_text(contract: dict[str, Any], reason: str | None = N
         "This setup version is no longer monitored.",
         "Request a fresh Gemini analysis. No entry is authorized.",
     ])
+def build_lir_notification_text(contract: dict[str, Any], kind: str, *,
+                                reason: str | None = None, blocker: str | None = None) -> str:
+    """/lir: simple Albanian with emoji, one message per event. Same informational rules:
+    no entry is ever authorized by these messages."""
+    ident = contract["identity"]
+    head = f"ID: {ident['setup_id']} · v{ident['setup_version']}"
+    word = "BLEJ" if ident["side"] == "LONG" else "SHIT"
+    if kind == KIND_ZONE_TOUCHED:
+        return "\n".join([
+            f"🎯 Zona u prek — {word} {ident['symbol']}",
+            f"Zona: {_zone_line(contract)}",
+            "Prit konfirmimin. Hyrja ende e lejuar? JO.",
+            head,
+        ])
+    if kind == KIND_TECHNICALLY_CONFIRMED:
+        lines = [
+            f"⏳ Po prit hyrjen e vlefshme — ✅ konfirmimi teknik plotësoi",
+            f"{word} {ident['symbol']} · Zona: {_zone_line(contract)}",
+        ]
+        if blocker:
+            lines.append(f"Arsyeja e pritjes: {blocker}")
+        lines.append("Hyrja ende e lejuar? JO. Mos hyr nën zonë.")
+        lines.append(head)
+        return "\n".join(lines)
+    if kind == KIND_MISSED_ENTRY:
+        return "\n".join([
+            f"🚫 Hyrja u humb — {word} {ident['symbol']}",
+            f"Zona: {_zone_line(contract)} · Mos e ndjek çmimin jashtë zonës.",
+            head,
+        ])
+    if kind == KIND_INVALIDATED:
+        return "\n".join([
+            f"❌ Zona u anulua — {word} {ident['symbol']}",
+            f"Zona: {_zone_line(contract)}" + (f" · {reason}" if reason else ""),
+            "Mos hyr. Zona u hoq nga ndjekja.",
+            head,
+        ])
+    if kind == KIND_EXPIRED:
+        return "\n".join([
+            f"⌛ Zona skadoi — {word} {ident['symbol']}",
+            f"Zona: {_zone_line(contract)} · u hoq nga ndjekja.",
+            head,
+        ])
+    if kind == KIND_NEEDS_REANALYSIS:
+        return "\n".join([
+            f"🔄 Analiza e re kërkohet — {word} {ident['symbol']}",
+            f"Zona: {_zone_line(contract)}" + (f" · {reason}" if reason else ""),
+            "Modelet A/B vazhdojnë të ndjekin zonën derisa analiza e re vjen.",
+            head,
+        ])
+    raise ValueError(f"unknown lifecycle notification kind: {kind!r}")
+
+
 def build_notification_text(contract: dict[str, Any], kind: str, *,
                             reason: str | None = None, blocker: str | None = None) -> str:
+    """/vjeter: the exact texts from before. /lir: the simple Albanian emoji set."""
+    try:
+        from .mode_store import lir_active
+        if lir_active():
+            return build_lir_notification_text(contract, kind, reason=reason, blocker=blocker)
+    except Exception:
+        pass
     if kind == KIND_ZONE_TOUCHED:
         return build_zone_touched_text(contract)
     if kind == KIND_TECHNICALLY_CONFIRMED:
@@ -208,6 +268,19 @@ def maybe_enqueue_lifecycle_notification(db, contract: dict[str, Any], kind: str
     lv = contract["original_levels"]
     setup_id = ident["setup_id"]
     setup_version = ident["setup_version"]
+    if kind == KIND_TECHNICALLY_CONFIRMED:
+        try:
+            # /lir: the ⏳ waiting message changes with the blocker but is sent at most once
+            # per 15 minutes per zone (the /vjeter behavior is unchanged).
+            from .lir import wait_update_minutes
+            from .mode_store import lir_active
+            if lir_active():
+                prefix = f"NOTIF:{kind}:{setup_id}:v{setup_version}:"
+                last = db.last_outbox_created_at(prefix)
+                if last is not None and now_ms - last < wait_update_minutes() * 60 * 1000:
+                    return False
+        except Exception:
+            pass
     item = {
         "outbox_id": notif_outbox_id(kind, setup_id, setup_version, event_identity),
         "dedup_key": notif_dedup_key(kind, setup_id, setup_version, event_identity),
