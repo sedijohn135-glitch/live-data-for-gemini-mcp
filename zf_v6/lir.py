@@ -53,6 +53,72 @@ LIR_SETTINGS: dict[str, object] = {
     "b_hold_quotes": 6,            # ... and 6 quotes without a new bottom
     "b_up_quotes": 3,              # 3 consecutive quotes up (each above the previous) ...
     "b_up_w": "0.04",              # ... total >= max(0.04×W, S)
+    # Shared conventions of the zone models C-F (zf_v6/zone_models.py spec section 0)
+    "max_gap_s": 10,               # a tick gap over this resets a model's sequence to IDLE
+    "sref_ticks": 20,              # S_ref = median spread of the last N ticks (wait below N)
+    "spread_spike_mult": "2",      # spread_ok: S <= 2 x S_ref
+    "zone_spread_mult": "5",       # no confirmation when W < 5 x S_ref
+    "atr_min_candles": 15,         # C-F ATR needs at least 15 closed contiguous M1 candles
+    # Model C — Pastrim dhe Rikthim (sweep below the zone's far edge, held reclaim)
+    "c_min_depth_atr": "0.15",     # min_depth = max(0.15×ATR, 1.5×S_ref)
+    "c_min_depth_s": "1.5",
+    "c_max_depth_atr": "1.5",      # deeper than 1.5×ATR = the zone is broken (FAILED)
+    "c_max_out_s": 45,             # the sweep must reclaim within 45 s of the first break
+    "c_buf_atr": "0.10",           # reclaim buffer = max(0.10×ATR, S_ref)
+    "c_buf_s": "1",
+    "c_hold_s": 4,                 # held >= 4 s ...
+    "c_hold_q": 5,                 # ... and 5 quote changes above lo + buf
+    "c_opt_speed_mult": "1.5",     # (a) reclaim <= 1.5 x the fall leg
+    "c_opt_up_ratio": "0.65",      # (b) >= 65% of quotes up since E
+    "c_opt_min_quotes": 6,         # (b) at least 6 quote changes
+    "c_entry_frac": "0.5",         # entry only in the bottom half of the zone
+    "c_arm_ttl_s": 60,             # the armed signal expires after 60 s
+    # Model D — Dysheme më e Lartë (higher low + break of the leg high)
+    "d_leg_atr": "0.5",            # leg_min = max(0.5×ATR, 4×S_ref)
+    "d_leg_s": "4",
+    "d_retrace_min": "0.30",       # pullback retracement window
+    "d_retrace_max": "0.70",
+    "d_hl_atr": "0.25",            # L2 - E >= 0.25×ATR (a real higher low)
+    "d_pb_min_s": 3,               # the pullback lasts >= 3 s
+    "d_turn_atr": "0.15",          # turn = L2 + max(0.15×ATR, 1.5×S_ref)
+    "d_turn_s": "1.5",
+    "d_brk_atr": "0.05",           # break = H1 + max(0.05×ATR, 0.5×S_ref)
+    "d_brk_s": "0.5",
+    "d_hold_s": 2,                 # break held >= 2 s / 3 quote changes
+    "d_hold_q": 3,
+    "d_ttl_s": 600,                # the whole pattern expires 600 s after t_E
+    "d_entry_frac": "0.75",        # entry in the bottom 75% of the zone
+    "d_arm_ttl_s": 90,
+    # Model E — Baza e Absorbimit (high activity, no downward progress, then exit up)
+    "e_h_atr": "0.35",             # band height h = max(0.35×ATR, 2.5×S_ref)
+    "e_h_s": "2.5",
+    "e_tol_atr": "0.05",           # bottom tolerance tol = max(0.05×ATR, 0.5×S_ref)
+    "e_tol_s": "0.5",
+    "e_base_min_s": 45,            # the base lasts >= 45 s (max 300 s)
+    "e_base_max_s": 300,
+    "e_min_quotes": 40,            # >= 40 quote changes inside the band
+    "e_activity_mult": "1.2",      # quotes/s >= 1.2 x the 20-candle median rate
+    "e_visits": 3,                 # >= 3 visits to the bottom third
+    "e_dirs_n": 20,                # (a) over the last 20 quote directions
+    "e_up_ratio": "0.60",          # (a) >= 60% up
+    "e_brk_atr": "0.05",           # exit = E + h + max(0.05×ATR, 0.5×S_ref)
+    "e_brk_s": "0.5",
+    "e_hold_s": 2,                 # exit held >= 2 s / 3 quote changes
+    "e_hold_q": 3,
+    "e_entry_frac": "0.75",
+    "e_arm_ttl_s": 90,
+    # Model F — Qiri Refuzues (closed M1 rejection candle, then break of its high)
+    "f_range_atr": "0.8",          # candle range >= 0.8 x ATR_prev
+    "f_wick_share": "0.5",         # lower wick >= 0.5 x range
+    "f_close_pos": "0.65",         # close in the top 35% of the range
+    "f_low_lookback": 5,           # the candle's low is the lowest of the last 5 M1
+    "f_ttl_s": 90,                 # the break must come within 90 s of the close
+    "f_brk_atr": "0.05",           # break = candle high + max(0.05×ATR, 0.5×S_ref)
+    "f_brk_s": "0.5",
+    "f_hold_s": 1,                 # break held >= 1 s / 2 quote changes
+    "f_hold_q": 2,
+    "f_quote_mult": "1.3",         # (a) candle quote count >= 1.3 x the 20-candle median
+    "f_arm_ttl_s": 60,
     # Messages
     "wait_update_minutes": 15,     # ⏳ status updates: max one per 15 min, only when changed
 }
@@ -156,6 +222,255 @@ def b_up_quotes() -> int:
 
 def b_up_w() -> Decimal:
     return _dec("b_up_w")
+
+
+# -- shared conventions of the zone models C-F -------------------------------------------
+def max_gap_s() -> int:
+    return _int("max_gap_s")
+
+
+def sref_ticks() -> int:
+    return _int("sref_ticks")
+
+
+def spread_spike_mult() -> Decimal:
+    return _dec("spread_spike_mult")
+
+
+def zone_spread_mult() -> Decimal:
+    return _dec("zone_spread_mult")
+
+
+def atr_min_candles() -> int:
+    return _int("atr_min_candles")
+
+
+# -- model C (sweep and reclaim) ----------------------------------------------------------
+def c_min_depth_atr() -> Decimal:
+    return _dec("c_min_depth_atr")
+
+
+def c_min_depth_s() -> Decimal:
+    return _dec("c_min_depth_s")
+
+
+def c_max_depth_atr() -> Decimal:
+    return _dec("c_max_depth_atr")
+
+
+def c_max_out_s() -> int:
+    return _int("c_max_out_s")
+
+
+def c_buf_atr() -> Decimal:
+    return _dec("c_buf_atr")
+
+
+def c_buf_s() -> Decimal:
+    return _dec("c_buf_s")
+
+
+def c_hold_s() -> int:
+    return _int("c_hold_s")
+
+
+def c_hold_q() -> int:
+    return _int("c_hold_q")
+
+
+def c_opt_speed_mult() -> Decimal:
+    return _dec("c_opt_speed_mult")
+
+
+def c_opt_up_ratio() -> Decimal:
+    return _dec("c_opt_up_ratio")
+
+
+def c_opt_min_quotes() -> int:
+    return _int("c_opt_min_quotes")
+
+
+def c_entry_frac() -> Decimal:
+    return _dec("c_entry_frac")
+
+
+def c_arm_ttl_s() -> int:
+    return _int("c_arm_ttl_s")
+
+
+# -- model D (higher low) -----------------------------------------------------------------
+def d_leg_atr() -> Decimal:
+    return _dec("d_leg_atr")
+
+
+def d_leg_s() -> Decimal:
+    return _dec("d_leg_s")
+
+
+def d_retrace_min() -> Decimal:
+    return _dec("d_retrace_min")
+
+
+def d_retrace_max() -> Decimal:
+    return _dec("d_retrace_max")
+
+
+def d_hl_atr() -> Decimal:
+    return _dec("d_hl_atr")
+
+
+def d_pb_min_s() -> int:
+    return _int("d_pb_min_s")
+
+
+def d_turn_atr() -> Decimal:
+    return _dec("d_turn_atr")
+
+
+def d_turn_s() -> Decimal:
+    return _dec("d_turn_s")
+
+
+def d_brk_atr() -> Decimal:
+    return _dec("d_brk_atr")
+
+
+def d_brk_s() -> Decimal:
+    return _dec("d_brk_s")
+
+
+def d_hold_s() -> int:
+    return _int("d_hold_s")
+
+
+def d_hold_q() -> int:
+    return _int("d_hold_q")
+
+
+def d_ttl_s() -> int:
+    return _int("d_ttl_s")
+
+
+def d_entry_frac() -> Decimal:
+    return _dec("d_entry_frac")
+
+
+def d_arm_ttl_s() -> int:
+    return _int("d_arm_ttl_s")
+
+
+# -- model E (absorption base) ------------------------------------------------------------
+def e_h_atr() -> Decimal:
+    return _dec("e_h_atr")
+
+
+def e_h_s() -> Decimal:
+    return _dec("e_h_s")
+
+
+def e_tol_atr() -> Decimal:
+    return _dec("e_tol_atr")
+
+
+def e_tol_s() -> Decimal:
+    return _dec("e_tol_s")
+
+
+def e_base_min_s() -> int:
+    return _int("e_base_min_s")
+
+
+def e_base_max_s() -> int:
+    return _int("e_base_max_s")
+
+
+def e_min_quotes() -> int:
+    return _int("e_min_quotes")
+
+
+def e_activity_mult() -> Decimal:
+    return _dec("e_activity_mult")
+
+
+def e_visits() -> int:
+    return _int("e_visits")
+
+
+def e_dirs_n() -> int:
+    return _int("e_dirs_n")
+
+
+def e_up_ratio() -> Decimal:
+    return _dec("e_up_ratio")
+
+
+def e_brk_atr() -> Decimal:
+    return _dec("e_brk_atr")
+
+
+def e_brk_s() -> Decimal:
+    return _dec("e_brk_s")
+
+
+def e_hold_s() -> int:
+    return _int("e_hold_s")
+
+
+def e_hold_q() -> int:
+    return _int("e_hold_q")
+
+
+def e_entry_frac() -> Decimal:
+    return _dec("e_entry_frac")
+
+
+def e_arm_ttl_s() -> int:
+    return _int("e_arm_ttl_s")
+
+
+# -- model F (rejection candle) -----------------------------------------------------------
+def f_range_atr() -> Decimal:
+    return _dec("f_range_atr")
+
+
+def f_wick_share() -> Decimal:
+    return _dec("f_wick_share")
+
+
+def f_close_pos() -> Decimal:
+    return _dec("f_close_pos")
+
+
+def f_low_lookback() -> int:
+    return _int("f_low_lookback")
+
+
+def f_ttl_s() -> int:
+    return _int("f_ttl_s")
+
+
+def f_brk_atr() -> Decimal:
+    return _dec("f_brk_atr")
+
+
+def f_brk_s() -> Decimal:
+    return _dec("f_brk_s")
+
+
+def f_hold_s() -> int:
+    return _int("f_hold_s")
+
+
+def f_hold_q() -> int:
+    return _int("f_hold_q")
+
+
+def f_quote_mult() -> Decimal:
+    return _dec("f_quote_mult")
+
+
+def f_arm_ttl_s() -> int:
+    return _int("f_arm_ttl_s")
 
 
 def wait_update_minutes() -> int:

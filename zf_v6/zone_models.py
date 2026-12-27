@@ -27,10 +27,29 @@ Model B (mid; W = zone width, S = spread), only in the bottom 40% of the zone:
   - 3 consecutive quotes up (each above the previous), total >= max(0.04×W, S);
   - entry: Ask still in the bottom 40%.
 
-Whichever of the old system, A or B confirms first sends 🟢 HYR TANI — ONCE per zone
+Whichever of the old system, A, B, C, D, E or F confirms first sends 🟢 HYR TANI — ONCE per zone
 (zf_zone_emissions is the durable first-wins gate shared with the old system; the dispatcher
 claims it before transport, so no confirmer can ever double-send).
 An SL touch before the entry only warns (⚠️, once). All numbers live in zf_v6/lir.py.
+
+Models C-F share one set of conventions (flipped BUY-terms space, S = raw spread):
+  - S_ref = the median spread of the last 20 ticks (they wait for fewer); a quote is a CHANGE
+    of p = sgn×Bid; 10 s without a quote drops every C-F machine back to IDLE (warned flags and
+    the spread history survive); W < 5×S_ref never confirms; S > 2×S_ref never confirms;
+  - C: sweep below the zone's near edge (0.15-1.5×ATR deep), reclaim above lo+max(0.10×ATR,S_ref)
+    within 45 s, held 4 s / 5 quotes → armed; entry only in the bottom half of the zone;
+  - D: leg H1-E ≥ max(0.5×ATR, 4×S_ref), pullback retrace 0.30-0.70 with L2-E ≥ 0.25×ATR lasting
+    ≥ 3 s, turn above L2+max(0.15×ATR, 1.5×S_ref), break above H1+max(0.05×ATR, 0.5×S_ref)
+    held 2 s / 3 quotes → armed; the whole pattern expires 600 s after t_E;
+  - E: a base on [E-tol, E+h] with h=max(0.35×ATR, 2.5×S_ref), tol=max(0.05×ATR, 0.5×S_ref)
+    lasting ≥ 45 s with ≥ 40 quotes at ≥ 1.2× the 20-candle median rate and ≥ 3 visits to the
+    bottom half, then a breakout above E+h+max(0.05×ATR, 0.5×S_ref) held 2 s / 3 quotes;
+  - F: a closed M1 rejection candle (range ≥ 0.8×ATR_prev over the 15 candles before it, its low
+    reaches the zone and it closes above the zone bottom, lower wick ≥ half the range, close in
+    the top 35%, lowest low of the last 5 candles), then a tick break of its high
+    +max(0.05×ATR_prev, 0.5×S_ref) held 1 s / 2 quotes within 90 s of the close;
+  - an armed signal disarms below its floor or after its TTL; confirmation needs the price inside
+    the model's entry region of the zone (otherwise one ↩️ per arming).
 """
 from __future__ import annotations
 
@@ -53,6 +72,13 @@ SOURCE_MODEL_B = "MODEL_B"
 
 MODEL_A_LABEL = "A"
 MODEL_B_LABEL = "B"
+MODEL_C_LABEL = "C"
+MODEL_D_LABEL = "D"
+MODEL_E_LABEL = "E"
+MODEL_F_LABEL = "F"
+MODEL_LABELS = (MODEL_A_LABEL, MODEL_B_LABEL, MODEL_C_LABEL, MODEL_D_LABEL,
+                MODEL_E_LABEL, MODEL_F_LABEL)
+MODEL_CF_LABELS = (MODEL_C_LABEL, MODEL_D_LABEL, MODEL_E_LABEL, MODEL_F_LABEL)
 MODEL_B_TEXT = "B — ritest + 3 kuota lart"
 
 # The old system stops evaluating these two states, but A and B keep following the zone and
@@ -78,12 +104,12 @@ def is_ab_warning(item: dict) -> bool:
 
 
 def ab_model_of(item: dict) -> str:
-    """'A' or 'B' from the ABX dedup key "<zone_key>:AB:<model>[:aN]"."""
+    """'A' … 'F' from the ABX dedup key "<zone_key>:AB:<model>[:aN]"."""
     tail = str(item.get("dedup_key", "")).split(":AB:", 1)
     if len(tail) != 2:
         return "A"
     model = tail[1].split(":", 1)[0]
-    return model if model in (MODEL_A_LABEL, MODEL_B_LABEL) else "A"
+    return model if model in MODEL_LABELS else "A"
 
 
 def _d(value) -> Decimal:
@@ -137,12 +163,22 @@ class ZoneTracker:
         self.old_alerted = bool(state.get("alerted_dedup_key"))
         self.a = self._default_a()
         self.b = self._default_b()
+        self.c = self._default_c()
+        self.d = self._default_d()
+        self.e = self._default_e()
+        self.f_m = self._default_f_m()
         if saved:
+            defaults = {"A": self._default_a(), "B": self._default_b(), "C": self._default_c(),
+                        "D": self._default_d(), "E": self._default_e(), "F": self._default_f_m()}
+            attrs = {"A": "a", "B": "b", "C": "c", "D": "d", "E": "e", "F": "f_m"}
             for model, saved_state in saved.items():
-                if model == "A" and isinstance(saved_state, dict):
-                    self.a = {**self._default_a(), **saved_state}
-                elif model == "B" and isinstance(saved_state, dict):
-                    self.b = {**self._default_b(), **saved_state}
+                if model in defaults and isinstance(saved_state, dict):
+                    setattr(self, attrs[model], {**defaults[model], **saved_state})
+
+    def state_of(self, model: str) -> dict:
+        """The persisted state dict of one model label ('A' … 'F')."""
+        return {"A": self.a, "B": self.b, "C": self.c, "D": self.d,
+                "E": self.e, "F": self.f_m}[model]
 
     # -- persisted state shapes (flipped BUY-terms space; Decimals as strings) -------------
     @staticmethod
@@ -158,6 +194,36 @@ class ZoneTracker:
         return {"E": None, "t_E": None, "under": False, "armed_return": False,
                 "returned_ms": None, "retest_ms": None, "hold_quotes": 0,
                 "run": [], "hold_ok_seen": False, "up_ok_seen": False, "warned_return_E": None}
+
+    # -- models C-F (flipped BUY-terms space; Decimals as strings) ---------------------------
+    # "phase" is the machine state; warned=True means the ↩️ return warning was already sent
+    # for the current arming; arm_* freeze the armed signal (floor, TTL, arming time).
+    @staticmethod
+    def _default_c() -> dict:
+        return {"phase": "IDLE", "t_break": None, "E": None, "t_E": None, "t_reclaim": None,
+                "q_n": 0, "up_n": 0, "hold_since_ms": None, "opt": "", "warned": False,
+                "armed_ts_ms": None, "arm_floor": None, "arm_ttl_s": None, "atr": None}
+
+    @staticmethod
+    def _default_d() -> dict:
+        return {"phase": "IDLE", "E": None, "t_E": None, "H1": None, "t_H1": None,
+                "L2": None, "t_L2": None, "q_leg": 0, "q_at_H1": 0, "q_pb": 0, "q_pb_at_L2": 0,
+                "hold_since_ms": None, "hold_n": 0, "opt": "", "warned": False,
+                "armed_ts_ms": None, "arm_floor": None, "arm_ttl_s": None, "arm_brk": None,
+                "atr": None}
+
+    @staticmethod
+    def _default_e() -> dict:
+        return {"phase": "IDLE", "E": None, "t_E": None, "q_n": 0, "visits": 0,
+                "seen_upper": False, "dirs": [], "t_qual": None, "spread_at_qual": None,
+                "hold_since_ms": None, "hold_n": 0, "opt": "", "warned": False,
+                "armed_ts_ms": None, "arm_floor": None, "arm_ttl_s": None, "atr": None}
+
+    @staticmethod
+    def _default_f_m() -> dict:
+        return {"phase": "IDLE", "last_eval_candle_ts": None, "opt": "", "warned": False,
+                "armed_ts_ms": None, "arm_floor": None, "arm_ttl_s": None, "arm_brk": None,
+                "deadline_ms": None, "hold_since_ms": None, "hold_n": 0}
 
     def refresh(self, row: dict) -> None:
         """Status change (e.g. into NEEDS_REANALYSIS) — the zone stays, metadata updates."""
@@ -194,6 +260,10 @@ class ZoneModelRunner:
         self.zones: dict[str, ZoneTracker] = {}
         self._loaded_zone_keys: set[str] = set()
         self._last_sync_ms: int | None = None
+        # Models C-F bookkeeping, per zone key (runner memory — rebuilt after a restart):
+        self._sref: dict[str, list[tuple[int, str]]] = {}     # last N tick spreads (S_ref)
+        self._cf_env: dict[str, dict] = {}                    # envelope: last p, ts, spreads
+        self._cf_quotes: dict[str, dict] = {}                 # quote changes per closed M1 candle
 
     # -- persistence -----------------------------------------------------------------------
     def attach(self, row: dict) -> ZoneTracker:
@@ -270,6 +340,9 @@ class ZoneModelRunner:
         for zk in list(self.zones):
             if zk not in seen:
                 del self.zones[zk]
+                self._sref.pop(zk, None)
+                self._cf_env.pop(zk, None)
+                self._cf_quotes.pop(zk, None)
 
     # -- indicators ------------------------------------------------------------------------
     def _atr14(self, bars_m1: list[Bar], now_ms: int) -> Decimal | None:
@@ -306,6 +379,10 @@ class ZoneModelRunner:
                 out.append(item)
                 continue
             item = self._step_b(tr, tick, atr, now_ms)
+            if item is not None:
+                out.append(item)
+                continue
+            item = self._step_cf(tr, tick, atr, bars_m1, now_ms)
             if item is not None:
                 out.append(item)
         return out
@@ -580,6 +657,653 @@ class ZoneModelRunner:
                                    self._return_text(tr, MODEL_B_LABEL, tick), now_ms)
         return None
 
+    # -- MODELS C-F: shared conventions ------------------------------------------------------
+    def _step_cf(self, tr: ZoneTracker, tick: Tick, atr: Decimal, bars_m1: list[Bar],
+                 now_ms: int) -> dict | None:
+        """One envelope per zone for all four machines: p = sgn×Bid moves only on quote
+        changes; the gap, S_ref, spread and width gates are shared exactly as specified."""
+        st = self._cf_env.setdefault(
+            tr.zone_key, {"p": None, "ts_ms": None, "spreads": [], "s_ref": None})
+        f = tr.f()
+        p = f * tick.bid
+        ts = int(tick.timestamp_ms or now_ms)
+        s_ref = self._sref_tick(tr, ts, tick.spread)
+        if s_ref is None:
+            return None  # fewer than 20 spreads seen: C-F wait (fail-closed)
+        bars_cf = sorted(bars_m1, key=lambda b: b.open_ms)  # C-F need a deterministic order
+        if not self._atr_ready(bars_cf):
+            return None  # fewer than 15 contiguous closed M1 candles: C-F wait
+        gap = st["p"] is not None and ts - int(st["ts_ms"]) > lir.max_gap_s() * 1000
+        prev_p = Decimal(str(st["p"])) if st["p"] is not None else None
+        changed = p != prev_p
+        if changed:
+            st["p"], st["ts_ms"] = _dec_str(p), ts
+            st["spreads"] = (st["spreads"] + [_dec_str(tick.spread)])[-20:]
+            if len(st["spreads"]) >= 2:
+                vals = sorted(Decimal(x) for x in st["spreads"])
+                n = len(vals)
+                st["s_ref"] = _dec_str(vals[n // 2] if n % 2
+                                       else (vals[n // 2 - 1] + vals[n // 2]) / 2)
+            self._count_quotes(tr, ts)
+        if gap:
+            # a hole in the feed: every C-F machine drops to IDLE; warned flags and the
+            # spread history survive (nothing is deleted)
+            for model in MODEL_CF_LABELS:
+                mst = tr.state_of(model)
+                if str(mst.get("phase")) != "IDLE":
+                    mst["phase"] = "IDLE"
+            self._persist_states(tr, now_ms)
+        top, bottom = tr.top_bottom()
+        env = {"p": p, "prev_p": prev_p, "changed": changed, "ts": ts, "now_ms": now_ms,
+               "tick": tick, "s_ref": s_ref, "spread": tick.spread,
+               "spread_ok": tick.spread <= lir.spread_spike_mult() * s_ref,
+               "top": top, "bottom": bottom, "width": tr.width(), "atr": atr, "bars_m1": bars_cf}
+        for step, model in ((self._step_c, MODEL_C_LABEL), (self._step_d, MODEL_D_LABEL),
+                            (self._step_e, MODEL_E_LABEL), (self._step_f, MODEL_F_LABEL)):
+            item = step(tr, tr.state_of(model), env)
+            if item is not None:
+                return item
+        return None
+
+    @staticmethod
+    def _atr_ready(bars_m1: list[Bar]) -> bool:
+        """The C-F ATR needs at least 15 contiguous closed M1 candles (fail-closed)."""
+        if len(bars_m1) < lir.atr_min_candles():
+            return False
+        window = bars_m1[-lir.atr_min_candles():]
+        return all(cur.open_ms - prev.open_ms == MIN_MS for prev, cur in zip(window, window[1:]))
+
+    def _sref_tick(self, tr: ZoneTracker, ts: int, spread: Decimal) -> Decimal | None:
+        """S_ref = the median spread of the last 20 ticks (any ticks, not only changes)."""
+        hist = self._sref.setdefault(tr.zone_key, [])
+        hist.append((ts, _dec_str(spread)))
+        del hist[:-lir.sref_ticks()]
+        if len(hist) < lir.sref_ticks():
+            return None
+        vals = sorted(Decimal(s) for _, s in hist)
+        n = len(vals)
+        return vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2
+
+    def _count_quotes(self, tr: ZoneTracker, ts: int) -> None:
+        """Quote changes per M1 candle: model E's activity rate and model F's optional (a)."""
+        candle = (ts // MIN_MS) * MIN_MS
+        ring = self._cf_quotes.setdefault(tr.zone_key, {"open": None, "count": 0, "hist": []})
+        if ring["open"] != candle:
+            if ring["open"] is not None:
+                ring["hist"] = (ring["hist"] + [[int(ring["open"]), int(ring["count"])]])[-25:]
+            ring["open"], ring["count"] = candle, 0
+        ring["count"] += 1
+
+    def _candle_quote_count(self, tr: ZoneTracker, open_ms: int) -> int | None:
+        ring = self._cf_quotes.get(tr.zone_key)
+        if ring is None:
+            return None
+        if ring["open"] == open_ms:
+            return int(ring["count"])
+        for o, c in reversed(ring["hist"]):
+            if o == open_ms:
+                return int(c)
+        return None
+
+    def _median_quotes_before(self, tr: ZoneTracker, open_ms: int) -> Decimal | None:
+        """Median of the last 20 closed candles' quote counts before `open_ms`."""
+        ring = self._cf_quotes.get(tr.zone_key)
+        if ring is None:
+            return None
+        rows = [c for o, c in ring["hist"] if o < open_ms][-20:]
+        if len(rows) < 20:
+            return None
+        vals = sorted(Decimal(c) for c in rows)
+        return (vals[9] + vals[10]) / 2
+
+    def _median_quotes_current(self, tr: ZoneTracker) -> Decimal | None:
+        ring = self._cf_quotes.get(tr.zone_key)
+        if ring is None or len(ring["hist"]) < 20:
+            return None
+        vals = sorted(Decimal(c) for _, c in ring["hist"][-20:])
+        return (vals[9] + vals[10]) / 2
+
+    def _env_spread_median(self, tr: ZoneTracker) -> Decimal | None:
+        st = self._cf_env.get(tr.zone_key)
+        if not st or len(st.get("spreads") or []) < 20:
+            return None
+        vals = sorted(Decimal(x) for x in st["spreads"])
+        return (vals[9] + vals[10]) / 2
+
+    @staticmethod
+    def _cf_gate_ok(st: dict, env: dict) -> bool:
+        """An armed signal survives while p stays at/above its floor inside its TTL."""
+        return env["p"] >= Decimal(str(st["arm_floor"])) and \
+            env["ts"] - int(st["armed_ts_ms"]) <= int(st["arm_ttl_s"]) * 1000
+
+    def _cf_arm(self, tr: ZoneTracker, model: str, st: dict, env: dict, floor: Decimal,
+                ttl_s: int) -> None:
+        st["phase"] = "ARMED"
+        st["armed_ts_ms"] = env["ts"]
+        st["arm_floor"] = _dec_str(floor)
+        st["arm_ttl_s"] = ttl_s
+        st["hold_since_ms"] = None
+        st["hold_n"] = 0
+        st["warned"] = False  # a fresh signal may warn ↩️ once again
+
+    def _cf_confirm(self, tr: ZoneTracker, model: str, st: dict, env: dict,
+                    region_high: Decimal) -> dict | None:
+        """The shared confirmation gate: expired/under the floor disarms; otherwise spread,
+        width and the model's entry region decide between 🟢 and one ↩️ warning."""
+        if not self._cf_gate_ok(st, env):
+            st["phase"] = "IDLE"
+            self._persist(tr, model, st, env["now_ms"])
+            return None
+        if not env["spread_ok"] or env["width"] < lir.zone_spread_mult() * env["s_ref"]:
+            return None
+        if env["bottom"] <= env["p"] <= region_high:
+            return self._emit_cf(tr, model, st, env)
+        if env["p"] > region_high and not st.get("warned"):
+            st["warned"] = True
+            self._persist(tr, model, st, env["now_ms"])
+            return self._warn_item(tr, f"RETURN-{self._price_id(env['p'], tr)}{model}",
+                                   self._return_text(tr, model, env["tick"]), env["now_ms"])
+        return None
+
+    def _emit_cf(self, tr: ZoneTracker, model: str, st: dict, env: dict) -> dict | None:
+        item = self._emit(tr, model, self._cf_label(model, st), env["tick"], env["now_ms"])
+        if item is not None:
+            for m in MODEL_CF_LABELS:  # the zone is done: every C-F machine stops
+                tr.state_of(m)["phase"] = "DONE"
+            self._persist_states(tr, env["now_ms"])
+        return item
+
+    @staticmethod
+    def _cf_label(model: str, st: dict) -> str:
+        names = {MODEL_C_LABEL: "C — pastrim+rikthim", MODEL_D_LABEL: "D — dysheme më e lartë",
+                 MODEL_E_LABEL: "E — baza e absorbimit", MODEL_F_LABEL: "F — qiri refuzues"}
+        label = names[model]
+        opt = str(st.get("opt") or "")
+        return f"{label} ({opt})" if opt else label
+
+    def _persist_states(self, tr: ZoneTracker, now_ms: int) -> None:
+        for model in MODEL_LABELS:
+            self._persist(tr, model, tr.state_of(model), now_ms)
+
+    # -- MODEL C: pastrim dhe rikthim --------------------------------------------------------
+    def _step_c(self, tr: ZoneTracker, st: dict, env: dict) -> dict | None:
+        atr, p, ts = env["atr"], env["p"], env["ts"]
+        top, bottom = env["top"], env["bottom"]
+        phase = str(st.get("phase"))
+
+        if phase == "ARMED":
+            return self._cf_confirm(tr, MODEL_C_LABEL, st, env,
+                                    bottom + lir.c_entry_frac() * env["width"])
+
+        if phase == "FAILED":
+            a_f = Decimal(str(st["atr"])) if st.get("atr") is not None else atr
+            if p >= bottom + max(lir.c_buf_atr() * a_f, lir.c_buf_s() * env["s_ref"]):
+                st["phase"] = "INSIDE"  # back inside: the pattern may start over
+                st["atr"] = _dec_str(atr)
+                st["t_break"] = st["E"] = st["t_E"] = st["t_reclaim"] = None
+                st["q_n"] = st["up_n"] = 0
+                st["hold_since_ms"] = None
+                self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+            return None
+
+        if phase == "IDLE":
+            if p > top:
+                return None
+            st["phase"] = "INSIDE"
+            st["atr"] = _dec_str(atr)  # the ATR freezes at the anchor
+            st["t_break"] = st["E"] = st["t_E"] = st["t_reclaim"] = None
+            st["q_n"] = st["up_n"] = 0
+            st["hold_since_ms"] = None
+            phase = "INSIDE"
+
+        a_f = Decimal(str(st["atr"])) if st.get("atr") is not None else atr
+        min_depth = max(lir.c_min_depth_atr() * a_f, lir.c_min_depth_s() * env["s_ref"])
+        max_depth = lir.c_max_depth_atr() * a_f
+        buf = max(lir.c_buf_atr() * a_f, lir.c_buf_s() * env["s_ref"])
+
+        # quote counters since t_E (a new sweep low zeroes them together with t_E below)
+        if env["changed"] and st.get("t_E") is not None and ts >= int(st["t_E"]):
+            st["q_n"] = int(st["q_n"]) + 1
+            if env["prev_p"] is not None and p > env["prev_p"]:
+                st["up_n"] = int(st["up_n"]) + 1
+
+        if str(st["phase"]) == "INSIDE":
+            if p < bottom:  # the first break: the sweep begins (the 45 s window opens)
+                st["phase"], st["t_break"] = "SWEEP", ts
+                st["E"], st["t_E"], st["t_reclaim"] = _dec_str(p), None, None
+                st["q_n"] = st["up_n"] = 0
+                st["hold_since_ms"] = None
+                self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+            return None
+
+        if str(st["phase"]) in ("SWEEP", "HOLD"):
+            e_val = Decimal(str(st["E"])) if st.get("E") is not None else p
+            if p < e_val:  # a new low: E and t_E move down, the counters and hold restart
+                st["E"] = _dec_str(p)
+                st["hold_since_ms"] = None
+                if bottom - p > max_depth:
+                    st["phase"] = "FAILED"  # deeper than 1.5×ATR: the zone is broken
+                    self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+                    return None
+                if bottom - p >= min_depth:
+                    st["t_E"] = ts
+                    st["q_n"] = st["up_n"] = 0
+                self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+            elif st.get("t_E") is None and bottom - e_val >= min_depth:
+                st["t_E"] = ts  # the sweep just became deep enough: counters restart
+                st["q_n"] = st["up_n"] = 0
+                self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+            if p >= bottom + buf and st.get("t_E") is not None and \
+                    bottom - Decimal(str(st["E"])) >= min_depth:
+                if str(st["phase"]) == "SWEEP":  # the reclaim
+                    st["phase"], st["t_reclaim"] = "HOLD", ts
+                    st["hold_since_ms"] = ts
+                    self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+            elif str(st["phase"]) == "SWEEP" and \
+                    ts - int(st.get("t_break") or ts) > lir.c_max_out_s() * 1000:
+                st["phase"] = "FAILED"  # no reclaim within 45 s of the first break
+                self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+                return None
+
+        if str(st["phase"]) == "HOLD":
+            if p < bottom:  # back below the edge: the sweep continues (t_break survives)
+                st["phase"] = "SWEEP"
+                self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+                return None
+            if p < bottom + buf:  # reclaimed but under the buffer: the held time restarts
+                if st.get("hold_since_ms") is not None:
+                    st["hold_since_ms"] = None
+                    self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+                return None
+            if st.get("hold_since_ms") is None:
+                st["hold_since_ms"] = ts
+                self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+            if ts - int(st["hold_since_ms"]) >= lir.c_hold_s() * 1000 and \
+                    int(st.get("q_n") or 0) >= lir.c_hold_q():
+                self._c_opt(st)
+                self._cf_arm(tr, MODEL_C_LABEL, st, env, bottom, lir.c_arm_ttl_s())
+                self._persist(tr, MODEL_C_LABEL, st, env["now_ms"])
+                return self._cf_confirm(tr, MODEL_C_LABEL, st, env,
+                                        bottom + lir.c_entry_frac() * env["width"])
+        return None
+
+    def _c_opt(self, st: dict) -> None:
+        """Optional quality flag (1 of 2), recorded for the label only — never gating."""
+        t_e, t_break = int(st.get("t_E") or 0), int(st.get("t_break") or 0)
+        t_reclaim = int(st.get("t_reclaim") or 0)
+        q_n, up_n = int(st.get("q_n") or 0), int(st.get("up_n") or 0)
+        a_ok = (t_reclaim > t_e > t_break and
+                Decimal(t_reclaim - t_e) <= lir.c_opt_speed_mult() * Decimal(t_e - t_break))
+        b_ok = (q_n >= lir.c_opt_min_quotes() and q_n > 0 and
+                Decimal(up_n) / Decimal(q_n) >= lir.c_opt_up_ratio())
+        st["opt"] = "a" if a_ok else ("b" if b_ok else "")
+
+    # -- MODEL D: dysheme më e lartë ---------------------------------------------------------
+    def _step_d(self, tr: ZoneTracker, st: dict, env: dict) -> dict | None:
+        atr, p, ts = env["atr"], env["p"], env["ts"]
+        top, bottom = env["top"], env["bottom"]
+        phase = str(st.get("phase"))
+
+        if phase == "ARMED":
+            if not self._cf_gate_ok(st, env):
+                st["phase"] = "IDLE"
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+                return None
+            if p >= Decimal(str(st["arm_brk"])):  # the leg-high break, held 2 s / 3 quotes
+                if st.get("hold_since_ms") is None:
+                    st["hold_since_ms"], st["hold_n"] = ts, 1
+                else:
+                    st["hold_n"] = int(st["hold_n"]) + 1
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+                if ts - int(st["hold_since_ms"]) >= lir.d_hold_s() * 1000 and \
+                        int(st["hold_n"]) >= lir.d_hold_q():
+                    self._d_opt(st)
+                    return self._cf_confirm(tr, MODEL_D_LABEL, st, env,
+                                            bottom + lir.d_entry_frac() * env["width"])
+                return None
+            if st.get("hold_since_ms") is not None:
+                st["hold_since_ms"], st["hold_n"] = None, 0  # the hold must be sustained
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            return None
+
+        if phase == "IDLE":
+            if p > top:
+                return None
+            self._d_new_leg(st, p, ts, atr)
+            self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            phase = "LEG"
+
+        a_f = Decimal(str(st["atr"])) if st.get("atr") is not None else atr
+        leg_min = max(lir.d_leg_atr() * a_f, lir.d_leg_s() * env["s_ref"])
+        hl_min = lir.d_hl_atr() * a_f
+        turn_thr = max(lir.d_turn_atr() * a_f, lir.d_turn_s() * env["s_ref"])
+        brk_buf = max(lir.d_brk_atr() * a_f, lir.d_brk_s() * env["s_ref"])
+
+        if ts - int(st.get("t_E") or ts) > lir.d_ttl_s() * 1000:
+            st["phase"] = "IDLE"  # the whole pattern expires 600 s after t_E
+            self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            return None
+
+        if env["changed"]:  # the leg / pullback quote counters
+            st["q_leg"] = int(st["q_leg"]) + 1
+            if str(st["phase"]) in ("PULLBACK", "TURN"):
+                st["q_pb"] = int(st["q_pb"]) + 1
+
+        if str(st["phase"]) == "LEG":
+            if p < Decimal(str(st["E"])):  # a new low: the leg restarts from it
+                self._d_new_leg(st, p, ts, atr)
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            if st.get("H1") is None or p > Decimal(str(st["H1"])):
+                st["H1"], st["t_H1"] = _dec_str(p), ts
+                st["q_at_H1"] = int(st["q_leg"])
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            if Decimal(str(st["H1"])) - Decimal(str(st["E"])) >= leg_min:
+                st["phase"] = "PULLBACK"
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            return None
+
+        if str(st["phase"]) == "PULLBACK":
+            if p > Decimal(str(st["H1"])):  # a new high: the leg grows, the pullback resets
+                st["H1"], st["t_H1"] = _dec_str(p), ts
+                st["q_at_H1"] = int(st["q_leg"])
+                st["L2"], st["t_L2"] = None, None
+                st["q_pb"] = st["q_pb_at_L2"] = 0
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+                return None
+            if st.get("L2") is None or p < Decimal(str(st["L2"])):
+                st["L2"], st["t_L2"] = _dec_str(p), ts
+                st["q_pb_at_L2"] = int(st["q_pb"])
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            if self._d_pullback_ok(st, hl_min):
+                st["phase"] = "TURN"
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            return None
+
+        if str(st["phase"]) == "TURN":
+            if p > Decimal(str(st["H1"])):  # the leg still grows
+                st["H1"], st["t_H1"] = _dec_str(p), ts
+                st["q_at_H1"] = int(st["q_leg"])
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            elif p < Decimal(str(st["E"])):  # below E: the leg restarts from this new low
+                self._d_new_leg(st, p, ts, atr)
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+                return None
+            elif p < Decimal(str(st["L2"])):  # a lower low above E: L2 moves, re-check
+                st["L2"], st["t_L2"] = _dec_str(p), ts
+                st["q_pb_at_L2"] = int(st["q_pb"])
+                if self._d_retrace(st) > lir.d_retrace_max():
+                    st["phase"], st["H1"], st["t_H1"] = "LEG", _dec_str(p), ts
+                    st["L2"], st["t_L2"] = None, None
+                    st["q_pb"] = st["q_pb_at_L2"] = 0
+                self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+            if str(st["phase"]) == "TURN" and st.get("L2") is not None:
+                l2 = Decimal(str(st["L2"]))
+                if p >= l2 + turn_thr and self._d_pullback_ok(st, hl_min):
+                    self._cf_arm(tr, MODEL_D_LABEL, st, env, l2, lir.d_arm_ttl_s())
+                    st["arm_brk"] = _dec_str(Decimal(str(st["H1"])) + brk_buf)
+                    self._persist(tr, MODEL_D_LABEL, st, env["now_ms"])
+        return None
+
+    def _d_new_leg(self, st: dict, p: Decimal, ts: int, atr: Decimal) -> None:
+        st["phase"] = "LEG"
+        st["atr"] = _dec_str(atr)  # the ATR freezes at the anchor (every new E re-freezes)
+        st["E"], st["t_E"] = _dec_str(p), ts
+        st["H1"], st["t_H1"] = None, None
+        st["L2"], st["t_L2"] = None, None
+        st["q_leg"] = st["q_at_H1"] = st["q_pb"] = st["q_pb_at_L2"] = 0
+
+    def _d_retrace(self, st: dict) -> Decimal:
+        h1, e_val, l2 = (Decimal(str(st["H1"])), Decimal(str(st["E"])), Decimal(str(st["L2"])))
+        leg = h1 - e_val
+        return (h1 - l2) / leg if leg > 0 else Decimal("2")
+
+    def _d_pullback_ok(self, st: dict, hl_min: Decimal) -> bool:
+        if st.get("L2") is None or st.get("t_L2") is None:
+            return False
+        retrace = self._d_retrace(st)
+        if not (lir.d_retrace_min() <= retrace <= lir.d_retrace_max()):
+            return False
+        if Decimal(str(st["L2"])) - Decimal(str(st["E"])) < hl_min:
+            return False
+        return int(st["t_L2"]) - int(st["t_H1"]) >= lir.d_pb_min_s() * 1000
+
+    def _d_opt(self, st: dict) -> None:
+        """Optional quality flag (1 of 2): the pullback slower than the leg (speed or quotes)."""
+        h1 = Decimal(str(st["H1"]))
+        e_val = Decimal(str(st["E"]))
+        l2 = Decimal(str(st["L2"]))
+        t_e, t_h1, t_l2 = int(st["t_E"]), int(st["t_H1"]), int(st["t_L2"])
+        a_ok = b_ok = False
+        if t_h1 > t_e and t_l2 > t_h1:
+            a_ok = (h1 - l2) / Decimal(t_l2 - t_h1) < (h1 - e_val) / Decimal(t_h1 - t_e)
+            b_ok = (Decimal(int(st["q_pb_at_L2"])) / Decimal(t_l2 - t_h1)
+                    < Decimal(int(st["q_at_H1"])) / Decimal(t_h1 - t_e))
+        st["opt"] = "a" if a_ok else ("b" if b_ok else "")
+
+    # -- MODEL E: baza e absorbimit ----------------------------------------------------------
+    def _step_e(self, tr: ZoneTracker, st: dict, env: dict) -> dict | None:
+        atr, p, ts = env["atr"], env["p"], env["ts"]
+        top, bottom = env["top"], env["bottom"]
+        phase = str(st.get("phase"))
+
+        if phase == "ARMED":
+            return self._cf_confirm(tr, MODEL_E_LABEL, st, env,
+                                    bottom + lir.e_entry_frac() * env["width"])
+
+        if phase == "IDLE":
+            if p > top:
+                return None
+            self._e_new_base(st, p, ts, atr)
+            self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+            return None  # the anchor tick itself is not a counted band quote
+
+        a_f = Decimal(str(st["atr"])) if st.get("atr") is not None else atr
+        h = max(lir.e_h_atr() * a_f, lir.e_h_s() * env["s_ref"])
+        tol = max(lir.e_tol_atr() * a_f, lir.e_tol_s() * env["s_ref"])
+        e_val = Decimal(str(st["E"]))
+        band_lo, band_hi = e_val - tol, e_val + h
+        mid = e_val + (h - tol) / 2
+
+        if str(st["phase"]) == "WAIT_RETURN":
+            if p < band_lo:  # it did not come back: the base restarts lower
+                self._e_new_base(st, p, ts, atr)
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+                return None
+            if p <= band_hi:  # back inside the band: the counters restart
+                st["phase"] = "BASE"
+                st["q_n"] = st["visits"] = 0
+                st["seen_upper"] = False
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+            return None
+
+        if str(st["phase"]) == "BASE":
+            if p < band_lo:  # below the base: it restarts lower
+                self._e_new_base(st, p, ts, atr)
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+                return None
+            if p > band_hi:  # left the band upward: wait for the return
+                st["phase"] = "WAIT_RETURN"
+                st["hold_since_ms"], st["hold_n"] = None, 0
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+                return None
+            if ts - int(st["t_E"]) > lir.e_base_max_s() * 1000:
+                self._e_new_base(st, min(e_val, p), ts, atr)  # too old: E = min(E, p)
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+                return None
+            if env["changed"]:
+                st["q_n"] = int(st["q_n"]) + 1
+                if env["prev_p"] is not None:
+                    st["dirs"] = (st["dirs"] + ["u" if p > env["prev_p"] else "d"])[-lir.e_dirs_n():]
+                if not st["seen_upper"] and p >= mid:
+                    st["seen_upper"] = True
+                elif st["seen_upper"] and p < mid:  # a full visit: upper half -> lower half
+                    st["seen_upper"] = False
+                    st["visits"] = int(st["visits"]) + 1
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+            if self._e_qualified(tr, st, ts):
+                st["phase"] = "QUALIFIED"
+                st["t_qual"] = ts
+                st["spread_at_qual"] = _dec_str(self._env_spread_median(tr))
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+            return None
+
+        if str(st["phase"]) == "QUALIFIED":
+            brk = e_val + h + max(lir.e_brk_atr() * a_f, lir.e_brk_s() * env["s_ref"])
+            if p >= brk:  # the breakout, held 2 s / 3 quote changes, arms the model
+                if st.get("hold_since_ms") is None:
+                    st["hold_since_ms"], st["hold_n"] = ts, 1
+                else:
+                    st["hold_n"] = int(st["hold_n"]) + 1
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+                if ts - int(st["hold_since_ms"]) >= lir.e_hold_s() * 1000 and \
+                        int(st["hold_n"]) >= lir.e_hold_q():
+                    self._e_opt(tr, st)
+                    self._cf_arm(tr, MODEL_E_LABEL, st, env, e_val - tol, lir.e_arm_ttl_s())
+                    self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+                    return self._cf_confirm(tr, MODEL_E_LABEL, st, env,
+                                            bottom + lir.e_entry_frac() * env["width"])
+                return None
+            if st.get("hold_since_ms") is not None:
+                st["hold_since_ms"], st["hold_n"] = None, 0  # the hold must be sustained
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+            if p < band_lo:  # it fell out of the base: a new base starts lower
+                self._e_new_base(st, p, ts, atr)
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+                return None
+            if p > band_hi:  # left the band without a breakout: wait for the return
+                st["phase"] = "WAIT_RETURN"
+                st["hold_since_ms"], st["hold_n"] = None, 0
+                self._persist(tr, MODEL_E_LABEL, st, env["now_ms"])
+        return None
+
+    def _e_new_base(self, st: dict, e_val: Decimal, ts: int, atr: Decimal) -> None:
+        st["phase"] = "BASE"
+        st["atr"] = _dec_str(atr)  # the ATR freezes at the anchor (every new base re-freezes)
+        st["E"], st["t_E"] = _dec_str(e_val), ts
+        st["q_n"] = st["visits"] = 0
+        st["seen_upper"] = False
+        st["hold_since_ms"] = None
+        st["hold_n"] = 0
+        st["dirs"] = []
+
+    def _e_qualified(self, tr: ZoneTracker, st: dict, ts: int) -> bool:
+        if ts - int(st["t_E"]) < lir.e_base_min_s() * 1000:
+            return False
+        if int(st["q_n"]) < lir.e_min_quotes():
+            return False
+        if int(st["visits"]) < lir.e_visits():
+            return False
+        median = self._median_quotes_current(tr)
+        if median is None:
+            return False
+        elapsed = max(1, (ts - int(st["t_E"])) // 1000)
+        rate = Decimal(int(st["q_n"])) / Decimal(elapsed)
+        return rate >= lir.e_activity_mult() * median / Decimal(60)
+
+    def _e_opt(self, tr: ZoneTracker, st: dict) -> None:
+        """Optional quality flag (1 of 2): last 20 quote directions mostly up, or the spread
+        at the breakout no wider than the spread frozen at qualification."""
+        dirs = list(st.get("dirs") or [])[-lir.e_dirs_n():]
+        a_ok = len(dirs) == lir.e_dirs_n() and \
+            Decimal(dirs.count("u")) / Decimal(len(dirs)) >= lir.e_up_ratio()
+        b_ok = False
+        frozen = st.get("spread_at_qual")
+        if frozen is not None:
+            cur = self._env_spread_median(tr)
+            b_ok = cur is not None and cur <= Decimal(str(frozen))
+        st["opt"] = "a" if a_ok else ("b" if b_ok else "")
+
+    # -- MODEL F: qiri refuzues --------------------------------------------------------------
+    def _step_f(self, tr: ZoneTracker, st: dict, env: dict) -> dict | None:
+        p, ts = env["p"], env["ts"]
+        top = env["top"]
+        phase = str(st.get("phase"))
+
+        if phase == "ARMED":
+            if not self._cf_gate_ok(st, env) or ts > int(st["deadline_ms"]):
+                st["phase"] = "IDLE"  # under the floor, too old, or past the 90 s deadline
+                self._persist(tr, MODEL_F_LABEL, st, env["now_ms"])
+                return None
+            if p >= Decimal(str(st["arm_brk"])):  # the candle-high break, held 1 s / 2 quotes
+                if st.get("hold_since_ms") is None:
+                    st["hold_since_ms"], st["hold_n"] = ts, 1
+                else:
+                    st["hold_n"] = int(st["hold_n"]) + 1
+                self._persist(tr, MODEL_F_LABEL, st, env["now_ms"])
+                if ts - int(st["hold_since_ms"]) >= lir.f_hold_s() * 1000 and \
+                        int(st["hold_n"]) >= lir.f_hold_q():
+                    return self._cf_confirm(tr, MODEL_F_LABEL, st, env, top)
+                return None
+            if st.get("hold_since_ms") is not None:
+                st["hold_since_ms"], st["hold_n"] = None, 0  # the hold must be sustained
+                self._persist(tr, MODEL_F_LABEL, st, env["now_ms"])
+            return None
+
+        # a rejection candle is judged once, when it closes (last_eval_candle_ts)
+        bars = env["bars_m1"]
+        if st.get("last_eval_candle_ts") is None:
+            if bars:
+                st["last_eval_candle_ts"] = int(bars[-1].open_ms)  # no retro-evaluation
+                self._persist(tr, MODEL_F_LABEL, st, env["now_ms"])
+            return None
+        for candle in [b for b in bars if b.open_ms > int(st["last_eval_candle_ts"])]:
+            st["last_eval_candle_ts"] = int(candle.open_ms)
+            self._eval_f_candle(tr, st, candle, bars, env, top)
+        return None
+
+    def _eval_f_candle(self, tr: ZoneTracker, st: dict, candle: Bar, bars: list[Bar],
+                       env: dict, top: Decimal) -> None:
+        """The closed-candle test: range, zone reach, wick, close position, lowest low."""
+        idx = bars.index(candle)
+        if idx < lir.atr_min_candles() or candle.open_ms < tr.created_ms:
+            return  # 15 candles before C + C itself, and C must postdate the zone
+        window = bars[idx - lir.atr_min_candles():idx + 1]
+        for prev, cur in zip(window, window[1:]):
+            if cur.open_ms - prev.open_ms != MIN_MS:
+                return  # the 16 candles must be contiguous (fail-closed)
+        atr_prev = sum((b.high - b.low for b in window[:-1]),
+                       Decimal("0")) / Decimal(lir.atr_min_candles())
+        if atr_prev <= 0:
+            return
+        f = tr.f()
+        o, c = f * candle.open, f * candle.close
+        h, l = _bar_high_flipped(candle, f), _bar_low_flipped(candle, f)
+        rng = h - l
+        if rng <= 0 or rng < lir.f_range_atr() * atr_prev:
+            return
+        if not (l <= top and c >= env["bottom"]):
+            return
+        wick = min(o, c) - l
+        if wick < lir.f_wick_share() * rng or (c - l) / rng < lir.f_close_pos():
+            return
+        lows = [_bar_low_flipped(b, f)
+                for b in bars[idx + 1 - lir.f_low_lookback():idx + 1]]
+        if len(lows) < lir.f_low_lookback() or l > min(lows):
+            return
+        # optional (1 of 2): (a) the candle traded more quotes than usual, (b) it closed higher
+        opt = ""
+        c_count = self._candle_quote_count(tr, int(candle.open_ms))
+        med = self._median_quotes_before(tr, int(candle.open_ms))
+        if c_count is not None and med is not None and \
+                Decimal(c_count) >= lir.f_quote_mult() * med:
+            opt = "a"
+        if c > f * bars[idx - 1].close:
+            opt = opt or "b"
+        floor = l + wick / 2
+        brk = h + max(lir.f_brk_atr() * atr_prev, lir.f_brk_s() * env["s_ref"])
+        st["phase"] = "ARMED"
+        st["arm_floor"] = _dec_str(floor)
+        st["arm_brk"] = _dec_str(brk)
+        st["armed_ts_ms"] = int(candle.close_ms)
+        st["arm_ttl_s"] = lir.f_arm_ttl_s()
+        st["deadline_ms"] = int(candle.close_ms) + lir.f_ttl_s() * 1000
+        st["hold_since_ms"], st["hold_n"] = None, 0
+        st["opt"] = opt
+        st["warned"] = False
+        if env["p"] >= brk:  # the same tick may already hold the break level
+            st["hold_since_ms"], st["hold_n"] = env["ts"], 1
+        self._persist(tr, MODEL_F_LABEL, st, env["now_ms"])
+
     # -- emission / warnings -----------------------------------------------------------------
     def _live_delivery_enabled(self) -> bool:
         return bool(self.config.mode == "live" and self.config.live_enter_now_enabled)
@@ -635,8 +1359,7 @@ class ZoneModelRunner:
         }
         if self.db.enqueue_outbox(item):
             tr.emitted = True
-            self._persist(tr, "A" if model == MODEL_A_LABEL else "B",
-                          tr.a if model == MODEL_A_LABEL else tr.b, now_ms)
+            self._persist(tr, model, tr.state_of(model), now_ms)
             log.info("lir zone model %s confirmed %s (%s)", model, tr.zone_key, label)
             return item
         return None

@@ -271,6 +271,36 @@ def test_model_a_buy_braking_plus_break_emits_once(tmp_path):
     assert db.conn.execute("SELECT COUNT(*) c FROM zf_outbox").fetchone()["c"] == 1
 
 
+def test_cf_migration_009_widens_ab_state_to_models_a_f_and_preserves_rows(tmp_path):
+    db = _db(tmp_path)
+    assert db.schema_version() == 9
+    db.conn.execute("DROP TABLE zf_ab_state")  # simulate the pre-009 shape (CHECK A,B only)
+    db.conn.execute(
+        "CREATE TABLE zf_ab_state (zone_key TEXT NOT NULL, model TEXT NOT NULL "
+        "CHECK (model IN ('A', 'B')), symbol TEXT NOT NULL, side TEXT NOT NULL, "
+        "state_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (zone_key, model))")
+    # rows written under the old schema (models A/B) survive the rebuild ...
+    db.conn.execute(
+        "INSERT INTO zf_ab_state (zone_key, model, symbol, side, state_json, updated_at_ms) "
+        "VALUES ('Z:v1', 'A', 'XAUUSD', 'LONG', '{\"E\": \"2401.9\"}', 1)")
+    db.conn.execute(
+        "INSERT INTO zf_ab_state (zone_key, model, symbol, side, state_json, updated_at_ms) "
+        "VALUES ('Z:v1', 'B', 'XAUUSD', 'LONG', '{\"E\": \"2401.0\"}', 2)")
+    db.conn.commit()
+    from zf_v6.db import MIGRATIONS_DIR  # re-apply 009 on the rebuilt old-shape table
+    sql = (MIGRATIONS_DIR / "009_lir_zone_models_cf.sql").read_text(encoding="utf-8")
+    db.conn.executescript(sql)
+    db.conn.commit()
+    # ... and models C-F are now accepted exactly like A/B
+    for model, state in (("C", {"phase": "HOLD"}), ("D", {"phase": "TURN"}),
+                         ("E", {"phase": "QUALIFIED"}), ("F", {"phase": "ARMED"})):
+        db.save_ab_state("Z:v1", model, "XAUUSD", "LONG", json.dumps(state), T0)
+    rows = {r["model"]: json.loads(r["state_json"]) for r in db.load_ab_states()}
+    assert rows["A"]["E"] == "2401.9" and rows["B"]["E"] == "2401.0"
+    assert rows["C"] == {"phase": "HOLD"} and rows["D"] == {"phase": "TURN"}
+    assert rows["E"] == {"phase": "QUALIFIED"} and rows["F"] == {"phase": "ARMED"}
+
+
 def test_model_a_sell_trap_plus_break_emits_once(tmp_path):
     db = _db(tmp_path)
     contract = _contract(setup_id="XAU-LIR-SHORT", side="SHORT", sl="2408.00", tp1="2392.00",
