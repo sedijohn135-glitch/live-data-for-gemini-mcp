@@ -728,3 +728,45 @@ def test_cf_dd_side_alerts_farsweep_half_sl_and_reclaim(tmp_path):
     rc = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":RECLAIM"))
     assert "✅ Çmimi u rikthye në zonë pas sweep-it — struktura mbajti" in rc
     assert all(r["candidate_exec_price"] == "" for r in rows)  # informational, never entries
+
+
+def test_cf_sweep_status_on_tickets_late_confirms_and_registration_ack(tmp_path):
+    """Which of the 3-4 entries is the post-sweep one? Every 🟢 and 🟡 now says it:
+    ⏳ before the far-edge stop-hunt (early entry, DD ahead) vs ✅ after it (the classic).
+    The /lir registration ack explains the EXPECTED sweep upfront. Nothing is blocked."""
+    from zf_v6 import registration_ack as ra
+    from zf_v6 import mode_store
+    from test_lir_zone_models import _contract
+    mode_store.configure(tmp_path)  # keep mode.json inside tmp_path — never leak into data/
+    try:
+        mode_store.set_mode("lir", 1)
+        contract = _contract(zone_low="2400.00", zone_high="2401.00")
+        ack = ra.build_registration_ack_text(contract)
+        assert ack.startswith("📌 Zona u regjistrua")
+        assert "🎣 Sweep i pritshëm: përtej 2400.00 — gjuetia e stop-eve" in ack  # LONG: far=low
+        assert "konfirmimi PAS sweep-it është klasiku i fortë" in ack
+        short_ack = ra.build_registration_ack_text(_contract(side="SHORT", sl="2408.00",
+                                                             tp1="2394.00", tp2="2388.00",
+                                                             tp3=None, invalidation="2406.50"))
+        assert "🎣 Sweep i pritshëm: përtej 2404.00" in short_ack  # SHORT: far = zone high
+    finally:
+        mode_store.configure(None)
+
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    tr = runner.zones[zk]
+    # PRE-sweep 🟢 (model A emits directly before any far-edge episode): ⏳ early entry
+    item = runner._emit(tr, "A", "A — gracka + thyerje", _tk(2400.50, B), B)
+    assert item is not None
+    assert "🎣 Sweep: ⏳ ende pa ndodhur (përtej 2400.00) — hyrje e hershme" in item["telegram_text"]
+    # the far edge gets swept and reclaimed: every LATER confirmation is marked ✅
+    db.update_outbox_state(f"ABX:{zk}:A", "SENT", B + 1000, dispatch_ts_ms=B + 1000)
+    _feed(runner, bars, [(B + 4000, 2399.40), (B + 6000, 2400.30)])  # sweep + back inside
+    late = runner._late_confirm(tr, "D", "D — dysheme më e lartë", _tk(2400.40, B + 8000),
+                                B + 8000)
+    assert late is not None
+    assert "🎣 Sweep: ✅ u krye (përtej 2400.00) — konfirmim pas gjuetisë së stop-eve" \
+        in late["telegram_text"]
+    assert "I pari: Modeli A" in late["telegram_text"]  # nothing else about 🟡 changed
