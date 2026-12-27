@@ -692,3 +692,39 @@ def test_cf_zone_rearm_sends_one_second_ticket_with_sweep_note(tmp_path):
     assert _feed(runner2, bars, [(B + OFF + 78000, 2400.50)]) == []  # the zone is finished
     tickets = [r for r in _rows(db) if r["candidate_exec_price"]]
     assert [r["outbox_id"] for r in tickets] == [f"ABX:{zk}:C", f"ABX:{zk}:R2:C"]
+
+
+def test_cf_dd_side_alerts_farsweep_half_sl_and_reclaim(tmp_path):
+    """Today's BTC pain: the ticket enters, the far edge gets swept and the bot says
+    NOTHING until the SL. Now the DD side talks too: ⚠️ beyond the far edge (the
+    engineered stop-hunt), ⚠️ half-way to the SL, ✅ reclaimed back into the zone —
+    each once, only while the trade lives, and the ticket states the DD budget."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    emitted = _feed(runner, bars, seq)
+    assert len(emitted) == 1
+    assert ("📐 DD normale: sweep i buzës së largët 2400.00 është i pritshëm — "
+            "plani prishet vetëm te SL 2396.00") in emitted[0]["telegram_text"]
+    assert _feed(runner, bars, [(B + 17000, 2399.40)]) == []  # not delivered yet: silent
+    db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
+    rows = _feed(runner, bars, [(B + 70000, 2399.40),   # beyond the far edge: the stop-hunt
+                                (B + 72000, 2399.30),   # still beyond: no repeat
+                                (B + 74000, 2398.30),   # adverse 2.40 >= half of 4.70 to SL
+                                (B + 76000, 2400.10),   # swept back INTO the zone: it held
+                                (B + 78000, 2395.90)])  # the SL decides the plan, as always
+    kinds = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
+    assert kinds == ["FARSWEEP", "DDHALF", "RECLAIM", "SLHIT"]
+    fs = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":FARSWEEP"))
+    assert "⚠️ Çmimi përtej buzës së largët 2400.00 — gjueti stop-esh" in fs
+    assert "duro me SL strukturor ose mbyll me humbje të vogël" in fs
+    ddh = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":DDHALF"))
+    assert "⚠️ Gjysma e rrugës drejt SL" in ddh
+    rc = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":RECLAIM"))
+    assert "✅ Çmimi u rikthye në zonë pas sweep-it — struktura mbajti" in rc
+    assert all(r["candidate_exec_price"] == "" for r in rows)  # informational, never entries

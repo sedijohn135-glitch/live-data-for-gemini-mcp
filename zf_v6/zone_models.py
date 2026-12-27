@@ -1400,8 +1400,10 @@ class ZoneModelRunner:
         note = self._second_sweep_note(tr)
         if note:
             extra.append(note)
-        if extra:
-            text = text + "\n" + "\n".join(extra)
+        far = tr.zone_low if f > 0 else tr.zone_high
+        extra.append(f"📐 DD normale: sweep i buzës së largët {fmt_price(far, tr.digits)} "
+                     f"është i pritshëm — plani prishet vetëm te SL {fmt_price(tr.sl, tr.digits)}")
+        text = text + "\n" + "\n".join(extra)
         prefix = (f"{AB_OUTBOX_PREFIX}{tr.zone_key}:R2:{model}" if second
                   else f"{AB_OUTBOX_PREFIX}{tr.zone_key}:{model}")
         attempts = self.db.count_outbox_with_prefix(prefix)
@@ -1438,7 +1440,7 @@ class ZoneModelRunner:
                 "turn_n": 0, "mid_done": False, "zone_done": False, "tp_hit": [],
                 "be_done": False, "done": False, "oid": outbox_id,
                 "obs": [str(px) for px, _ in obs], "obs_kind": [why for _, why in obs],
-                "obs_hit": [],
+                "obs_hit": [], "fs_done": False, "ddh_done": False, "rc_done": False,
             }
             if second:
                 rearm = dict(tr.a.get("rearm") or {})
@@ -1566,6 +1568,23 @@ class ZoneModelRunner:
                 mg["be_done"] = True
                 self._persist(tr, "A", tr.a, now_ms)
                 return self._warn_item(tr, f"{pre}BEEXIT", self._mg_be_text(tr, tick), now_ms)
+        if not (mg.get("done") or mg.get("be_done")):  # the DD side: only while the trade lives
+            adv = (entry - exit_px) * f  # the adverse excursion (positive = against the trade)
+            beyond_far = exit_px < tr.zone_low if f > 0 else exit_px > tr.zone_high
+            if not mg.get("fs_done") and beyond_far:
+                mg["fs_done"] = True  # the engineered stop-hunt beyond the zone's far edge
+                self._persist(tr, "A", tr.a, now_ms)
+                return self._warn_item(tr, f"{pre}FARSWEEP", self._mg_fs_text(tr, tick), now_ms)
+            if not mg.get("ddh_done") and adv >= lir.mg_mid_frac() * abs(entry - tr.sl):
+                mg["ddh_done"] = True  # half-way to the SL: the risk doubled
+                self._persist(tr, "A", tr.a, now_ms)
+                return self._warn_item(tr, f"{pre}DDHALF", self._mg_ddh_text(tr, tick), now_ms)
+            if mg.get("fs_done") and not mg.get("rc_done") and not beyond_far:
+                inside = exit_px >= tr.zone_low if f > 0 else exit_px <= tr.zone_high
+                if inside:  # the sweep closed back into the zone: the structure held
+                    mg["rc_done"] = True
+                    self._persist(tr, "A", tr.a, now_ms)
+                    return self._warn_item(tr, f"{pre}RECLAIM", self._mg_rc_text(tr, tick), now_ms)
         return None
 
     @staticmethod
@@ -1715,6 +1734,35 @@ class ZoneModelRunner:
             "Modelet rinisën nga zeroja: mund të vijë edhe NJË tiketë e dytë (2/2) vetëm me "
             "konfirmim të ri të plotë.",
             f"{lir.side_word(tr.side)} {tr.symbol} · Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
+
+    def _mg_fs_text(self, tr: ZoneTracker, tick: Tick) -> str:
+        far = tr.zone_low if tr.f() > 0 else tr.zone_high
+        return "\n".join([
+            f"⚠️ Çmimi përtej buzës së largët {fmt_price(far, tr.digits)} — gjueti stop-esh "
+            "(sweep) e zakonshme para lëvizjes së vërtetë — vendos vetë: duro me SL "
+            "strukturor ose mbyll me humbje të vogël",
+            self._side_line(tr, tick),
+            f"SL: {fmt_price(tr.sl, tr.digits)} · Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
+
+    def _mg_ddh_text(self, tr: ZoneTracker, tick: Tick) -> str:
+        return "\n".join([
+            "⚠️ Gjysma e rrugës drejt SL — rreziku u rrit — vendos vetë: mbyll me humbje "
+            "të kontrolluar ose duro sweep-in me SL strukturor",
+            self._side_line(tr, tick),
+            f"SL: {fmt_price(tr.sl, tr.digits)} · Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
+
+    def _mg_rc_text(self, tr: ZoneTracker, tick: Tick) -> str:
+        return "\n".join([
+            "✅ Çmimi u rikthye në zonë pas sweep-it — struktura mbajti — vendos vetë: "
+            "mbaje planin (moment klasik shtese me konfirmimet 🟡)",
+            self._side_line(tr, tick),
+            f"Zona: {self._zone_line(tr)} · SL: {fmt_price(tr.sl, tr.digits)}",
             self._mg_footer(tr),
         ])
 
