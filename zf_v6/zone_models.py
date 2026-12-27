@@ -412,6 +412,9 @@ class ZoneModelRunner:
                     out.append(item)
                     continue
             self._track_sweeps(tr, tick, now_ms)
+            item = self._depth_check(tr, bars_by_tf, now_ms)
+            if item is not None:
+                out.append(item)
             if tr.emitted:  # post-ticket: 🎯 TP / 🧱 obstacles / ⚠️ SL / 💰 returns / 🔄 re-arm
                 item = self._rearm_step(tr, tick, now_ms)
                 if item is not None:
@@ -1653,6 +1656,68 @@ class ZoneModelRunner:
             sw["exts"] = (sw.get("exts") or [])[-4:] + [sw["ext"]]
             sw["ext"] = None
             self._persist(tr, "A", tr.a, now_ms)  # persisted on episode close only
+
+    def _depth_check(self, tr: ZoneTracker, bars_by_tf: dict[str, list[Bar]], now_ms: int) -> dict | None:
+        """One-time HTF depth audit (anti-IDM, the 27-Dec BTC lesson): is there an UNTAPPED
+        swing just beyond the zone's far edge (within mg_depth_mult x zone-height)? If yes,
+        the registered zone may itself be the inducement and the sweep can extend to that
+        deeper pool (BTC: zone ...-50087.66 vs the untapped M30 swing 50309.91 that turned
+        the price to the tick). One 🧲 alert per zone — informational only, nothing is gated."""
+        if tr.a.get("dpc"):
+            return None
+        sets = {tf: closed_only(bars_by_tf.get(tf) or [], now_ms) for tf in ("H1", "M30", "M15")}
+        if not any(len(v) >= 10 for v in sets.values()):
+            return None  # not enough HTF history yet — retry on a later tick
+        f = tr.f()
+        far = tr.zone_low if f > 0 else tr.zone_high
+        cap = lir.mg_depth_mult() * (tr.zone_high - tr.zone_low)
+        best = None  # (distance, level, tf-label)
+        for tf in ("H1", "M30", "M15"):  # on an equal level the higher TF label wins
+            bars = sorted(sets[tf], key=lambda b: b.open_ms)
+            for i in range(2, len(bars) - 2):
+                b = bars[i]
+                if f > 0:  # LONG: untapped swing LOW below the zone
+                    v = b.low
+                    if not (v <= min(x.low for x in bars[i - 2:i])
+                            and v <= min(x.low for x in bars[i + 1:i + 3])):
+                        continue
+                    if not (v < far and (far - v) <= cap):
+                        continue
+                    if any(x.low < v for x in bars[i + 3:]):
+                        continue  # tapped later — the pool is spent
+                    dist = far - v
+                else:  # SHORT: untapped swing HIGH above the zone
+                    v = b.high
+                    if not (v >= max(x.high for x in bars[i - 2:i])
+                            and v >= max(x.high for x in bars[i + 1:i + 3])):
+                        continue
+                    if not (v > far and (v - far) <= cap):
+                        continue
+                    if any(x.high > v for x in bars[i + 3:]):
+                        continue
+                    dist = v - far
+                if best is None or dist < best[0]:
+                    best = (dist, v, tf)
+        tr.a["dpc"] = 1
+        self._persist(tr, "A", tr.a, now_ms)
+        if best is None:
+            return None
+        return self._warn_item(tr, "DEPTH", self._depth_text(tr, best[1], best[2]), now_ms)
+
+    def _depth_text(self, tr: ZoneTracker, level, tf: str) -> str:
+        f = tr.f()
+        far = tr.zone_low if f > 0 else tr.zone_high
+        kind = "fund" if f > 0 else "majë"
+        return "\n".join([
+            f"🧲 Kontroll thellësie — {'BLEJ' if f > 0 else 'SHIT'} {tr.symbol}",
+            f"Likuiditet i pashfrytëzuar në {fmt_price(level, tr.digits)} ({kind} {tf}) — "
+            f"përtej buzës së largët {fmt_price(far, tr.digits)}.",
+            "Sweep-i mund të zgjatet deri aty: zona e regjistruar mund të jetë IDM dhe "
+            "muri real më thellë.",
+            "Asgjë nuk bllokohet — vetëm informacion, vendos vetë.",
+            f"Zona: {self._zone_line(tr)}",
+            f"ID: {tr.setup_id} · v{tr.setup_version}",
+        ])
 
     def _sweep_status_line(self, tr: ZoneTracker) -> str:
         """Pre- or post-sweep? The one line that separates the early entries (DD ahead)
