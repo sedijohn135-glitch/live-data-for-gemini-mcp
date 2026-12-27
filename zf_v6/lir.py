@@ -245,7 +245,10 @@ DEFAULT_MAX_SPREAD = {"XAUUSD": "0.50", "BTCUSD": "25.00"}
 DEFAULT_MAX_SPREAD_OTHER = "999999"
 
 _VACUOUS_PASS = {"op": "FACT", "key": "thesis_matches_side"}
-_THESIS_NOT_INVALIDATED = {"op": "FACT", "key": "objective_locked"}
+# Canonical never-true fact (UNKNOWN -> never invalidates), exactly as the repo's own
+# scenario contracts encode it. NEVER use a true-satisfiable fact here: a PASS result means
+# "thesis invalidated" and would fail ILOS on every evaluation.
+_THESIS_NOT_INVALIDATED = {"op": "FACT", "key": "never_triggered"}
 
 
 def lir_contract_defaults(raw: dict | str) -> dict | str:
