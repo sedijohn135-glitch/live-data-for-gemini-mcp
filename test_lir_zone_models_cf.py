@@ -1,0 +1,397 @@
+"""Zone models C, D, E and F (/lir): the four sonnet-spec state machines wired into the same
+live path as A/B — same once-per-zone emission, same point-3 revalidate, same zf_ab_state.
+
+The eight spec scenarios (✅/❌ per model) are reproduced with the exact numbers of the
+specification; the convention tests cover the shared gates (S_ref warm-up, spread spike,
+zone-width guard, 10 s gap → IDLE, fail-closed waits, ATR freeze at the anchor, one ↩️ per
+arming) and the once-per-zone rule across all six models.
+
+Zones are chosen so that ONLY the model under test can fire: the other five are audited to
+stay silent on the same tick stream (the row-count assertions catch any cross-talk).
+"""
+import json
+from decimal import Decimal
+
+import pytest
+
+from test_lir_zone_models import (
+    MIN, MINUTE, T0, _atr_bars, _bar, _contract, _db, _insert_setup, _live_cfg, _tick,
+)
+from zf_v6 import zone_models
+
+S = Decimal("0.20")  # the constant spread of every scenario (S_ref = 0.20)
+
+
+def _tk(bid, ts, spread=S):
+    bid = Decimal(str(bid))
+    return _tick(bid, bid + spread, ts)
+
+
+def _feed(runner, bars, seq):
+    out = []
+    for ts, bid in seq:
+        out += runner.on_tick("XAUUSD", _tk(bid, ts), {"M1": bars, "M5": []}, ts, connected=True)
+    return out
+
+
+def _warmup(runner, bars, start_ts, n=20, bid=2405.00):
+    """20 quote changes above every zone top: S_ref becomes 0.20, models stay IDLE."""
+    return _feed(runner, bars, [(start_ts + i * 100, bid if i % 2 == 0 else bid + 0.01)
+                                for i in range(n)])
+
+
+def _ring_warmup(runner, bars, first_open, candles=21, per_candle=60):
+    """Fills the per-candle quote ring: 21 closed M1 candles with 60 quote changes each,
+    so the model E activity median is 60 (needed rate 1.2/s)."""
+    seq = []
+    for k in range(candles):
+        base = first_open + k * MIN
+        for i in range(per_candle):
+            seq.append((base + i * 990, 2405.00 if i % 2 == 0 else 2405.01))
+    return _feed(runner, bars, seq)
+
+
+def _zone(db, **kw):
+    contract = _contract(**kw)
+    _insert_setup(db, contract)
+    runner = zone_models.ZoneModelRunner(db, _live_cfg())
+    runner.sync(T0)
+    zk = f"{contract['identity']['setup_id']}:v1"
+    return runner, zk
+
+
+def _state(runner, zk, model):
+    return runner.zones[zk].state_of(model)
+
+
+def _rows(db):
+    return [dict(r) for r in db.conn.execute(
+        "SELECT * FROM zf_outbox ORDER BY created_at_ms").fetchall()]
+
+
+def _f_bars(c_open, c_close):
+    prev = [_bar("M1", c_open - i * MIN, 2401.10, 2401.70, 2400.50, 2401.10)
+            for i in range(15, 0, -1)]
+    return prev + [_bar("M1", c_open, 2401.50, 2401.80, 2400.40, c_close)]
+
+
+# ------------------------------------------------------------------ MODEL C (spec ✅/❌)
+def test_model_c_sweep_reclaim_confirm_buy(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)  # ATR 1.20
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45)]
+    assert _feed(runner, bars, seq) == []
+    assert _state(runner, zk, "C")["phase"] == "HOLD"
+    emitted = _feed(runner, bars, [(B + 15500, 2400.50)])
+    assert len(emitted) == 1
+    item = emitted[0]
+    assert item["outbox_id"] == f"ABX:{zk}:C"
+    assert item["dedup_key"] == f"{zk}:AB:C:a0"
+    assert item["candidate_exec_price"] == "2400.70" and item["quote_side"] == "ASK"
+    assert "C — pastrim+rikthim (b)" in item["telegram_text"]  # optional (b): 6 of 7 quotes up
+    st = json.loads(db.conn.execute(
+        "SELECT state_json FROM zf_ab_state WHERE model='C'").fetchone()[0])
+    assert st["phase"] == "DONE"
+
+
+def test_model_c_no_reclaim_within_45s_fails_then_restarts(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 11000, 2400.25), (B + 13000, 2399.95)]
+    drift = [(B + 16000 + i * 1000, 2399.60 if i % 2 == 0 else 2399.85) for i in range(34)]
+    assert _feed(runner, bars, seq + drift) == []
+    _feed(runner, bars, [(B + 52000, 2399.70)])  # 47 s after the first break: no reclaim
+    assert _state(runner, zk, "C")["phase"] == "FAILED"
+    _feed(runner, bars, [(B + 55000, 2400.30)])  # back above lo+buf: INSIDE, still no signal
+    assert _state(runner, zk, "C")["phase"] == "INSIDE"
+    assert _rows(db) == []
+
+
+def test_model_c_sweep_reclaim_confirm_sell(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, setup_id="XAU-LIR-SHORT", side="SHORT", zone_low="2400.00",
+                       zone_high="2401.00", sl="2405.00", tp1="2389.00", tp2="2383.00",
+                       invalidation="2403.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000, bid=2398.00)  # below the zone: flipped above the top
+    seq = [(B, 2400.20), (B + 3000, 2400.70), (B + 5000, 2401.10), (B + 7000, 2401.50),
+           (B + 9000, 2401.30), (B + 10000, 2401.05), (B + 11000, 2400.75), (B + 12000, 2400.65),
+           (B + 13000, 2400.70), (B + 14000, 2400.55)]
+    assert _feed(runner, bars, seq) == []
+    emitted = _feed(runner, bars, [(B + 15500, 2400.50)])
+    assert len(emitted) == 1
+    item = emitted[0]
+    assert item["outbox_id"] == f"ABX:{zk}:C"
+    assert item["candidate_exec_price"] == "2400.50" and item["quote_side"] == "BID"
+    assert "C — pastrim+rikthim (b)" in item["telegram_text"]
+
+
+def test_model_c_sweep_deeper_than_1_5_atr_fails(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    _feed(runner, bars, [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90)])
+    _feed(runner, bars, [(B + 7000, 2398.00)])  # depth 2.00 > 1.5×ATR (1.80)
+    assert _state(runner, zk, "C")["phase"] == "FAILED"
+    _feed(runner, bars, [(B + 9000, 2400.30)])
+    assert _state(runner, zk, "C")["phase"] == "INSIDE"
+    assert _rows(db) == []
+
+
+# ------------------------------------------------------------------ MODEL D (spec ✅/❌)
+def test_model_d_higher_low_break_confirm_buy(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.50", zone_high="2402.40")
+    bars = _atr_bars(2469.20, 2468.00)  # ATR 1.20; tall bars keep models A/B/C/E/F silent
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2401.50), (B + 4000, 2400.90), (B + 8000, 2400.50), (B + 11000, 2400.90),
+           (B + 14000, 2401.30), (B + 16000, 2401.70), (B + 20000, 2401.45), (B + 24000, 2401.30),
+           (B + 28000, 2401.10), (B + 31000, 2401.25), (B + 33000, 2401.40), (B + 35000, 2401.65),
+           (B + 37000, 2401.80), (B + 38000, 2401.85)]
+    assert _feed(runner, bars, seq) == []
+    assert _state(runner, zk, "D")["phase"] == "ARMED"
+    emitted = _feed(runner, bars, [(B + 39500, 2401.90)])
+    assert len(emitted) == 1
+    item = emitted[0]
+    assert item["outbox_id"] == f"ABX:{zk}:D"
+    assert item["candidate_exec_price"] == "2402.10" and item["quote_side"] == "ASK"
+    assert "D — dysheme më e lartë (a)" in item["telegram_text"]  # pullback slower than the leg
+    st = json.loads(db.conn.execute(
+        "SELECT state_json FROM zf_ab_state WHERE model='D'").fetchone()[0])
+    assert st["phase"] == "DONE"
+
+
+def test_model_d_retrace_over_070_restarts_the_leg(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.50", zone_high="2402.40")
+    bars = _atr_bars(2469.20, 2468.00)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2401.50), (B + 4000, 2400.90), (B + 8000, 2400.50), (B + 11000, 2400.90),
+           (B + 14000, 2401.30), (B + 16000, 2401.70), (B + 20000, 2401.20), (B + 24000, 2400.65),
+           (B + 27000, 2401.00), (B + 30000, 2401.40), (B + 33000, 2401.85)]
+    assert _feed(runner, bars, seq) == []
+    st = _state(runner, zk, "D")
+    assert st["phase"] == "PULLBACK" and st["H1"] == "2401.85" and st["L2"] is None
+    assert _rows(db) == []
+
+
+# ------------------------------------------------------------------ MODEL E (spec ✅/❌)
+def test_model_e_absorption_base_breakout_confirm_buy(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.10", zone_high="2402.30")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = MINUTE + 21 * MIN
+    _ring_warmup(runner, bars, MINUTE)  # 21 closed candles x 60 quotes: median 60
+    cycle = [2401.05, 2401.15, 2401.30, 2401.40, 2401.30, 2401.20, 2401.10, 2401.00]
+    seq = [(B, 2401.00)] + [(B + 600 * k, cycle[(k - 1) % 8]) for k in range(1, 76)]
+    assert _feed(runner, bars, seq) == []
+    st = _state(runner, zk, "E")
+    assert st["phase"] == "QUALIFIED" and st["q_n"] == 75  # 75 quotes in 45 s (rate 1.67)
+    brk = [(B + 49800, 2401.60), (B + 50400, 2401.70), (B + 51000, 2401.65), (B + 51900, 2401.75)]
+    emitted = _feed(runner, bars, brk)
+    assert len(emitted) == 1
+    item = emitted[0]
+    assert item["outbox_id"] == f"ABX:{zk}:E"
+    assert item["candidate_exec_price"] == "2401.95" and item["quote_side"] == "ASK"
+    assert "E — baza e absorbimit (b)" in item["telegram_text"]  # spread no wider than frozen
+    assert _state(runner, zk, "E")["phase"] == "DONE"
+
+
+def test_model_e_slow_base_never_qualifies_then_waits_return(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.10", zone_high="2402.30")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = MINUTE + 21 * MIN
+    _ring_warmup(runner, bars, MINUTE)
+    cycle = [2401.05, 2401.15, 2401.30, 2401.40, 2401.30, 2401.20, 2401.10, 2401.00]
+    seq = [(B, 2401.00)] + [(B + 2000 * k, cycle[(k - 1) % 8]) for k in range(1, 46)]
+    assert _feed(runner, bars, seq) == []  # q=45 >= 40 but rate 0.50 < 1.2: stays BASE
+    assert _state(runner, zk, "E")["phase"] == "BASE"
+    _feed(runner, bars, [(B + 92000, 2401.60)])  # leaves the band upward: WAIT_RETURN
+    assert _state(runner, zk, "E")["phase"] == "WAIT_RETURN"
+    assert _rows(db) == []
+
+
+# ------------------------------------------------------------------ MODEL F (spec ✅/❌)
+def test_model_f_rejection_candle_break_confirm_buy(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2402.00")
+    CB = MINUTE + 2 * MIN
+    bars = _f_bars(CB, 2401.60)  # C: O2401.50 H2401.80 L2400.40 C2401.60, ATR_prev 1.20
+    _warmup(runner, bars, CB - 3000)
+    close = CB + MIN
+    assert _feed(runner, bars, [(close - 1000, 2401.55)]) == []  # C still open: only seeded
+    assert _state(runner, zk, "F")["last_eval_candle_ts"] == CB - MIN
+    post = [(close + 3000, 2401.55), (close + 7000, 2401.45), (close + 11000, 2401.60),
+            (close + 15000, 2401.70), (close + 19000, 2401.75)]
+    assert _feed(runner, bars, post) == []
+    st = _state(runner, zk, "F")
+    assert st["phase"] == "ARMED" and Decimal(str(st["arm_floor"])) == Decimal("2400.95")
+    assert Decimal(str(st["arm_brk"])) == Decimal("2401.90")  # candle high + max(0.05×ATR, 0.5×S_ref)
+    emitted = _feed(runner, bars, [(close + 23000, 2401.92), (close + 24200, 2401.95)])
+    assert len(emitted) == 1
+    item = emitted[0]
+    assert item["outbox_id"] == f"ABX:{zk}:F"
+    assert item["candidate_exec_price"] == "2402.15" and item["quote_side"] == "ASK"
+    assert "F — qiri refuzues (b)" in item["telegram_text"]  # closed higher than the previous
+    assert _state(runner, zk, "F")["phase"] == "DONE"
+
+
+def test_model_f_weak_close_stays_idle_no_late_confirm(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2402.00")
+    CB = MINUTE + 2 * MIN
+    bars = _f_bars(CB, 2400.90)  # wick 0.50 < 0.70 and close position 0.36 < 0.65
+    _warmup(runner, bars, CB - 3000)
+    close = CB + MIN
+    assert _feed(runner, bars, [(close - 1000, 2401.55), (close + 3000, 2401.95)]) == []
+    assert _state(runner, zk, "F")["phase"] == "IDLE"  # judged once, not qualified
+    assert _rows(db) == []
+
+
+# ------------------------------------------------------------------ shared conventions
+def test_cf_spread_spike_blocks_confirmation_until_spread_recovers(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45)]
+    _feed(runner, bars, seq)
+    # the arming tick itself carries a spread spike (0.60 > 2×S_ref): no confirmation
+    out = runner.on_tick("XAUUSD", _tk(2400.50, B + 15500, spread=Decimal("0.60")),
+                         {"M1": bars, "M5": []}, B + 15500, connected=True)
+    assert out == [] and _state(runner, zk, "C")["phase"] == "ARMED"
+    emitted = _feed(runner, bars, [(B + 17000, 2400.45)])  # spread back to 0.20: confirmed
+    assert len(emitted) == 1 and emitted[0]["outbox_id"] == f"ABX:{zk}:C"
+
+
+def test_cf_narrow_zone_never_confirms_and_never_warns(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.30", zone_high="2401.10")  # W = 0.80 < 5×S_ref
+    bars = _atr_bars(2469.20, 2468.00)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.00), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.60), (B + 13000, 2400.70),
+           (B + 15000, 2400.80), (B + 17000, 2400.80), (B + 21000, 2400.80)]
+    assert _feed(runner, bars, seq) == []
+    assert _state(runner, zk, "C")["phase"] == "ARMED"  # armed, but W < 5×S_ref: silent
+    assert _rows(db) == []  # not even the ↩️ warning (the width gate comes first)
+
+
+def test_cf_gap_over_10s_drops_every_machine_to_idle(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    # the reclaim tick stays just under model A's 0.6×ATR threshold so A never arms here
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.21)]
+    _feed(runner, bars, seq)
+    assert _state(runner, zk, "C")["phase"] == "HOLD"
+    _feed(runner, bars, [(B + 21500, 2405.00)])  # 10.5 s without a quote: gap (bid above top:
+    assert _state(runner, zk, "C")["phase"] == "IDLE"   # no machine may restart on this tick)
+    assert _state(runner, zk, "D")["phase"] == "IDLE"
+    assert _state(runner, zk, "E")["phase"] == "IDLE"
+    assert len(runner._cf_env[zk]["spreads"]) >= 2  # the spread history survives
+    st = json.loads(db.conn.execute(
+        "SELECT state_json FROM zf_ab_state WHERE model='C'").fetchone()[0])
+    assert st["phase"] == "IDLE"
+    _feed(runner, bars, [(B + 22500, 2399.90)])  # a fresh episode may start
+    assert _state(runner, zk, "C")["phase"] == "SWEEP"
+
+
+def test_cf_fail_closed_without_20_spread_ticks(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 11000, 2400.25), (B + 15500, 2400.50)]
+    assert _feed(runner, bars, seq) == []  # < 20 spreads seen: every C-F machine waits
+    assert _state(runner, zk, "C")["phase"] == "IDLE"
+    assert _rows(db) == []
+
+
+def test_cf_once_per_zone_across_all_models(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    assert len(_feed(runner, bars, seq)) == 1  # C confirms first
+    more = _feed(runner, bars, [(B + 20000, 2400.40), (B + 21000, 2400.45),
+                                (B + 22000, 2400.50), (B + 23000, 2400.55)])
+    assert more == []
+    assert len(_rows(db)) == 1  # D/E/F never get a second word for this zone
+
+
+def test_cf_state_restored_from_zf_ab_state_continues_the_hold(tmp_path):
+    db = _db(tmp_path)
+    runner1, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner1, bars, B - 2000)
+    _feed(runner1, bars, [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90),
+                          (B + 7000, 2399.50), (B + 9000, 2399.70), (B + 10000, 2399.95),
+                          (B + 11000, 2400.25), (B + 12000, 2400.35)])
+    saved = json.loads(db.conn.execute(
+        "SELECT state_json FROM zf_ab_state WHERE model='C'").fetchone()[0])
+    assert saved["phase"] == "HOLD" and saved["q_n"] == 3 and saved["hold_since_ms"] == B + 11000
+
+    runner2 = zone_models.ZoneModelRunner(db, _live_cfg())  # a fresh process: state from DB
+    runner2.sync(B + 12100)
+    _feed(runner2, bars, [(B + 12100 + i * 100, 2400.35 if i % 2 == 0 else 2400.36)
+                          for i in range(20)])
+    assert _state(runner2, zk, "C")["phase"] == "HOLD"  # restored, held time still counting
+    emitted = _feed(runner2, bars, [(B + 15000, 2400.40)])
+    assert len(emitted) == 1 and emitted[0]["outbox_id"] == f"ABX:{zk}:C"
+
+
+def test_cf_return_warning_once_per_arming_then_confirms_in_region(tmp_path):
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45)]
+    _feed(runner, bars, seq)
+    emitted = _feed(runner, bars, [(B + 15500, 2400.80)])  # armed, but the price is above the
+    assert len(emitted) == 1                                # bottom-half region: one ↩️
+    warn = emitted[0]
+    assert warn["outbox_id"] == f"ABX:{zk}:W:RETURN-2400_80C"
+    assert warn["candidate_exec_price"] == ""
+    assert "↩️ Prit kthimin në zonë" in warn["telegram_text"] and "Modeli C" in warn["telegram_text"]
+    assert _feed(runner, bars, [(B + 17000, 2400.80)]) == []  # same arming: never twice
+    emitted2 = _feed(runner, bars, [(B + 18000, 2400.30)])  # back inside the region: 🟢
+    assert len(emitted2) == 1 and emitted2[0]["outbox_id"] == f"ABX:{zk}:C"
+    assert len(_rows(db)) == 2
+
+
+if __name__ == "__main__":
+    import sys
+    import subprocess
+    sys.exit(subprocess.call([sys.executable, "-m", "pytest", __file__, "-q"] + sys.argv[1:]))

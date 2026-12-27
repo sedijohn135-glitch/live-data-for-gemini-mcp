@@ -754,7 +754,7 @@ def test_migration_007_is_additive_and_old_rows_fail_closed(tmp_path, monkeypatc
     db.close()
     monkeypatch.setattr(db_module, "MIGRATIONS_DIR", real_dir)
     upgraded = ZFDatabase(path)
-    assert upgraded.migrate() == [7, 8] and upgraded.schema_version() == 8
+    assert upgraded.migrate() == [7, 8, 9] and upgraded.schema_version() == 9
     after_schema = {row["name"]: row["sql"] for row in upgraded.conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
     assert all(after_schema.get(name) == sql for name, sql in before_schema.items())
