@@ -33,9 +33,11 @@ outbox rows prove the winner across restarts, so no confirmer can ever double-se
 Every OTHER model that completes its conditions AFTER the first 🟢 sends exactly one 🟡
 "Konfirmoi edhe Modeli X" informational row (no entry price, once per model per zone) — the
 owner sees who else confirmed and who lost the race; the first 🟢 stays the only entry ticket.
-After the ticket is delivered, the trade itself is watched (decide-yourself alerts, once each):
-🎯 TP reached → close some or let it run, ⚠️ SL touched → close everything, 💰 price returned
-to the entry after a favorable move → a chance to exit without a loss.
+After the ticket is delivered, the trade itself is watched (decide-yourself alerts, once each
+unless noted): 🎯 TP reached → close some or let it run, 🎯 half-way to TP1 → scale-out point,
+💰 turn from the best price (re-arms on every new extreme) → close some + SL to breakeven,
+⚠️ back inside the zone, 💰 back at the entry → exit without a loss, ⚠️ SL touched → close
+everything and stop.
 An SL touch before the entry only warns (⚠️, once). All numbers live in zf_v6/lir.py.
 
 Models C-F share one set of conventions (flipped BUY-terms space, S = raw spread):
@@ -1409,8 +1411,9 @@ class ZoneModelRunner:
             tr.emitted_by = model
             tr.a["mg"] = {  # post-ticket trade management (decide-yourself alerts)
                 "entry": str(item["candidate_exec_price"]), "started": False,
-                "last_check_ms": 0, "mfe": "0", "tp_hit": [], "be_done": False,
-                "done": False,
+                "last_check_ms": 0, "mfe": "0", "best": None, "turn_armed": False,
+                "turn_n": 0, "mid_done": False, "zone_done": False, "tp_hit": [],
+                "be_done": False, "done": False,
             }
             try:  # durable once-per-zone record (source MODEL_A..F after migration 010)
                 self.db.record_zone_emission(
@@ -1467,12 +1470,20 @@ class ZoneModelRunner:
             mg["started"] = True  # the ticket is out: the management levels go live
             self._persist(tr, "A", tr.a, now_ms)
         entry = _d(mg["entry"])
+        f = tr.f()
         # the exit-side quote decides: close-long sells at bid, close-short buys at ask
-        exit_px = _d(tick.bid) if tr.f() > 0 else _d(tick.ask)
-        fav = (exit_px - entry) * tr.f()  # the favorable excursion, flipped space
+        exit_px = _d(tick.bid) if f > 0 else _d(tick.ask)
+        fav = (exit_px - entry) * f  # the favorable excursion, flipped space
         if fav > _d(mg["mfe"]):
             mg["mfe"] = _dec_str(fav)  # in-memory; persisted with the next event
-        if tr.f() * exit_px <= tr.f() * tr.sl:  # SL touched after the entry
+        best = _d(mg["best"]) if mg.get("best") else None
+        if best is None or (exit_px - best) * f > 0:  # a new extreme in favor
+            mg["best"] = _dec_str(exit_px)
+            best = exit_px
+            self._persist(tr, "A", tr.a, now_ms)
+            if fav >= self._mg_be_min(tr, entry):
+                mg["turn_armed"] = True  # armed: a retrace from here may fire a turn alert
+        if f * exit_px <= f * tr.sl:  # SL touched after the entry
             mg["done"] = True
             self._persist(tr, "A", tr.a, now_ms)
             return self._warn_item(tr, "SLHIT", self._mg_sl_text(tr, tick), now_ms)
@@ -1480,17 +1491,42 @@ class ZoneModelRunner:
             kind = f"TP{i}HIT"
             if kind in mg["tp_hit"]:
                 continue
-            if tr.f() * exit_px >= tr.f() * tp:
+            if f * exit_px >= f * tp:
                 mg["tp_hit"].append(kind)
                 self._persist(tr, "A", tr.a, now_ms)
                 return self._warn_item(tr, kind, self._mg_tp_text(tr, i, tp, tick), now_ms)
+        if tr.tps and not mg.get("mid_done") and fav >= self._mg_be_min(tr, entry):
+            mg["mid_done"] = True  # the half-way obstacle: the classic scale-out point
+            self._persist(tr, "A", tr.a, now_ms)
+            return self._warn_item(tr, "MIDHIT", self._mg_mid_text(tr, tick), now_ms)
+        if tr.tps and mg.get("turn_armed") and best is not None:
+            best_dist = (best - entry) * f
+            if best_dist > 0 and (best - exit_px) * f >= lir.mg_turn_retrace() * best_dist:
+                # the price is turning from its best level (the drawn case): scale/protect now
+                mg["turn_armed"] = False  # re-arms on the next new extreme
+                mg["turn_n"] = int(mg.get("turn_n") or 0) + 1
+                self._persist(tr, "A", tr.a, now_ms)
+                return self._warn_item(tr, f"TURN-{mg['turn_n']}",
+                                       self._mg_turn_text(tr, best, tick), now_ms)
+        if tr.tps and not mg.get("zone_done") and _d(mg["mfe"]) >= self._mg_be_min(tr, entry):
+            inside = exit_px <= tr.zone_high if f > 0 else exit_px >= tr.zone_low
+            if inside:  # back inside the zone after a favorable run: a structural obstacle
+                mg["zone_done"] = True
+                self._persist(tr, "A", tr.a, now_ms)
+                return self._warn_item(tr, "ZONEHIT", self._mg_zone_text(tr, tick), now_ms)
         if tr.tps and not mg["be_done"]:  # the move favored the trade, then came back
-            be_min = _d("0.5") * abs(entry - tr.tps[0])  # at least half-way to TP1
-            if _d(mg["mfe"]) >= be_min and fav <= 0:
+            if _d(mg["mfe"]) >= self._mg_be_min(tr, entry) and fav <= 0:
                 mg["be_done"] = True
                 self._persist(tr, "A", tr.a, now_ms)
                 return self._warn_item(tr, "BEEXIT", self._mg_be_text(tr, tick), now_ms)
         return None
+
+    @staticmethod
+    def _mg_be_min(tr: ZoneTracker, entry: Decimal) -> Decimal:
+        """The favorable-move minimum: half the distance to TP1 (never opens without a TP1)."""
+        if not tr.tps:
+            return Decimal("999999999999")
+        return lir.mg_mid_frac() * abs(entry - tr.tps[0])
 
     def _mg_footer(self, tr: ZoneTracker) -> str:
         return ("Vetëm njoftim — boti nuk hap apo mbyll urdhra: "
@@ -1508,6 +1544,33 @@ class ZoneModelRunner:
         return "\n".join([
             f"⚠️ SL u prek pas hyrjes — vendos vetë: mbyll të gjitha ose rifikso — {self._side_line(tr, tick)}",
             f"SL: {fmt_price(tr.sl, tr.digits)} · Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
+
+    def _mg_mid_text(self, tr: ZoneTracker, tick: Tick) -> str:
+        return "\n".join([
+            "🎯 Gjysma e rrugës drejt TP1 — pengesë — vendos vetë: mbyll disa dhe vendos SL në breakeven",
+            self._side_line(tr, tick),
+            f"TP1: {fmt_price(tr.tps[0], tr.digits)} · SL: {fmt_price(tr.sl, tr.digits)} · "
+            f"Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
+
+    def _mg_turn_text(self, tr: ZoneTracker, best: Decimal, tick: Tick) -> str:
+        return "\n".join([
+            f"💰 Kthim nga maja — çmimi po kthehet nga niveli më i mirë {fmt_price(best, tr.digits)} — "
+            "vendos vetë: mbyll disa dhe vendos SL në breakeven",
+            self._side_line(tr, tick),
+            f"TP1: {fmt_price(tr.tps[0], tr.digits)} · SL: {fmt_price(tr.sl, tr.digits)} · "
+            f"Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
+
+    def _mg_zone_text(self, tr: ZoneTracker, tick: Tick) -> str:
+        return "\n".join([
+            "⚠️ Çmimi u kthye brenda zonës — pengesë — vendos vetë: mbyll disa / SL në breakeven",
+            self._side_line(tr, tick),
+            f"Zona: {self._zone_line(tr)} · SL: {fmt_price(tr.sl, tr.digits)}",
             self._mg_footer(tr),
         ])
 
