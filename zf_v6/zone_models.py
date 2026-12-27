@@ -289,6 +289,7 @@ class ZoneModelRunner:
         self._sref: dict[str, list[tuple[int, str]]] = {}     # last N tick spreads (S_ref)
         self._cf_env: dict[str, dict] = {}                    # envelope: last p, ts, spreads
         self._cf_quotes: dict[str, dict] = {}                 # quote changes per closed M1 candle
+        self._bars_m5: dict[str, list[Bar]] = {}              # latest closed M5 bars (obstacle map)
 
     # -- persistence -----------------------------------------------------------------------
     def attach(self, row: dict) -> ZoneTracker:
@@ -398,6 +399,7 @@ class ZoneModelRunner:
             return out
         bars_m1 = closed_only(bars_by_tf.get("M1") or [], now_ms)
         bars_m5 = closed_only(bars_by_tf.get("M5") or [], now_ms)
+        self._bars_m5[str(symbol).upper()] = bars_m5
         atr = self._atr14(bars_m1, now_ms)
         for zk, tr in list(self.zones.items()):
             # emitted zones keep being evaluated: every OTHER model that completes its
@@ -409,12 +411,17 @@ class ZoneModelRunner:
                 if item is not None:
                     out.append(item)
                     continue
-            if tr.emitted:  # post-ticket management: 🎯 TP / ⚠️ SL / 💰 return-to-entry
-                if (tr.a.get("mg") or {}).get("done"):
-                    continue  # SL touched after entry: the trade is over, alerts stop
-                item = self._manage_open(tr, tick, now_ms)
+            self._track_sweeps(tr, tick, now_ms)
+            if tr.emitted:  # post-ticket: 🎯 TP / 🧱 obstacles / ⚠️ SL / 💰 returns / 🔄 re-arm
+                item = self._rearm_step(tr, tick, now_ms)
                 if item is not None:
                     out.append(item)
+                if not (tr.a.get("mg") or {}).get("done"):
+                    item = self._manage_open(tr, tick, now_ms)
+                    if item is not None:
+                        out.append(item)
+                if (tr.a.get("mg") or {}).get("done") and not self._second_shot(tr):
+                    continue  # SL hit and no re-arm available: the zone is finished
             if atr is None:
                 continue
             item = self._step_a(tr, tick, atr, bars_m1, now_ms)
@@ -577,7 +584,7 @@ class ZoneModelRunner:
         count = sum(1 for k in ("a_ok", "b_ok", "c_ok", "d_ok") if st.get(k))
         if not (mandatory_ok and count >= 2):
             return None
-        if tr.emitted:  # the zone already has its first 🟢: report this model once (🟡)
+        if tr.emitted and not self._second_shot(tr):  # first 🟢 out: report this model once (🟡)
             return self._late_confirm(tr, MODEL_A_LABEL, self._a_label(st), tick, now_ms)
         if bottom <= ask <= top:
             return self._emit(tr, MODEL_A_LABEL, self._a_label(st), tick, now_ms)
@@ -693,7 +700,7 @@ class ZoneModelRunner:
 
         if not (hold_ok and up_ok):
             return None
-        if tr.emitted:  # the zone already has its first 🟢: report this model once (🟡)
+        if tr.emitted and not self._second_shot(tr):  # first 🟢 out: report this model once (🟡)
             return self._late_confirm(tr, MODEL_B_LABEL, MODEL_B_TEXT, tick, now_ms)
         if bottom <= ask <= region_high:
             return self._emit(tr, MODEL_B_LABEL, MODEL_B_TEXT, tick, now_ms)
@@ -841,7 +848,7 @@ class ZoneModelRunner:
             st["phase"] = "IDLE"
             self._persist(tr, model, st, env["now_ms"])
             return None
-        if tr.emitted:  # the zone already has its first 🟢: report this model once (🟡)
+        if tr.emitted and not self._second_shot(tr):  # first 🟢 out: report this model once (🟡)
             return self._late_confirm(tr, model, self._cf_label(model, st), env["tick"],
                                       env["now_ms"])
         if not env["spread_ok"] or env["width"] < lir.zone_spread_mult() * env["s_ref"]:
@@ -1360,14 +1367,16 @@ class ZoneModelRunner:
     def _emit(self, tr: ZoneTracker, model: str, label: str, tick: Tick, now_ms: int) -> dict | None:
         """One 🟢 HYR TANI per zone, whoever confirms first. The once-per-zone claim itself is
         taken by the dispatcher right before transport (no duplicate is ever possible)."""
-        if tr.emitted:
+        second = tr.emitted and self._second_shot(tr)
+        if tr.emitted and not second:
             return None
-        emission = self.db.get_zone_emission(tr.zone_key)
-        if emission is not None or tr.old_alerted:
-            tr.emitted = True
-            tr.emitted_by = (MODEL_OF_SOURCE.get(str(emission["source"]), FIRST_CONFIRMER_OLD)
-                             if emission is not None else FIRST_CONFIRMER_OLD)
-            return None
+        if not second:
+            emission = self.db.get_zone_emission(tr.zone_key)
+            if emission is not None or tr.old_alerted:
+                tr.emitted = True
+                tr.emitted_by = (MODEL_OF_SOURCE.get(str(emission["source"]), FIRST_CONFIRMER_OLD)
+                                 if emission is not None else FIRST_CONFIRMER_OLD)
+                return None
         state = "PENDING" if self._live_delivery_enabled() else "SUPPRESSED_PAPER"
         f = tr.f()
         price = tick.ask if f > 0 else tick.bid
@@ -1381,12 +1390,25 @@ class ZoneModelRunner:
             sl=fmt_price(tr.sl, tr.digits), tps=[fmt_price(t, tr.digits) for t in tr.tps],
             digits=tr.digits, now_ms=now_ms,
         )
-        prefix = f"{AB_OUTBOX_PREFIX}{tr.zone_key}:{model}"
+        obs = self._obstacles(tr, price)
+        extra: list[str] = []
+        if second:
+            extra.append("🔄 Tiketa 2/2 — zona u ri-armua pas mbylljes së ciklit të parë.")
+        if obs:
+            extra.append("🧱 Pengesa në rrugë: "
+                         + " · ".join(fmt_price(o, tr.digits) for o in obs))
+        note = self._second_sweep_note(tr)
+        if note:
+            extra.append(note)
+        if extra:
+            text = text + "\n" + "\n".join(extra)
+        prefix = (f"{AB_OUTBOX_PREFIX}{tr.zone_key}:R2:{model}" if second
+                  else f"{AB_OUTBOX_PREFIX}{tr.zone_key}:{model}")
         attempts = self.db.count_outbox_with_prefix(prefix)
         outbox_id = prefix if attempts == 0 else f"{prefix}:a{attempts}"
         item = {
             "outbox_id": outbox_id,
-            "dedup_key": f"{tr.zone_key}:AB:{model}:a{attempts}",
+            "dedup_key": f"{tr.zone_key}:AB:{model}:{'r2a' if second else 'a'}{attempts}",
             "setup_id": tr.setup_id,
             "setup_version": tr.setup_version,
             "symbol": tr.symbol,
@@ -1408,21 +1430,28 @@ class ZoneModelRunner:
         }
         if self.db.enqueue_outbox(item):
             tr.emitted = True
-            tr.emitted_by = model
+            if not second:
+                tr.emitted_by = model  # ticket 2 keeps the FIRST winner's attribution
             tr.a["mg"] = {  # post-ticket trade management (decide-yourself alerts)
                 "entry": str(item["candidate_exec_price"]), "started": False,
                 "last_check_ms": 0, "mfe": "0", "best": None, "turn_armed": False,
                 "turn_n": 0, "mid_done": False, "zone_done": False, "tp_hit": [],
-                "be_done": False, "done": False,
+                "be_done": False, "done": False, "oid": outbox_id,
+                "obs": [str(o) for o in obs], "obs_hit": [],
             }
-            try:  # durable once-per-zone record (source MODEL_A..F after migration 010)
-                self.db.record_zone_emission(
-                    zone_key=tr.zone_key, setup_id=tr.setup_id,
-                    setup_version=tr.setup_version, symbol=tr.symbol, side=tr.side,
-                    source=SOURCE_OF_MODEL[model], model_label=label,
-                    dedup_key=item["dedup_key"], now_ms=now_ms, telegram_text=text)
-            except Exception:
-                log.exception("zone emission record failed for %s", tr.zone_key)
+            if second:
+                rearm = dict(tr.a.get("rearm") or {})
+                rearm["used"] = True  # one re-arm per zone: this was the LAST ticket
+                tr.a["rearm"] = rearm
+            else:
+                try:  # durable once-per-zone record (source MODEL_A..F after migration 010)
+                    self.db.record_zone_emission(
+                        zone_key=tr.zone_key, setup_id=tr.setup_id,
+                        setup_version=tr.setup_version, symbol=tr.symbol, side=tr.side,
+                        source=SOURCE_OF_MODEL[model], model_label=label,
+                        dedup_key=item["dedup_key"], now_ms=now_ms, telegram_text=text)
+                except Exception:
+                    log.exception("zone emission record failed for %s", tr.zone_key)
             self._persist(tr, model, tr.state_of(model), now_ms)
             log.info("lir zone model %s confirmed %s (%s)", model, tr.zone_key, label)
             return item
@@ -1453,10 +1482,10 @@ class ZoneModelRunner:
 
     def _manage_open(self, tr: ZoneTracker, tick: Tick, now_ms: int) -> dict | None:
         """Post-ticket management alerts for the delivered 🟢 (decide-yourself notes — the
-        bot never touches orders): 🎯 TP reached → close some or let it run, ⚠️ SL touched
-        after entry → close everything, 💰 price returned to the entry after a favorable
-        move → a chance to exit without a loss. Each fires exactly once per zone; alerts
-        start only when the ticket was actually delivered (SENT / AMBIGUOUS)."""
+        bot never touches orders): 🎯 TP reached, 🧱 structural obstacle reached, half-way,
+        💰 turn from the best / back at the entry, ⚠️ SL touched → close everything. Each
+        fires exactly once per trade (ticket 2 alerts carry the T2 prefix); alerts start
+        only when THIS trade's own ticket was actually delivered (SENT / AMBIGUOUS)."""
         mg = tr.a.get("mg")
         if not mg:
             return None
@@ -1464,13 +1493,20 @@ class ZoneModelRunner:
             if now_ms - int(mg.get("last_check_ms") or 0) < 2000:
                 return None
             mg["last_check_ms"] = now_ms
-            if self.db.first_delivered_ab_entry(tr.zone_key) is None:
+            oid = str(mg.get("oid") or "")
+            if oid:  # this trade's OWN ticket must be out (ticket 2 never rides ticket 1)
+                row = self.db.get_outbox(oid)
+                delivered = bool(row) and str(row.get("state")) in ("SENT", "AMBIGUOUS_MANUAL_CHECK")
+            else:  # pre-upgrade mg rows carry no oid: the zone-level fallback
+                delivered = self.db.first_delivered_ab_entry(tr.zone_key) is not None
+            if not delivered:
                 self._persist(tr, "A", tr.a, now_ms)
                 return None
             mg["started"] = True  # the ticket is out: the management levels go live
             self._persist(tr, "A", tr.a, now_ms)
         entry = _d(mg["entry"])
         f = tr.f()
+        pre = "T2" if ":R2:" in str(mg.get("oid") or "") else ""  # trade 2 gets its own alert ids
         # the exit-side quote decides: close-long sells at bid, close-short buys at ask
         exit_px = _d(tick.bid) if f > 0 else _d(tick.ask)
         fav = (exit_px - entry) * f  # the favorable excursion, flipped space
@@ -1486,19 +1522,27 @@ class ZoneModelRunner:
         if f * exit_px <= f * tr.sl:  # SL touched after the entry
             mg["done"] = True
             self._persist(tr, "A", tr.a, now_ms)
-            return self._warn_item(tr, "SLHIT", self._mg_sl_text(tr, tick), now_ms)
+            return self._warn_item(tr, f"{pre}SLHIT", self._mg_sl_text(tr, tick), now_ms)
         for i, tp in enumerate(tr.tps, 1):
-            kind = f"TP{i}HIT"
+            kind = f"{pre}TP{i}HIT"
             if kind in mg["tp_hit"]:
                 continue
             if f * exit_px >= f * tp:
                 mg["tp_hit"].append(kind)
                 self._persist(tr, "A", tr.a, now_ms)
                 return self._warn_item(tr, kind, self._mg_tp_text(tr, i, tp, tick), now_ms)
+        for i, o in enumerate(mg.get("obs") or [], 1):
+            kind = f"{pre}OBS{i}HIT"
+            if kind in (mg.get("obs_hit") or []):
+                continue
+            if f * exit_px >= f * _d(o):  # a structural obstacle on the profit path reached
+                mg.setdefault("obs_hit", []).append(kind)
+                self._persist(tr, "A", tr.a, now_ms)
+                return self._warn_item(tr, kind, self._mg_obs_text(tr, _d(o), tick), now_ms)
         if tr.tps and not mg.get("mid_done") and fav >= self._mg_be_min(tr, entry):
             mg["mid_done"] = True  # the half-way obstacle: the classic scale-out point
             self._persist(tr, "A", tr.a, now_ms)
-            return self._warn_item(tr, "MIDHIT", self._mg_mid_text(tr, tick), now_ms)
+            return self._warn_item(tr, f"{pre}MIDHIT", self._mg_mid_text(tr, tick), now_ms)
         if tr.tps and mg.get("turn_armed") and best is not None:
             best_dist = (best - entry) * f
             if best_dist > 0 and (best - exit_px) * f >= lir.mg_turn_retrace() * best_dist:
@@ -1506,19 +1550,19 @@ class ZoneModelRunner:
                 mg["turn_armed"] = False  # re-arms on the next new extreme
                 mg["turn_n"] = int(mg.get("turn_n") or 0) + 1
                 self._persist(tr, "A", tr.a, now_ms)
-                return self._warn_item(tr, f"TURN-{mg['turn_n']}",
+                return self._warn_item(tr, f"{pre}TURN-{mg['turn_n']}",
                                        self._mg_turn_text(tr, best, tick), now_ms)
         if tr.tps and not mg.get("zone_done") and _d(mg["mfe"]) >= self._mg_be_min(tr, entry):
             inside = exit_px <= tr.zone_high if f > 0 else exit_px >= tr.zone_low
             if inside:  # back inside the zone after a favorable run: a structural obstacle
                 mg["zone_done"] = True
                 self._persist(tr, "A", tr.a, now_ms)
-                return self._warn_item(tr, "ZONEHIT", self._mg_zone_text(tr, tick), now_ms)
+                return self._warn_item(tr, f"{pre}ZONEHIT", self._mg_zone_text(tr, tick), now_ms)
         if tr.tps and not mg["be_done"]:  # the move favored the trade, then came back
             if _d(mg["mfe"]) >= self._mg_be_min(tr, entry) and fav <= 0:
                 mg["be_done"] = True
                 self._persist(tr, "A", tr.a, now_ms)
-                return self._warn_item(tr, "BEEXIT", self._mg_be_text(tr, tick), now_ms)
+                return self._warn_item(tr, f"{pre}BEEXIT", self._mg_be_text(tr, tick), now_ms)
         return None
 
     @staticmethod
@@ -1527,6 +1571,133 @@ class ZoneModelRunner:
         if not tr.tps:
             return Decimal("999999999999")
         return lir.mg_mid_frac() * abs(entry - tr.tps[0])
+
+    def _second_shot(self, tr: ZoneTracker) -> bool:
+        """True while the zone is re-armed for its second (and last) ticket."""
+        rearm = tr.a.get("rearm") or {}
+        return bool(rearm.get("armed")) and not rearm.get("used")
+
+    def _rearm_step(self, tr: ZoneTracker, tick: Tick, now_ms: int) -> dict | None:
+        """One re-arm per zone: when the first trade's cycle is over (⚠️ SL or 💰 back at
+        the entry) and the price has fully LEFT the zone, the six machines restart from
+        zero and may send ONE more 🟢 (ticket 2/2) on a brand-new full confirmation —
+        the evening re-test of a morning zone stops being invisible. 🔄 announces it."""
+        if not lir.mg_rearm_enabled():
+            return None
+        mg = tr.a.get("mg") or {}
+        if not (mg.get("done") or mg.get("be_done")):
+            return None  # the first trade's cycle is still running
+        rearm = tr.a.get("rearm")
+        if rearm is None:
+            rearm = {"armed": False, "used": False}
+            tr.a["rearm"] = rearm
+            self._persist(tr, "A", tr.a, now_ms)
+        if rearm.get("used") or rearm.get("armed"):
+            return None
+        if not (tick.bid > tr.zone_high or tick.ask < tr.zone_low):
+            return None  # the price must first leave the zone entirely
+        rearm["armed"] = True
+        keep = {k: tr.a.get(k) for k in ("mg", "rearm", "sweeps") if tr.a.get(k) is not None}
+        tr.a = {**ZoneTracker._default_a(), **keep}
+        tr.b = ZoneTracker._default_b()
+        tr.c = ZoneTracker._default_c()
+        tr.d = ZoneTracker._default_d()
+        tr.e = ZoneTracker._default_e()
+        tr.f_m = ZoneTracker._default_f_m()
+        self._persist_states(tr, now_ms)
+        log.info("lir zone %s re-armed for its second ticket", tr.zone_key)
+        return self._warn_item(tr, "REARM", self._rearm_text(tr), now_ms)
+
+    def _track_sweeps(self, tr: ZoneTracker, tick: Tick, now_ms: int) -> None:
+        """Zone-wide sweep episodes beyond the far edge (flipped space): each episode's
+        extreme is kept, so a repeated SHALLOWER sweep can strengthen the ticket note."""
+        sw = tr.a.get("sweeps")
+        if sw is None:
+            sw = {"beyond": False, "ext": None, "exts": []}
+            tr.a["sweeps"] = sw
+        f = tr.f()
+        pb = f * (tick.bid if f > 0 else tick.ask)
+        _top, bottom = tr.top_bottom()
+        if pb < bottom:
+            if not sw["beyond"]:
+                sw["beyond"] = True
+                sw["ext"] = _dec_str(pb)
+            elif pb < _d(sw["ext"]):
+                sw["ext"] = _dec_str(pb)
+        elif sw.get("beyond"):
+            sw["beyond"] = False
+            sw["exts"] = (sw.get("exts") or [])[-4:] + [sw["ext"]]
+            sw["ext"] = None
+            self._persist(tr, "A", tr.a, now_ms)  # persisted on episode close only
+
+    def _second_sweep_note(self, tr: ZoneTracker) -> str | None:
+        """A repeated sweep with a shallower extreme = a stronger reversal structure."""
+        sw = tr.a.get("sweeps") or {}
+        exts = [_d(x) for x in (sw.get("exts") or [])]
+        if sw.get("beyond") and sw.get("ext") is not None:
+            exts.append(_d(sw["ext"]))  # the still-open episode counts too
+        if len(exts) >= 2 and exts[-1] > min(exts[:-1]):
+            word = "majë më e ulët" if tr.f() < 0 else "fund më i lartë"
+            return f"🔁 Pastrim i dytë i zonës — {word} se i pari: strukturë kthimi më e fortë."
+        return None
+
+    def _obstacles(self, tr: ZoneTracker, entry) -> list:
+        """Structural swing levels on the profit path (closed M5, 2-neighbor swings),
+        nearest to the entry first, clustered, TP/SL duplicates dropped, max N: the
+        levels where the price historically turned — the bot is not blind to them."""
+        bars = sorted(self._bars_m5.get(tr.symbol) or [], key=lambda b: b.open_ms)
+        if len(bars) < 5 or not tr.tps:
+            return []
+        f = tr.f()
+        entry = _d(entry)
+        last_tp = tr.tps[-1]
+        cands: list[Decimal] = []
+        for i in range(2, len(bars) - 2):
+            b = bars[i]
+            if f > 0:
+                v = b.high
+                if (v >= max(x.high for x in bars[i - 2:i])
+                        and v >= max(x.high for x in bars[i + 1:i + 3])
+                        and entry < v < last_tp):
+                    cands.append(v)
+            else:
+                v = b.low
+                if (v <= min(x.low for x in bars[i - 2:i])
+                        and v <= min(x.low for x in bars[i + 1:i + 3])
+                        and last_tp < v < entry):
+                    cands.append(v)
+        if not cands:
+            return []
+        tol = lir.mg_obs_merge() * abs(entry - tr.tps[0])
+        cands.sort(key=lambda v: abs(v - entry))  # nearest to the entry first
+        picked: list[Decimal] = []
+        for v in cands:
+            if any(abs(v - p) <= tol for p in picked):
+                continue  # clustered with an already-picked level
+            if any(abs(v - t) <= tol for t in tr.tps) or abs(v - tr.sl) <= tol:
+                continue  # a TP/SL alert already covers that level
+            picked.append(v)
+            if len(picked) >= lir.mg_obs_max():
+                break
+        return sorted(picked, key=lambda v: f * v)  # in profit-path order on the ticket
+
+    def _rearm_text(self, tr: ZoneTracker) -> str:
+        return "\n".join([
+            "🔄 Zona u ri-armua — cikli i tiketës së parë mbaroi dhe çmimi u largua nga zona.",
+            "Modelet rinisën nga zeroja: mund të vijë edhe NJË tiketë e dytë (2/2) vetëm me "
+            "konfirmim të ri të plotë.",
+            f"{lir.side_word(tr.side)} {tr.symbol} · Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
+
+    def _mg_obs_text(self, tr: ZoneTracker, o, tick: Tick) -> str:
+        return "\n".join([
+            f"🧱 Pengesë strukturore në {fmt_price(o, tr.digits)} — çmimi e arriti — "
+            "vendos vetë: mbyll disa dhe vendos SL në breakeven",
+            self._side_line(tr, tick),
+            f"SL: {fmt_price(tr.sl, tr.digits)} · Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
 
     def _mg_footer(self, tr: ZoneTracker) -> str:
         return ("Vetëm njoftim — boti nuk hap apo mbyll urdhra: "
