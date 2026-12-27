@@ -435,6 +435,80 @@ def test_cf_restart_with_delivered_model_ticket_sends_no_second_ticket(tmp_path)
     assert [r["outbox_id"] for r in tickets] == [f"ABX:{zk}:C"]
 
 
+def test_cf_manage_tp_sl_breakeven_alerts_after_delivery(tmp_path):
+    """After the 🟢 ticket is delivered the trade is watched: 🎯 TP1/TP2 → mbyll disa?,
+    💰 return to entry → mundësi kthese, ⚠️ SL → mbyll të gjitha. Once each; nothing
+    before delivery; everything stops after the SL touch."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    assert len(_feed(runner, bars, seq)) == 1  # C confirms at Ask 2400.70
+    assert _feed(runner, bars, [(B + 17000, 2412.10)]) == []  # ticket not delivered yet: silent
+    db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
+    rows = _feed(runner, bars, [(B + 70000, 2412.10), (B + 74000, 2418.50),
+                                (B + 78000, 2400.60), (B + 82000, 2395.90)])
+    mg = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
+    late = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" in r["outbox_id"]]
+    assert mg == ["TP1HIT", "TP2HIT", "BEEXIT", "SLHIT"]
+    assert late == ["LATECONF-A"]  # A also reports itself once (visibility, no price)
+    assert all(r["candidate_exec_price"] == "" for r in rows)  # alerts never carry entry evidence
+    assert "🎯 TP1 u arrit — vendos vetë: mbyll disa ose la të vijojë" in \
+        next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":TP1HIT"))
+    assert "🎯 TP2 u arrit" in next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":TP2HIT"))
+    assert "💰 Mundësi kthese" in next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":BEEXIT"))
+    assert "⚠️ SL u prek pas hyrjes — vendos vetë: mbyll të gjitha ose rifikso" in \
+        next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":SLHIT"))
+    assert _feed(runner, bars, [(B + 86000, 2418.60)]) == []  # each alert once; SL stops everything
+    tr = runner.zones[zk]
+    assert tr.a["mg"]["done"] is True and tr.a["mg"]["tp_hit"] == ["TP1HIT", "TP2HIT"]
+
+
+def test_cf_manage_restart_after_sl_hit_stays_silent(tmp_path):
+    """The management state rides the persisted A state: after a restart the SL-hit zone
+    stays dead (no second alerts, no late confirms, no second ticket)."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    assert len(_feed(runner, bars, seq)) == 1
+    db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
+    rows = _feed(runner, bars, [(B + 70000, 2395.90)])  # straight to the SL
+    assert [r["outbox_id"].rsplit(":", 1)[-1] for r in rows] == ["SLHIT"]
+    runner2 = zone_models.ZoneModelRunner(db, _live_cfg())  # a fresh process
+    runner2.sync(B + 90000)
+    tr2 = runner2.zones[zk]
+    assert tr2.a["mg"]["done"] is True
+    assert _feed(runner2, bars, seq + [(B + 100000, 2395.80)]) == []  # silence after the SL
+    tickets = [r for r in _rows(db) if r["candidate_exec_price"]]
+    assert [r["outbox_id"] for r in tickets] == [f"ABX:{zk}:C"]
+
+
+def test_cf_manage_short_side_exit_alerts_use_the_ask(tmp_path):
+    """SHORT flips: the exit quote is the ASK (close-short buys back), TP below, SL above."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, side="SHORT", sl="2408.00", tp1="2394.00", tp2="2388.00",
+                       tp3=None, invalidation="2406.50")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    tr = runner.zones[zk]
+    assert runner._emit(tr, "A", "A — gracka + thyerje", _tk(2400.50, B), B) is not None
+    assert tr.a["mg"]["entry"] == "2400.50"  # the SHORT entry quote is the Bid
+    db.update_outbox_state(f"ABX:{zk}:A", "SENT", B + 1000, dispatch_ts_ms=B + 1000)
+    rows = _feed(runner, bars, [(B + 4000, 2400.40), (B + 8000, 2393.80),
+                                (B + 12000, 2400.40), (B + 16000, 2407.90)])
+    assert [r["outbox_id"].rsplit(":", 1)[-1] for r in rows] == ["TP1HIT", "BEEXIT", "SLHIT"]
+    assert rows[0]["telegram_text"].count("TP1: 2394.00") == 1
+
+
 def test_cf_return_warning_once_per_arming_then_confirms_in_region(tmp_path):
     db = _db(tmp_path)
     runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")

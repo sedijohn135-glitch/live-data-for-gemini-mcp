@@ -33,6 +33,9 @@ outbox rows prove the winner across restarts, so no confirmer can ever double-se
 Every OTHER model that completes its conditions AFTER the first 🟢 sends exactly one 🟡
 "Konfirmoi edhe Modeli X" informational row (no entry price, once per model per zone) — the
 owner sees who else confirmed and who lost the race; the first 🟢 stays the only entry ticket.
+After the ticket is delivered, the trade itself is watched (decide-yourself alerts, once each):
+🎯 TP reached → close some or let it run, ⚠️ SL touched → close everything, 💰 price returned
+to the entry after a favorable move → a chance to exit without a loss.
 An SL touch before the entry only warns (⚠️, once). All numbers live in zf_v6/lir.py.
 
 Models C-F share one set of conventions (flipped BUY-terms space, S = raw spread):
@@ -404,6 +407,12 @@ class ZoneModelRunner:
                 if item is not None:
                     out.append(item)
                     continue
+            if tr.emitted:  # post-ticket management: 🎯 TP / ⚠️ SL / 💰 return-to-entry
+                if (tr.a.get("mg") or {}).get("done"):
+                    continue  # SL touched after entry: the trade is over, alerts stop
+                item = self._manage_open(tr, tick, now_ms)
+                if item is not None:
+                    out.append(item)
             if atr is None:
                 continue
             item = self._step_a(tr, tick, atr, bars_m1, now_ms)
@@ -1398,6 +1407,11 @@ class ZoneModelRunner:
         if self.db.enqueue_outbox(item):
             tr.emitted = True
             tr.emitted_by = model
+            tr.a["mg"] = {  # post-ticket trade management (decide-yourself alerts)
+                "entry": str(item["candidate_exec_price"]), "started": False,
+                "last_check_ms": 0, "mfe": "0", "tp_hit": [], "be_done": False,
+                "done": False,
+            }
             try:  # durable once-per-zone record (source MODEL_A..F after migration 010)
                 self.db.record_zone_emission(
                     zone_key=tr.zone_key, setup_id=tr.setup_id,
@@ -1433,6 +1447,78 @@ class ZoneModelRunner:
             f"ID: {tr.setup_id} · v{tr.setup_version}",
         ])
         return self._warn_item(tr, f"LATECONF-{model}", text, now_ms)
+
+    def _manage_open(self, tr: ZoneTracker, tick: Tick, now_ms: int) -> dict | None:
+        """Post-ticket management alerts for the delivered 🟢 (decide-yourself notes — the
+        bot never touches orders): 🎯 TP reached → close some or let it run, ⚠️ SL touched
+        after entry → close everything, 💰 price returned to the entry after a favorable
+        move → a chance to exit without a loss. Each fires exactly once per zone; alerts
+        start only when the ticket was actually delivered (SENT / AMBIGUOUS)."""
+        mg = tr.a.get("mg")
+        if not mg:
+            return None
+        if not mg.get("started"):
+            if now_ms - int(mg.get("last_check_ms") or 0) < 2000:
+                return None
+            mg["last_check_ms"] = now_ms
+            if self.db.first_delivered_ab_entry(tr.zone_key) is None:
+                self._persist(tr, "A", tr.a, now_ms)
+                return None
+            mg["started"] = True  # the ticket is out: the management levels go live
+            self._persist(tr, "A", tr.a, now_ms)
+        entry = _d(mg["entry"])
+        # the exit-side quote decides: close-long sells at bid, close-short buys at ask
+        exit_px = _d(tick.bid) if tr.f() > 0 else _d(tick.ask)
+        fav = (exit_px - entry) * tr.f()  # the favorable excursion, flipped space
+        if fav > _d(mg["mfe"]):
+            mg["mfe"] = _dec_str(fav)  # in-memory; persisted with the next event
+        if tr.f() * exit_px <= tr.f() * tr.sl:  # SL touched after the entry
+            mg["done"] = True
+            self._persist(tr, "A", tr.a, now_ms)
+            return self._warn_item(tr, "SLHIT", self._mg_sl_text(tr, tick), now_ms)
+        for i, tp in enumerate(tr.tps, 1):
+            kind = f"TP{i}HIT"
+            if kind in mg["tp_hit"]:
+                continue
+            if tr.f() * exit_px >= tr.f() * tp:
+                mg["tp_hit"].append(kind)
+                self._persist(tr, "A", tr.a, now_ms)
+                return self._warn_item(tr, kind, self._mg_tp_text(tr, i, tp, tick), now_ms)
+        if tr.tps and not mg["be_done"]:  # the move favored the trade, then came back
+            be_min = _d("0.5") * abs(entry - tr.tps[0])  # at least half-way to TP1
+            if _d(mg["mfe"]) >= be_min and fav <= 0:
+                mg["be_done"] = True
+                self._persist(tr, "A", tr.a, now_ms)
+                return self._warn_item(tr, "BEEXIT", self._mg_be_text(tr, tick), now_ms)
+        return None
+
+    def _mg_footer(self, tr: ZoneTracker) -> str:
+        return ("Vetëm njoftim — boti nuk hap apo mbyll urdhra: "
+                f"ID: {tr.setup_id} · v{tr.setup_version}")
+
+    def _mg_tp_text(self, tr: ZoneTracker, i: int, tp: Decimal, tick: Tick) -> str:
+        return "\n".join([
+            f"🎯 TP{i} u arrit — vendos vetë: mbyll disa ose la të vijojë — {self._side_line(tr, tick)}",
+            f"TP{i}: {fmt_price(tp, tr.digits)} · SL: {fmt_price(tr.sl, tr.digits)} · "
+            f"Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
+
+    def _mg_sl_text(self, tr: ZoneTracker, tick: Tick) -> str:
+        return "\n".join([
+            f"⚠️ SL u prek pas hyrjes — vendos vetë: mbyll të gjitha ose rifikso — {self._side_line(tr, tick)}",
+            f"SL: {fmt_price(tr.sl, tr.digits)} · Zona: {self._zone_line(tr)}",
+            self._mg_footer(tr),
+        ])
+
+    def _mg_be_text(self, tr: ZoneTracker, tick: Tick) -> str:
+        tp_line = f" · TP1: {fmt_price(tr.tps[0], tr.digits)}" if tr.tps else ""
+        return "\n".join([
+            "💰 Mundësi kthese — çmimi u kthye te çmimi i hyrjes pas një lëvizjeje në favor — "
+            f"vendos vetë: mbyll pa humbje ose breakeven — {self._side_line(tr, tick)}",
+            f"Zona: {self._zone_line(tr)}{tp_line}",
+            self._mg_footer(tr),
+        ])
 
     def _warn_item(self, tr: ZoneTracker, kind: str, text: str, now_ms: int) -> dict | None:
         """An informational /lir warning (⚠️ SL, ↩️ return, ⌛, ❌) through the same outbox."""
