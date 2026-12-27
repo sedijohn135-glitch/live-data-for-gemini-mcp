@@ -1400,6 +1400,7 @@ class ZoneModelRunner:
         note = self._second_sweep_note(tr)
         if note:
             extra.append(note)
+        extra.append(self._sweep_status_line(tr))
         far = tr.zone_low if f > 0 else tr.zone_high
         extra.append(f"📐 DD normale: sweep i buzës së largët {fmt_price(far, tr.digits)} "
                      f"është i pritshëm — plani prishet vetëm te SL {fmt_price(tr.sl, tr.digits)}")
@@ -1478,6 +1479,7 @@ class ZoneModelRunner:
             first_line,
             self._side_line(tr, tick),
             f"Zona: {self._zone_line(tr)}",
+            self._sweep_status_line(tr),
             "Vetëm njoftim: 🟢 e parë mbetet tiketa e vetme e hyrjes për këtë zonë.",
             f"ID: {tr.setup_id} · v{tr.setup_version}",
         ])
@@ -1651,6 +1653,17 @@ class ZoneModelRunner:
             sw["exts"] = (sw.get("exts") or [])[-4:] + [sw["ext"]]
             sw["ext"] = None
             self._persist(tr, "A", tr.a, now_ms)  # persisted on episode close only
+
+    def _sweep_status_line(self, tr: ZoneTracker) -> str:
+        """Pre- or post-sweep? The one line that separates the early entries (DD ahead)
+        from the classic post-stop-hunt confirmation the owner waits for."""
+        sw = tr.a.get("sweeps") or {}
+        far = tr.zone_low if tr.f() > 0 else tr.zone_high
+        if (sw.get("exts") or []) or sw.get("beyond"):
+            return (f"🎣 Sweep: ✅ u krye (përtej {fmt_price(far, tr.digits)}) — "
+                    "konfirmim pas gjuetisë së stop-eve")
+        return (f"🎣 Sweep: ⏳ ende pa ndodhur (përtej {fmt_price(far, tr.digits)}) — "
+                "hyrje e hershme, DD e mundshme")
 
     def _second_sweep_note(self, tr: ZoneTracker) -> str | None:
         """A repeated sweep with a shallower extreme = a stronger reversal structure."""

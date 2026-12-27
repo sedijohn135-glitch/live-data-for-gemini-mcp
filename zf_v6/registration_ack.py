@@ -56,9 +56,13 @@ def build_registration_ack_text(contract: dict[str, Any],
         from .mode_store import lir_active
         if lir_active():
             word = "BLEJ" if ident["side"] == "LONG" else "SHIT"
+            far = lv["real_zone_low"] if ident["side"] == "LONG" else lv["real_zone_high"]
             return "\n".join([
                 f"📌 Zona u regjistrua — {word} {ident['symbol']}",
                 f"Zona: {zone}",
+                f"🎣 Sweep i pritshëm: përtej {far} — gjuetia e stop-eve para lëvizjes së vërtetë.",
+                "Konfirmimet PARA sweep-it = hyrje të hershme (DD e mundshme); "
+                "konfirmimi PAS sweep-it është klasiku i fortë.",
                 "Po ndiqet. Prit prekjen dhe konfirmimin. Hyrja ende e lejuar? JO.",
                 f"ID: {ident['setup_id']} · v{ident['setup_version']}",
             ])
