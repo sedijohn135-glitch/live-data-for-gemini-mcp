@@ -65,6 +65,7 @@ LIR_SETTINGS: dict[str, object] = {
     "mg_rearm": 1,                 # one re-arm per zone: a second (last) ticket after the cycle
     "mg_obs_max": 3,               # structural obstacles listed on the ticket and alerted
     "mg_obs_merge": "0.15",        # obstacle clustering tolerance, fraction of entry→TP1
+    "mg_depth_mult": "2.0",        # depth audit: untapped HTF pool within N x zone-height beyond the far edge
     # Model C — Pastrim dhe Rikthim (sweep below the zone's far edge, held reclaim)
     "c_min_depth_atr": "0.15",     # min_depth = max(0.15×ATR, 1.5×S_ref)
     "c_min_depth_s": "1.5",
@@ -265,6 +266,10 @@ def mg_obs_max() -> int:
 
 def mg_obs_merge() -> Decimal:
     return _dec("mg_obs_merge")
+
+
+def mg_depth_mult() -> Decimal:
+    return _dec("mg_depth_mult")
 
 
 def atr_min_candles() -> int:

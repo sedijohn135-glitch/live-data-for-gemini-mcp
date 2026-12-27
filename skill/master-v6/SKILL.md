@@ -82,7 +82,7 @@ Këto 5 rregulla i japin përdoruesit **VETËM 1 ZONË REALE** për drejtim, me 
 1.  **Single Real Zone Selection (Filtrim i Brendshëm → Output Vetëm 1 Zonë Reale):**
     
       - Në Modulin 06, mat leg-un impulsiv H1 të fundit të konfirmuar (vetëm qirinj të mbyllur, swing-e të konfirmuara; mos zgjidh pika vetëm që të dalë entry tërheqës) dhe llogarit **50% Equilibrium**, **OTE 0.618–0.790** dhe **Deep OTE 0.705–0.790**. Deep OTE nuk është i detyrueshëm. Nëse leg-u s'përcaktohet qartë, OTE nuk llogaritet si konfluencë.
-      - Skano **gjithë historinë e disponueshme H1/H4/M15** për të gjetur **Zonën e Vetme Reale Institucionale ("Murin Institucional" / "Loaded Deal")** ku konvergojnë:
+      - Skano **gjithë historinë e disponueshme H1/H4/M30/M15** (M30 është i detyrueshëm — swing-et M30 që nuk duken si swing H1 janë mure reale të provuara) për të gjetur **Zonën e Vetme Reale Institucionale ("Murin Institucional" / "Loaded Deal")** ku konvergojnë:
           * **Ana e saktë e 50% H1** (Premium për SHORT / Discount për LONG), idealisht brenda **0.618–0.790 OTE**;
           * **H1/H4 BSL ose SSL i paprekur** (sweep-i që siguron likuiditetin);
           * **M15/H1/H4 FVG 50% CE**, **Extreme OB (Open & 50% MT)**, ose **H1 Rejection Block 50% CE**;
@@ -93,6 +93,10 @@ Këto 5 rregulla i japin përdoruesit **VETËM 1 ZONË REALE** për drejtim, me 
           - Renditja: rank më i lartë → më shumë konfluenca të pavarura → TF më i lartë → Deep OTE → zona më e ngushtë → më afër çmimit.
           - Konfluenca numërohet sipas kategorisë së pavarur (premium/discount + OTE = një; pool H1/H4; PDA HTF tjetër; Weekly/Daily/Midnight Open; PDA e manipulimit London).
           - Nëse asnjë kandidat s'kalon: `NO VALID REAL ZONE`. Mos i liro kërkesat për të mbushur kartën. Një zonë e skartuar quhet Inducement vetëm kur ka mekanizëm likuiditeti që e mbështet.
+      - **Rregulli i Auditimit të Thellësisë (Depth Audit — anti-IDM, i detyrueshëm PARA se të shpallet `Zona Reale`):**
+          * Pyetja e detyrueshme: **"A ka likuiditet të pashfrytëzuar PAK PËRTEJ buzës së largët të zonës që po propozoj?"** Skano M30/H1/H4 për swing high/low të paprekur, EQH/EQL, session/day high-low ose PDA të pamitiguar brenda distancës **deri në 2× lartësinë e zonës** përtej buzës së largët (mbi zonën për SHORT, nën zonën për LONG).
+          * Nëse një pool i tillë ekziston, **zona e propozuar është vetë Inducement-i (IDM)**: pritshmëria default është që çmimi do ta shpojë dhe do të zgjatet deri te pool-i i thellë para kthimit real. **Ri-ankoro `Zona Reale`** që buza e saj e largët të mbulojë atë pool, dhe rillogarit SL/TP/RR nga zona e re; nëse pas ri-ankorimit RR bie nën limitet → `NO VALID REAL ZONE`, jo zonë e cekët sa për të mbushur kartën.
+          * Shembull kalibrimi (BTC 27-Dhj): zona e propozuar 49870.98–50087.66 kishte sipër, brenda 2× lartësisë, majën e paprekur M30 50309.91 (e 25-Dhjetorit). Auditimi e riklasifikon 49870.98–50087.66 si IDM dhe e ankoron Zonën Reale te 50309.91 — pikërisht niveli ku çmimi u kthye fiks.
 
 2.  **Macro / Silver Bullet Arrival & Momentum Piercing Filter:**
     

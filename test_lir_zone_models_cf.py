@@ -770,3 +770,45 @@ def test_cf_sweep_status_on_tickets_late_confirms_and_registration_ack(tmp_path)
     assert "🎣 Sweep: ✅ u krye (përtej 2400.00) — konfirmim pas gjuetisë së stop-eve" \
         in late["telegram_text"]
     assert "I pari: Modeli A" in late["telegram_text"]  # nothing else about 🟡 changed
+
+
+def test_cf_depth_check_flags_untapped_htf_liquidity_beyond_far_edge(tmp_path):
+    """The 27-Dec BTC lesson: the registered zone (…–50087.66) was itself the inducement —
+    the untapped M30 swing at 50309.91 beyond the far edge was the real wall that turned
+    price to the tick. The bot now audits M30/H1/M15 once per zone and sends one 🧲 alert
+    naming the nearest untapped pool within 2× zone-height beyond the far edge.
+    Informational only: models keep running, nothing is gated."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")  # LONG: far edge = 2400
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    # 11 closed M30 bars; lows: deep untapped swing 2398.90 (idx 2), near untapped swing
+    # 2399.20 (idx 6). Nearest to the far edge must win: 2399.20, 0.80 away (cap = 2×1.00).
+    lows = [2400.60, 2400.40, 2398.90, 2400.10, 2400.50, 2400.30, 2399.20,
+            2400.20, 2400.70, 2400.80, 2400.90]
+    m30 = [_bar("M30", B - (len(lows) - i) * 30 * MIN, lo + 0.4, lo + 0.9, lo, lo + 0.5)
+           for i, lo in enumerate(lows)]
+    out = runner.on_tick("XAUUSD", _tk(2405.00, B), {"M1": bars, "M5": [], "M30": m30},
+                         B, connected=True)
+    assert [o["outbox_id"] for o in out] == [f"ABX:{zk}:W:DEPTH"]
+    text = out[0]["telegram_text"]
+    assert "🧲 Kontroll thellësie — BLEJ XAUUSD" in text
+    assert "Likuiditet i pashfrytëzuar në 2399.20 (fund M30)" in text
+    assert "përtej buzës së largët 2400.00" in text
+    assert "vetëm informacion, vendos vetë" in text
+    # once per zone: the audit never repeats, even with the same bars on the next tick
+    assert runner.zones[zk].a.get("dpc") == 1
+    assert runner.on_tick("XAUUSD", _tk(2405.01, B + 1000),
+                          {"M1": bars, "M5": [], "M30": m30}, B + 1000, connected=True) == []
+    # negative: a tapped swing (later low trades through it) and an out-of-cap swing stay
+    # silent — the scan still completes and marks the zone audited
+    runner2, zk2 = _zone(db, setup_id="XAU-LIR-DPC2", zone_low="2400.00", zone_high="2401.00")
+    lows2 = [2400.60, 2400.40, 2397.50, 2400.10, 2400.50, 2399.20, 2400.30,
+             2400.20, 2399.10, 2399.05, 2400.90]  # 2397.50 beyond cap; 2399.20 tapped (2399.10,
+    # itself no 2-neighbor swing: 2399.05 right after it)
+    m30b = [_bar("M30", B - (len(lows2) - i) * 30 * MIN, lo + 0.4, lo + 0.9, lo, lo + 0.5)
+            for i, lo in enumerate(lows2)]
+    out2 = runner2.on_tick("XAUUSD", _tk(2405.00, B), {"M1": bars, "M5": [], "M30": m30b},
+                           B, connected=True)
+    assert [o["outbox_id"] for o in out2 if ":W:DEPTH" in o["outbox_id"]] == []
+    assert runner2.zones[zk2].a.get("dpc") == 1
