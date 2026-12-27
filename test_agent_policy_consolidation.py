@@ -690,8 +690,8 @@ def test_rollback_flag_restores_legacy_without_losing_state_or_duplicate_signals
 
 def test_migration_006_shadow_table_isolated_and_constrained(tmp_path):
     db = ZFDatabase(str(tmp_path / "m006.db"))
-    assert db.migrate() == [1, 2, 3, 4, 5, 6, 7, 8, 9]
-    assert db.schema_version() == 9
+    assert db.migrate() == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert db.schema_version() == 10
     assert db.migrate() == []  # idempotent
     cols = {r["name"] for r in db.conn.execute("PRAGMA table_info(zf_agent_policy_shadow)").fetchall()}
     for col in ("shadow_id", "setup_id", "setup_version", "legacy_decision", "proposed_decision",
@@ -1033,7 +1033,7 @@ def test_shadow_counterfactual_would_relax_advisory_veto_but_zero_emission():
 
     # persistence: counterfactual row stored, zero outbox/signals, emission_allowed = 0
     db = ZFDatabase(":memory:")
-    assert db.migrate() == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert db.migrate() == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     record_policy_shadow(db, contract=tu.scenario_a_short(), shared=shared, agent_res=res,
                          decision="WAIT", engine_status="WATCHING", now_ms=T0, policy_mode="shadow")
     row = db.list_agent_policy_shadow()[0]

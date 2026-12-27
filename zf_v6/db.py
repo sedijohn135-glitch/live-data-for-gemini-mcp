@@ -718,6 +718,20 @@ class ZFDatabase:
         )
         return cur.rowcount == 1
 
+    def first_delivered_ab_entry(self, zone_key: str) -> str | None:
+        """The outbox_id of the FIRST delivered /lir zone-model entry ticket ("ABX:<zk>:<M>")
+        for this zone, or None. Warning rows carry no entry price and never count."""
+        row = self.conn.execute(
+            """
+            SELECT outbox_id FROM zf_outbox
+            WHERE outbox_id LIKE ? AND candidate_exec_price != ''
+              AND state IN ('SENT', 'AMBIGUOUS_MANUAL_CHECK')
+            ORDER BY created_at_ms LIMIT 1
+            """,
+            (f"ABX:{zone_key}:%",),
+        ).fetchone()
+        return row["outbox_id"] if row else None
+
     def get_zone_emission(self, zone_key: str) -> dict | None:
         row = self.conn.execute(
             "SELECT * FROM zf_zone_emissions WHERE zone_key = ?", (zone_key,)
