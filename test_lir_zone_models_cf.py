@@ -812,3 +812,36 @@ def test_cf_depth_check_flags_untapped_htf_liquidity_beyond_far_edge(tmp_path):
                            B, connected=True)
     assert [o["outbox_id"] for o in out2 if ":W:DEPTH" in o["outbox_id"]] == []
     assert runner2.zones[zk2].a.get("dpc") == 1
+
+
+def test_cf_depth_wall_touch_pings_once_even_after_zone_death(tmp_path):
+    """The 27/28-Dec BTC night in miniature: the zone dies (M5 invalidation) BEFORE price
+    reaches the deep wall; when the wall is finally touched the bot still sends ONE 🧲 ping
+    (the signal to re-analyze), and never a second one."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")  # LONG: wall below
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    lows = [2400.60, 2400.40, 2398.90, 2400.10, 2400.50, 2400.30, 2399.20,
+            2400.20, 2400.70, 2400.80, 2400.90]
+    m30 = [_bar("M30", B - (len(lows) - i) * 30 * MIN, lo + 0.4, lo + 0.9, lo, lo + 0.5)
+           for i, lo in enumerate(lows)]
+    out = runner.on_tick("XAUUSD", _tk(2405.00, B), {"M1": bars, "M5": [], "M30": m30},
+                         B, connected=True)
+    assert [o["outbox_id"] for o in out] == [f"ABX:{zk}:W:DEPTH"]  # wall known: 2399.20
+    # the zone dies first: an M5 candle closes below invalidation_level (2397.00)
+    runner.zones[zk].status = "NEEDS_REANALYSIS"  # AB-owned: the runner cancels it itself
+    kill = [_bar("M5", B + MIN, 2400.0, 2400.1, 2396.0, 2396.50)]
+    out = runner.on_tick("XAUUSD", _tk(2400.50, B + 10 * MIN), {"M1": bars, "M5": kill},
+                         B + 10 * MIN, connected=True)
+    assert [o["outbox_id"] for o in out] == [f"ABX:{zk}:W:INVALIDATED"]
+    assert runner.zones[zk].cancel_kind == "invalidated"
+    # hours later price taps the dead zone's deep wall: exactly one 🧲 ping
+    out = runner.on_tick("XAUUSD", _tk(2399.15, B + 60 * MIN), {"M1": bars, "M5": kill},
+                         B + 60 * MIN, connected=True)
+    assert [o["outbox_id"] for o in out] == [f"ABX:{zk}:W:DEPTHHIT"]
+    text = out[0]["telegram_text"]
+    assert "🧲 Muri i thellë u prek — BLEJ XAUUSD" in text
+    assert "preku 2399.20 (fund M30)" in text and "analizë të re" in text
+    assert runner.on_tick("XAUUSD", _tk(2399.10, B + 61 * MIN), {"M1": bars, "M5": kill},
+                          B + 61 * MIN, connected=True) == []  # never twice

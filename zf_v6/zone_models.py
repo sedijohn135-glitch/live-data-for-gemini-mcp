@@ -404,7 +404,12 @@ class ZoneModelRunner:
         for zk, tr in list(self.zones.items()):
             # emitted zones keep being evaluated: every OTHER model that completes its
             # conditions after the first 🟢 sends one 🟡 late-confirm notice (no second ticket)
-            if tr.symbol != str(symbol).upper() or tr.cancel_kind:
+            if tr.symbol != str(symbol).upper():
+                continue
+            item = self._depth_touch(tr, tick, now_ms)
+            if item is not None:
+                out.append(item)
+            if tr.cancel_kind:
                 continue
             if tr.status in AB_OWNED_STATUSES:
                 item = self._ab_owned_cancellation(tr, bars_m5, now_ms)
@@ -1699,10 +1704,44 @@ class ZoneModelRunner:
                 if best is None or dist < best[0]:
                     best = (dist, v, tf)
         tr.a["dpc"] = 1
+        if best is not None:
+            tr.a["dpc_lvl"] = str(best[1])
+            tr.a["dpc_tf"] = best[2]
         self._persist(tr, "A", tr.a, now_ms)
         if best is None:
             return None
         return self._warn_item(tr, "DEPTH", self._depth_text(tr, best[1], best[2]), now_ms)
+
+    def _depth_touch(self, tr: ZoneTracker, tick: Tick, now_ms: int) -> dict | None:
+        """One ping when the deep wall (the 🧲 level) is finally TOUCHED — also after the
+        zone is already dead (SL/invalidated/expired). The 27/28-Dec BTC night: the zone died
+        in the afternoon, price tapped the M30 wall 50309.91 at 19:00 and dropped ~2000 points
+        in silence. This alert is that missing ping — informational only, nothing is gated."""
+        lvl_s = tr.a.get("dpc_lvl")
+        if not lvl_s or tr.a.get("dpc_hit"):
+            return None
+        lvl = _d(lvl_s)
+        f = tr.f()
+        px = tick.bid if f > 0 else tick.ask
+        if (f > 0 and px > lvl) or (f < 0 and px < lvl):
+            return None
+        tr.a["dpc_hit"] = 1
+        self._persist(tr, "A", tr.a, now_ms)
+        return self._warn_item(tr, "DEPTHHIT", self._depth_hit_text(tr, lvl), now_ms)
+
+    def _depth_hit_text(self, tr: ZoneTracker, lvl: Decimal) -> str:
+        f = tr.f()
+        kind = "fund" if f > 0 else "majë"
+        tf = str(tr.a.get("dpc_tf") or "M30")
+        return "\n".join([
+            f"🧲 Muri i thellë u prek — {'BLEJ' if f > 0 else 'SHIT'} {tr.symbol}",
+            f"Çmimi preku {fmt_price(lvl, tr.digits)} ({kind} {tf}) — niveli i thellë "
+            f"përtej zonës së regjistruar.",
+            "Sweep-i i vërtetë ndodhi: vëzhgo refuzimin — moment klasik për analizë "
+            "të re (v6) dhe për lëvizjen reale.",
+            "Vetëm informacion — vendos vetë.",
+            f"ID: {tr.setup_id} · v{tr.setup_version}",
+        ])
 
     def _depth_text(self, tr: ZoneTracker, level, tf: str) -> str:
         f = tr.f()
