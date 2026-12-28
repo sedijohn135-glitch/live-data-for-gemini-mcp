@@ -60,7 +60,13 @@ def mode_text() -> str:
     """The /modi answer: which mode is active, when it was chosen, where it is stored."""
     ms = _mode_store()
     info = ms.mode_info()
-    if info["mode"] == ms.MODE_LIR:
+    if info["mode"] == ms.MODE_MES:
+        head = ("Modi aktiv: ⚖️ MES (lir + konfirmim me qiri të mbyllur)\n"
+                "Gjithçka e /lir mbetet e plotë (modelet A–F, pa orë/lajme/HTF/RR të vjetrat). "
+                "SHTESË: modelet R (refuzim me bisht) dhe T (thyerje strukture) mbi qirinj të mbyllur "
+                "(M5 për BTC, M1 për të tjerët) me gardhe: RR ≥ 1.0 drejt TP1, pa 🟢 ±15 min rreth lajmeve, "
+                "kufi anti-ndjekje +0.3×ATR. Një 🟢 për zonë — kush konfirmon i pari.")
+    elif info["mode"] == ms.MODE_LIR:
         head = ("Modi aktiv: 🕊️ LIR (i lirë)\n"
                 "Sistemi i vjetër punon pa orë/session/pushimin e NY/weekend, pa lajme, pa drejtim/HTF, "
                 "pa minimumet RR dhe kufijtë e SL, pa limitin e prekjeve/'zona e konsumuar' dhe pa rregullat e bishtit 3×/doji. "
@@ -69,19 +75,31 @@ def mode_text() -> str:
         head = "Modi aktiv: 🧱 VJETER\nBoti punon saktësisht si më parë (sistemi i plotë me të gjitha kontrollat, pa modelet A/B)."
     when = info.get("updated_at") or "— (e parazgjedhur pas merge)"
     return (f"{head}\nZgjedhja e fundit: {when}\nRuajtja: {info['file']}\n\n"
-            "Komandat: /vjeter · /lir · /modi")
+            "Komandat: /vjeter · /lir · /mes · /modi")
 
 
 async def switch_mode(cmd, send) -> None:
-    """Owner switches /vjeter ↔ /lir. Persisted in DATA_DIR (mode.json); nothing is deleted:
-    active zones stay, nothing is re-sent, today's messages stay untouched."""
+    """Owner switches /vjeter ↔ /lir ↔ /mes. Persisted in DATA_DIR (mode.json); nothing is
+    deleted: active zones stay, nothing is re-sent, today's messages stay untouched."""
     ms = _mode_store()
     from zf_v6.lir import tirana_stamp
-    mode = ms.MODE_VJETER if cmd == "/vjeter" else ms.MODE_LIR
+    mode = {"/vjeter": ms.MODE_VJETER, "/mes": ms.MODE_MES}.get(cmd, ms.MODE_LIR)
     now = int(time.time() * 1000)
     info = ms.set_mode(mode, now, updated_at=tirana_stamp(now))
     log.info("owner switched mode to %s via %s", info["mode"], cmd)
-    if mode == ms.MODE_LIR:
+    if mode == ms.MODE_MES:
+        body = ("⚖️ Modi MES aktiv.\n"
+                "Gjithçka e /lir vazhdon pa ndryshim (modelet A–F, zonat aktive, 🧲/🎣/🧱 njoftimet).\n"
+                "SHTESË — dy modele me qiri të MBYLLUR (M5 për BTC, M1 për të tjerët):\n"
+                "R — refuzim me bisht: qiri prek zonën (nga 3 të parët), range ≥ 0.5×ATR, "
+                "bishti ≥ 40% e range-it, mbyllja në gjysmën e sipërme.\n"
+                "T — thyerje strukture: mbyllje mbi majën e mikro-strukturës me trup ≥ 0.3×ATR, "
+                "brenda 15 qirinjve nga prekja.\n"
+                "Gardhet e tyre: RR ≥ 1.0 drejt TP1 · pa 🟢 ±15 min rreth lajmeve (pritet, s'humbet) · "
+                "kufi anti-ndjekje +0.3×ATR mbi qirin.\n"
+                "Një 🟢 për zonë mbetet rregull — kush konfirmon i pari (i vjetri, A–F, R ose T).\n"
+                "Boti NUK hap asnjë urdhër në MT5 — ekzekutimi është manual.")
+    elif mode == ms.MODE_LIR:
         body = ("🕊️ Modi LIR aktiv.\n"
                 "Të hequra: orë/session/pushimi i NY/weekend · lajmet · drejtimi/HTF (d1/h4/h1) · "
                 "RR minimumet (TP1 2R, DOL 3R) dhe kufijtë e SL · limiti i prekjeve/'PDA e konsumuar' · "
@@ -197,6 +215,7 @@ async def handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=None)
     cmd = words[0].split("@", 1)[0].lower()
     if cmd in ("/start", "/ndihme"):
         await send("Komandat private:\n/vjeter — boti punon saktësisht si më parë\n/lir — mënyra e lirë (pa orë/lajme/HTF/RR; modelet A dhe B)\n"
+                   "/mes — lir + modelet R/T me qiri të mbyllur (RR ≥ 1, lajmet ±15 min, anti-ndjekje)\n"
                    "/modi — cili mënyrë është aktiv tani\n/watch — watch-et aktive\n/setupet — lista e ID-ve\n/anulo V6 XAUUSD ose /anulo V13 XAUUSD — "
                    "ndalon watch-et e atij burimi dhe simboli\n/eksporto SETUP_ID — mesazhet e arkivuara.\n"
                    "Diagnostika read-only v6.1:\n"
@@ -206,6 +225,8 @@ async def handle(update, chat_id, root, clear_v6, clear_v13, send, v6_diag=None)
         await switch_mode("/vjeter", send)
     elif cmd == "/lir":
         await switch_mode("/lir", send)
+    elif cmd == "/mes":
+        await switch_mode("/mes", send)
     elif cmd == "/modi":
         await send(mode_text())
     elif cmd == "/v6status":

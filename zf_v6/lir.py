@@ -128,6 +128,17 @@ LIR_SETTINGS: dict[str, object] = {
     "f_arm_ttl_s": 60,
     # Messages
     "wait_update_minutes": 15,     # ⏳ status updates: max one per 15 min, only when changed
+    # /mes closed-candle models R and T (trigger TF: M5 for BTC*, M1 otherwise)
+    "mes_valid_candles": 3,        # R: only the first 3 trigger-TF candles touching the zone
+    "mes_over_atr": "0.3",         # anti-chase: entry no higher than candle high + 0.3×ATR
+    "mes_min_rr": "1.0",           # RR to TP1 at the emission price must be >= 1.0
+    "mes_news_minutes": 15,        # no 🟢 within ±15 min of a calendar event (hold, not drop)
+    "mes_arm_ttl_s": 300,          # an armed R/T signal lives at most 300 s
+    "r_min_range_atr": "0.5",      # R: candle range >= 0.5×ATR of the trigger TF
+    "r_wick_share": "0.4",         # R: rejection wick >= 40% of the candle range
+    "t_struct_candles": 3,         # T: structure = highest high of the last 3 closed candles
+    "t_max_candles": 15,           # T: the break must come within 15 candles of the touch
+    "t_body_atr": "0.3",           # T: break candle body >= 0.3×ATR of the trigger TF
 }
 
 # SL pip unit per symbol for "SL (edhe pips)" in the ticket. Gold: the authorized fixed
@@ -506,6 +517,48 @@ def f_arm_ttl_s() -> int:
 
 def wait_update_minutes() -> int:
     return _int("wait_update_minutes")
+
+
+# -- /mes closed-candle models R and T ---------------------------------------------------
+
+def mes_valid_candles() -> int:
+    return _int("mes_valid_candles")
+
+
+def mes_over_atr() -> Decimal:
+    return _dec("mes_over_atr")
+
+
+def mes_min_rr() -> Decimal:
+    return _dec("mes_min_rr")
+
+
+def mes_news_minutes() -> int:
+    return _int("mes_news_minutes")
+
+
+def mes_arm_ttl_s() -> int:
+    return _int("mes_arm_ttl_s")
+
+
+def r_min_range_atr() -> Decimal:
+    return _dec("r_min_range_atr")
+
+
+def r_wick_share() -> Decimal:
+    return _dec("r_wick_share")
+
+
+def t_struct_candles() -> int:
+    return _int("t_struct_candles")
+
+
+def t_max_candles() -> int:
+    return _int("t_max_candles")
+
+
+def t_body_atr() -> Decimal:
+    return _dec("t_body_atr")
 
 
 # ----------------------------------------------------------------------------------
