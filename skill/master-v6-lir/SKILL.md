@@ -41,6 +41,7 @@ The user trades the zones of the NO TRADE scenarios, so every NO TRADE carries t
 
   - 🅰️ is the side the thesis favours, 🅱️ the other side: one LONG and one SHORT. A scenario is the next Zero Float Entry prepared in advance, at the single real institutional zone price has not reached yet or with a trigger that has not printed yet. Build it with the rules of Format A: PDA, model, entry, SL beyond the trap extreme + spread within the instrument's SL rules, TPs from the liquidity map. Every price is exact, from the data.
   - If one side has no valid real zone, its block says so in one line, with the reason.
+  - **Skenari ⚡ TAKTIK (opsional, i treti, Rank 3):** VETËM kur asnjëra nga dy Zonat Reale s'është prekur ende DHE çmimi aktual qëndron në mes të rangut, larg të dyjave. Atëherë shto NJË skenar të tretë në anën e tezës (ana 🅰️): zona = kandidati më i mirë që Auditimi i Thellësisë e skartoi si IDM në atë anë (ankorë STRONG e paprekur më afër çmimit — p.sh. session high/low, M30/H1 swing, FVG e pamitiguar). Fushat identike me 🅰️/🅱️ (trigger i plotë Sweep → Displacement → MSS, SL strukturor + spread, TP te likuiditeti, pa minimum RR), por me `Rank: 3rd (TAKTIK)` dhe me rreshtin e detyrueshëm të paralajmërimit: `⚠️ IDM risk: pool i paprekur [niveli] brenda 2× lartësisë përtej buzës së largët — prit konfirmimin e plotë; zona mund të shpohet drejt pool-it të thellë.` Regjistrohet si kontratë e tretë me `scenario_priority: 3` (i njëjti `created_at` i analizës). Ky skenar NUK e zëvendëson dhe NUK e dobëson asnjërën Zonë Reale — është shtesë për lëvizjet brenda rangut. Nëse në anën e tezës s'u skartua asnjë kandidat me ankorë STRONG, mos e shto fare (asnjë zonë e sajuar sa për të mbushur kartën).
   - The scenarios are projected plans, not a Zero Float Entry: rule 13 and CHECK 4 still hold. A zone touch alone is never confirmation.
   - A side that already reached TP1, crossed its SL / invalid level or expired is not shown as a fresh opportunity.
   - A NO TRADE caused by spread, a missing trigger or an incomplete Collection still carries the scenarios, and they are registered (Addition 4). Only the immediate entry is blocked.
@@ -80,6 +81,10 @@ valid_until: [ISO-8601, offset NY]
 Re-evaluation: [kushti]
 Invalid: [mbyllje qiri + TF përtej nivelit]
 🅱️ SKENARI [ana tjetër] — [të njëjtat fusha, ose NO VALID REAL ZONE + arsyeja]
+⚡ SKENARI TAKTIK [ana e tezës] — [vetëm kur plotësohen kushtet e rregullit ⚡; përndryshe hiqet rreshti]
+Zona Reale: [low–high] | PDA: [tipi + TF] | Rank: 3rd (TAKTIK)
+⚠️ IDM risk: pool i paprekur [niveli] brenda 2× lartësisë — prit konfirmimin e plotë
+[të njëjtat fusha të tjera si 🅰️]
 📋 RATIONALE (1–5): HTF + DOL · kurthi · pse NO TRADE tani · pse këto dy zona
 ════════════════════════════════════════
 ```
@@ -213,6 +218,7 @@ Before every `watch_v6` call, call `get_v6_contract_schema` to distinguish thesi
 7.  Before submission, self-check:
     
       - Future sweep appears only in `collection_requirements`/trap fields, not `relevant_htf_conditions`.
+      - A ⚡ TAKTIK contract (when present) carries `scenario_priority: 3`, the same analysis `created_at`, and never weakens or replaces the two real-zone contracts.
       - No `objective_collected` / `objective_hit` / `original_objective_hit` prerequisite unless that event has ALREADY happened at registration time.
       - `htf_available` is absent from both `relevant_htf_conditions` and `thesis_invalidation_conditions`.
       - No unsupported descriptive fact keys are present.
