@@ -1759,8 +1759,10 @@ def _lir_ab_tick(symbol: str, tick: ZFTick | None, now: int, bars_by_tf: dict | 
         return
     try:
         runner.sync(now)
-        bars = bars_by_tf if bars_by_tf is not None else _ZF_RUNTIME["cache"].bars_by_tf(symbol, now)
-        if runner.on_tick(symbol, tick, bars, now, ct.ready.is_set()):
+        cache = _ZF_RUNTIME["cache"]
+        bars = bars_by_tf if bars_by_tf is not None else cache.bars_by_tf(symbol, now)
+        news_ev = cache.get_news() if zf_mode_store.mes_active() else None
+        if runner.on_tick(symbol, tick, bars, now, ct.ready.is_set(), news_events=news_ev):
             _zf_notify_dispatch()
     except Exception:
         log.exception("lir zone models A/B failed for %s", symbol)

@@ -1,11 +1,14 @@
 """The /vjeter ↔ /lir switch, stored in DATA_DIR (no deploy, no new env variables).
 
-Modes (owner-selectable only, via the private Telegram commands /vjeter, /lir, /modi):
+Modes (owner-selectable only, via the private Telegram commands /vjeter, /lir, /mes, /modi):
 - "vjeter" (default): the bot works exactly as it does today (commit e7bceb1), with today's
   messages, WITHOUT the zone models A and B.
 - "lir": everything of the /lir spec — the removed checks (clock/session/news/HTF/RR/SL-limits/
   touch-limit/PDA-consumed/shadow-delta), the relaxed contract acceptance, the Albanian emoji
   messages and the independent zone models A and B.
+- "mes": everything of /lir (lir_active() stays True) PLUS the closed-candle confirmation
+  models R (refuzim me bisht) and T (thyerje strukture) with their own sanity guards
+  (min RR, news window, anti-chase cap). Switching back to /lir simply stops R/T.
 
 The choice is a small JSON file inside DATA_DIR (mode.json). After a merge/deploy it starts as
 "vjeter" (missing/corrupt file -> default). Switching never deletes anything: the SQLite zones,
@@ -24,7 +27,8 @@ log = logging.getLogger("prices")
 
 MODE_VJETER = "vjeter"
 MODE_LIR = "lir"
-MODES = (MODE_VJETER, MODE_LIR)
+MODE_MES = "mes"
+MODES = (MODE_VJETER, MODE_LIR, MODE_MES)
 DEFAULT_MODE = MODE_VJETER
 MODE_FILENAME = "mode.json"
 _CACHE_TTL_MS = 1000
@@ -83,8 +87,13 @@ def current_mode() -> str:
 
 
 def lir_active() -> bool:
-    """True only in /lir. Checked on every evaluation; safe and cheap."""
-    return current_mode() == MODE_LIR
+    """True in /lir AND /mes (mes = lir + the R/T models). Checked on every evaluation."""
+    return current_mode() in (MODE_LIR, MODE_MES)
+
+
+def mes_active() -> bool:
+    """True only in /mes — gates the closed-candle models R and T, nothing else."""
+    return current_mode() == MODE_MES
 
 
 def mode_info() -> dict:
@@ -92,7 +101,8 @@ def mode_info() -> dict:
     mode = _normalize(payload.get("mode"))
     return {
         "mode": mode,
-        "lir": mode == MODE_LIR,
+        "lir": mode in (MODE_LIR, MODE_MES),
+        "mes": mode == MODE_MES,
         "updated_at_ms": payload.get("updated_at_ms"),
         "updated_at": payload.get("updated_at"),
         "file": str(mode_file()),

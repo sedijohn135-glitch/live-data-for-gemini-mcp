@@ -58,6 +58,17 @@ Models C-F share one set of conventions (flipped BUY-terms space, S = raw spread
     +max(0.05×ATR_prev, 0.5×S_ref) held 1 s / 2 quotes within 90 s of the close;
   - an armed signal disarms below its floor or after its TTL; confirmation needs the price inside
     the model's entry region of the zone (otherwise one ↩️ per arming).
+
+/mes adds the closed-candle models R and T (they run ONLY in /mes; /lir stays bit-identical):
+  - trigger TF: M5 for BTC*, M1 otherwise; both judge CLOSED candles only (no retro-evaluation);
+  - R (refuzim me bisht): a candle among the first 3 touching the zone, range >= 0.5×ATR,
+    rejection wick >= 40% of the range, close in the upper half and back inside/above the zone;
+  - T (thyerje strukture): after a touching candle, a close above the micro-structure high
+    (highest high of the last 3 candles at the touch) with a body >= 0.3×ATR, within 15 candles;
+  - shared guards at confirmation: RR to TP1 >= 1.0, no 🟢 within ±15 min of a calendar event
+    (hold, not drop), anti-chase cap = candle high + 0.3×ATR (one ↩️ if the price ran away);
+  - same once-per-zone registry, same 🟡 late-confirms, same point-3 dispatch revalidation
+    (the R/T dispatch band is [arm floor, anti-chase cap] instead of the registered zone).
 """
 from __future__ import annotations
 
@@ -65,7 +76,7 @@ import json
 import logging
 from decimal import Decimal
 
-from . import lir
+from . import lir, mode_store
 from .db import ZFDatabase
 from .decimal_utils import fmt_price, to_decimal
 from .market_feed import Bar, Tick, closed_only
@@ -81,6 +92,8 @@ SOURCE_MODEL_C = "MODEL_C"
 SOURCE_MODEL_D = "MODEL_D"
 SOURCE_MODEL_E = "MODEL_E"
 SOURCE_MODEL_F = "MODEL_F"
+SOURCE_MODEL_R = "MODEL_R"
+SOURCE_MODEL_T = "MODEL_T"
 FIRST_CONFIRMER_OLD = "OLD"  # tr.emitted_by value when the old system confirmed first
 
 MODEL_A_LABEL = "A"
@@ -89,20 +102,25 @@ MODEL_C_LABEL = "C"
 MODEL_D_LABEL = "D"
 MODEL_E_LABEL = "E"
 MODEL_F_LABEL = "F"
+MODEL_R_LABEL = "R"
+MODEL_T_LABEL = "T"
 MODEL_LABELS = (MODEL_A_LABEL, MODEL_B_LABEL, MODEL_C_LABEL, MODEL_D_LABEL,
-                MODEL_E_LABEL, MODEL_F_LABEL)
+                MODEL_E_LABEL, MODEL_F_LABEL, MODEL_R_LABEL, MODEL_T_LABEL)
 MODEL_CF_LABELS = (MODEL_C_LABEL, MODEL_D_LABEL, MODEL_E_LABEL, MODEL_F_LABEL)
+MODEL_RT_LABELS = (MODEL_R_LABEL, MODEL_T_LABEL)  # /mes only
 MODEL_B_TEXT = "B — ritest + 3 kuota lart"
 
 SOURCE_OF_MODEL = {
     MODEL_A_LABEL: SOURCE_MODEL_A, MODEL_B_LABEL: SOURCE_MODEL_B,
     MODEL_C_LABEL: SOURCE_MODEL_C, MODEL_D_LABEL: SOURCE_MODEL_D,
     MODEL_E_LABEL: SOURCE_MODEL_E, MODEL_F_LABEL: SOURCE_MODEL_F,
+    MODEL_R_LABEL: SOURCE_MODEL_R, MODEL_T_LABEL: SOURCE_MODEL_T,
 }
 MODEL_OF_SOURCE = {
     SOURCE_MODEL_A: MODEL_A_LABEL, SOURCE_MODEL_B: MODEL_B_LABEL,
     SOURCE_MODEL_C: MODEL_C_LABEL, SOURCE_MODEL_D: MODEL_D_LABEL,
     SOURCE_MODEL_E: MODEL_E_LABEL, SOURCE_MODEL_F: MODEL_F_LABEL,
+    SOURCE_MODEL_R: MODEL_R_LABEL, SOURCE_MODEL_T: MODEL_T_LABEL,
 }
 
 # The old system stops evaluating these two states, but A and B keep following the zone and
@@ -192,18 +210,22 @@ class ZoneTracker:
         self.d = self._default_d()
         self.e = self._default_e()
         self.f_m = self._default_f_m()
+        self.r = self._default_r()
+        self.t = self._default_t()
         if saved:
             defaults = {"A": self._default_a(), "B": self._default_b(), "C": self._default_c(),
-                        "D": self._default_d(), "E": self._default_e(), "F": self._default_f_m()}
-            attrs = {"A": "a", "B": "b", "C": "c", "D": "d", "E": "e", "F": "f_m"}
+                        "D": self._default_d(), "E": self._default_e(), "F": self._default_f_m(),
+                        "R": self._default_r(), "T": self._default_t()}
+            attrs = {"A": "a", "B": "b", "C": "c", "D": "d", "E": "e", "F": "f_m",
+                     "R": "r", "T": "t"}
             for model, saved_state in saved.items():
                 if model in defaults and isinstance(saved_state, dict):
                     setattr(self, attrs[model], {**defaults[model], **saved_state})
 
     def state_of(self, model: str) -> dict:
-        """The persisted state dict of one model label ('A' … 'F')."""
+        """The persisted state dict of one model label ('A' … 'F', 'R', 'T')."""
         return {"A": self.a, "B": self.b, "C": self.c, "D": self.d,
-                "E": self.e, "F": self.f_m}[model]
+                "E": self.e, "F": self.f_m, "R": self.r, "T": self.t}[model]
 
     # -- persisted state shapes (flipped BUY-terms space; Decimals as strings) -------------
     @staticmethod
@@ -250,6 +272,19 @@ class ZoneTracker:
                 "armed_ts_ms": None, "arm_floor": None, "arm_ttl_s": None, "arm_brk": None,
                 "deadline_ms": None, "hold_since_ms": None, "hold_n": 0}
 
+    # -- /mes models R and T (closed candles on the trigger TF: M5 for BTC*, M1 otherwise) --
+    @staticmethod
+    def _default_r() -> dict:
+        return {"phase": "IDLE", "last_eval_candle_ts": None, "touch_n": 0, "warned": False,
+                "armed_ts_ms": None, "arm_floor": None, "arm_cap": None, "arm_ttl_s": None,
+                "atr": None}
+
+    @staticmethod
+    def _default_t() -> dict:
+        return {"phase": "IDLE", "last_eval_candle_ts": None, "struct": None, "n": 0,
+                "warned": False, "armed_ts_ms": None, "arm_floor": None, "arm_cap": None,
+                "arm_ttl_s": None, "atr": None}
+
     def refresh(self, row: dict) -> None:
         """Status change (e.g. into NEEDS_REANALYSIS) — the zone stays, metadata updates."""
         self.status = row["engine_status"]
@@ -290,6 +325,7 @@ class ZoneModelRunner:
         self._cf_env: dict[str, dict] = {}                    # envelope: last p, ts, spreads
         self._cf_quotes: dict[str, dict] = {}                 # quote changes per closed M1 candle
         self._bars_m5: dict[str, list[Bar]] = {}              # latest closed M5 bars (obstacle map)
+        self._news: list = []                                 # calendar events for the /mes guard
 
     # -- persistence -----------------------------------------------------------------------
     def attach(self, row: dict) -> ZoneTracker:
@@ -392,9 +428,10 @@ class ZoneModelRunner:
 
     # -- per-tick entry --------------------------------------------------------------------
     def on_tick(self, symbol: str, tick: Tick, bars_by_tf: dict[str, list[Bar]], now_ms: int,
-                connected: bool) -> list[dict]:
+                connected: bool, news_events: list | None = None) -> list[dict]:
         """Evaluate every tracked zone of `symbol` on one price. Returns newly enqueued rows."""
         out: list[dict] = []
+        self._news = news_events if news_events is not None else getattr(self, "_news", [])
         if not connected or tick is None or tick.bid <= 0 or tick.ask <= 0:
             return out
         bars_m1 = closed_only(bars_by_tf.get("M1") or [], now_ms)
@@ -443,6 +480,11 @@ class ZoneModelRunner:
             item = self._step_cf(tr, tick, atr, bars_m1, now_ms)
             if item is not None:
                 out.append(item)
+                continue
+            if mode_store.mes_active():  # /mes only: the closed-candle models R and T
+                item = self._step_rt(tr, tick, bars_m1, bars_m5, now_ms)
+                if item is not None:
+                    out.append(item)
         return out
 
     # -- A/B-owned cancellation (the old system no longer evaluates these rows) -------------
@@ -1365,6 +1407,227 @@ class ZoneModelRunner:
             st["hold_since_ms"], st["hold_n"] = env["ts"], 1
         self._persist(tr, MODEL_F_LABEL, st, env["now_ms"])
 
+    # -- /mes MODELS R and T (closed candles on the trigger TF; alerting only) ---------------
+    # R — refuzim me bisht: one closed trigger-TF candle (M5 for BTC*, M1 otherwise) that
+    #     touches the zone among the first `mes_valid_candles` touching candles, with range
+    #     >= 0.5×ATR, a rejection wick >= 40% of the range and a close in the upper half.
+    # T — thyerje strukture: after a touching candle, a closed candle within `t_max_candles`
+    #     whose close breaks the micro-structure high (the highest high of the last
+    #     `t_struct_candles` candles at the touch) with a body >= 0.3×ATR.
+    # Both arm a [floor, cap] band and confirm on a tick inside it, guarded by RR >= 1.0 to
+    # TP1, the ±15 min news window (hold, not drop) and the anti-chase cap (+0.3×ATR).
+    def _rt_tf(self, tr: ZoneTracker) -> tuple[str, int]:
+        return ("M5", 5 * MIN_MS) if tr.symbol.startswith("BTC") else ("M1", MIN_MS)
+
+    def _rt_atr_prev(self, bars: list[Bar], idx: int, tf_ms: int) -> Decimal | None:
+        """ATR of the `atr_period` contiguous candles BEFORE bars[idx] (fail-closed)."""
+        period = lir.atr_period()
+        if idx < period:
+            return None
+        window = bars[idx - period:idx + 1]
+        for prev, cur in zip(window, window[1:]):
+            if cur.open_ms - prev.open_ms != tf_ms:
+                return None
+        atr = sum((b.high - b.low for b in window[:-1]), Decimal("0")) / Decimal(period)
+        return atr if atr > 0 else None
+
+    def _step_rt(self, tr: ZoneTracker, tick: Tick, bars_m1: list[Bar], bars_m5: list[Bar],
+                 now_ms: int) -> dict | None:
+        tf, tf_ms = self._rt_tf(tr)
+        bars = sorted(bars_m5 if tf == "M5" else bars_m1, key=lambda b: b.open_ms)
+        if not bars:
+            return None
+        for step, model in ((self._step_r, MODEL_R_LABEL), (self._step_t, MODEL_T_LABEL)):
+            item = step(tr, tr.state_of(model), tick, bars, tf, tf_ms, now_ms)
+            if item is not None:
+                return item
+        return None
+
+    def _step_r(self, tr: ZoneTracker, st: dict, tick: Tick, bars: list[Bar], tf: str,
+                tf_ms: int, now_ms: int) -> dict | None:
+        phase = str(st.get("phase"))
+        if phase == "DONE":
+            return None
+        if phase == "ARMED":
+            return self._rt_confirm(tr, MODEL_R_LABEL, st, tick, tf, now_ms)
+        f = tr.f()
+        top, bottom = tr.top_bottom()
+        if st.get("last_eval_candle_ts") is None:
+            st["last_eval_candle_ts"] = int(bars[-1].open_ms)  # no retro-evaluation
+            self._persist(tr, MODEL_R_LABEL, st, now_ms)
+            return None
+        fresh = [b for b in bars if b.open_ms > int(st["last_eval_candle_ts"])]
+        if not fresh:
+            return None
+        for candle in fresh:
+            st["last_eval_candle_ts"] = int(candle.open_ms)
+            if candle.open_ms < tr.created_ms:
+                continue
+            l = _bar_low_flipped(candle, f)
+            if l > top:
+                continue  # this candle never touched the zone
+            st["touch_n"] = int(st.get("touch_n") or 0) + 1
+            if int(st["touch_n"]) > lir.mes_valid_candles():
+                continue  # only the FIRST N touching candles may confirm (freshness guard)
+            idx = bars.index(candle)
+            atr_prev = self._rt_atr_prev(bars, idx, tf_ms)
+            if atr_prev is None:
+                continue
+            o, c = f * candle.open, f * candle.close
+            h = _bar_high_flipped(candle, f)
+            rng = h - l
+            if rng <= 0 or rng < lir.r_min_range_atr() * atr_prev:
+                continue
+            if c < bottom:
+                continue  # it must close back inside/above the zone
+            wick = min(o, c) - l
+            if wick < lir.r_wick_share() * rng or (c - l) / rng < Decimal("0.5"):
+                continue
+            st["phase"] = "ARMED"
+            st["armed_ts_ms"] = int(candle.close_ms)
+            st["arm_floor"] = _dec_str(l + wick / 2)
+            st["arm_cap"] = _dec_str(h + lir.mes_over_atr() * atr_prev)
+            st["arm_ttl_s"] = lir.mes_arm_ttl_s()
+            st["atr"] = _dec_str(atr_prev)
+            st["warned"] = False
+        self._persist(tr, MODEL_R_LABEL, st, now_ms)
+        if str(st.get("phase")) == "ARMED":
+            return self._rt_confirm(tr, MODEL_R_LABEL, st, tick, tf, now_ms)
+        return None
+
+    def _step_t(self, tr: ZoneTracker, st: dict, tick: Tick, bars: list[Bar], tf: str,
+                tf_ms: int, now_ms: int) -> dict | None:
+        phase = str(st.get("phase"))
+        if phase == "DONE":
+            return None
+        if phase == "ARMED":
+            return self._rt_confirm(tr, MODEL_T_LABEL, st, tick, tf, now_ms)
+        f = tr.f()
+        top, _bottom = tr.top_bottom()
+        if st.get("last_eval_candle_ts") is None:
+            st["last_eval_candle_ts"] = int(bars[-1].open_ms)  # no retro-evaluation
+            self._persist(tr, MODEL_T_LABEL, st, now_ms)
+            return None
+        fresh = [b for b in bars if b.open_ms > int(st["last_eval_candle_ts"])]
+        if not fresh:
+            return None
+        for candle in fresh:
+            st["last_eval_candle_ts"] = int(candle.open_ms)
+            if candle.open_ms < tr.created_ms:
+                continue
+            idx = bars.index(candle)
+            l = _bar_low_flipped(candle, f)
+            h = _bar_high_flipped(candle, f)
+            o, c = f * candle.open, f * candle.close
+            phase = str(st.get("phase"))
+            if phase == "IDLE":
+                if l <= top:  # first touch: freeze the micro-structure above the zone
+                    k = lir.t_struct_candles()
+                    highs = [_bar_high_flipped(b, f) for b in bars[max(0, idx - k + 1):idx + 1]]
+                    st["phase"] = "WAIT"
+                    st["struct"] = _dec_str(max(highs))
+                    st["n"] = 0
+                continue
+            if phase == "WAIT":
+                st["n"] = int(st.get("n") or 0) + 1
+                if int(st["n"]) > lir.t_max_candles():
+                    st["phase"], st["struct"], st["n"] = "IDLE", None, 0  # pattern expired
+                    continue
+                atr_prev = self._rt_atr_prev(bars, idx, tf_ms)
+                if atr_prev is None:
+                    continue
+                struct = Decimal(str(st["struct"]))
+                if c > struct and (c - o) >= lir.t_body_atr() * atr_prev:
+                    st["phase"] = "ARMED"
+                    st["armed_ts_ms"] = int(candle.close_ms)
+                    st["arm_floor"] = _dec_str(struct)
+                    st["arm_cap"] = _dec_str(h + lir.mes_over_atr() * atr_prev)
+                    st["arm_ttl_s"] = lir.mes_arm_ttl_s()
+                    st["atr"] = _dec_str(atr_prev)
+                    st["warned"] = False
+        self._persist(tr, MODEL_T_LABEL, st, now_ms)
+        if str(st.get("phase")) == "ARMED":
+            return self._rt_confirm(tr, MODEL_T_LABEL, st, tick, tf, now_ms)
+        return None
+
+    def _rt_confirm(self, tr: ZoneTracker, model: str, st: dict, tick: Tick, tf: str,
+                    now_ms: int) -> dict | None:
+        """Shared /mes confirmation: floor/TTL discipline, then the sanity guards —
+        the ±news window (hold, not drop), the anti-chase cap and RR >= 1.0 to TP1."""
+        f = tr.f()
+        p = f * tick.bid
+        ts = int(tick.timestamp_ms or now_ms)
+        floor = Decimal(str(st["arm_floor"]))
+        cap = Decimal(str(st["arm_cap"]))
+        if p < floor or ts - int(st["armed_ts_ms"]) > int(st["arm_ttl_s"]) * 1000:
+            st["phase"] = "IDLE"  # under the floor or expired: disarm, the machine may re-arm
+            self._persist(tr, model, st, now_ms)
+            return None
+        if tr.emitted and not self._second_shot(tr):  # first 🟢 out: report once (🟡)
+            item = self._late_confirm(tr, model, self._rt_label(model, tf), tick, now_ms)
+            st["phase"] = "DONE"
+            self._persist(tr, model, st, now_ms)
+            return item
+        if self._news_near(now_ms):
+            return None  # hold inside the news window; the TTL keeps running
+        if p > cap:
+            if not st.get("warned"):
+                st["warned"] = True
+                self._persist(tr, model, st, now_ms)
+                return self._warn_item(tr, f"RTCHASE-{model}",
+                                       self._rt_chase_text(tr, model, tick), now_ms)
+            return None
+        entry = tick.ask if f > 0 else tick.bid
+        if not self._rr_ok(tr, entry):
+            return None
+        band = (floor, cap) if f > 0 else (-cap, -floor)
+        item = self._emit(tr, model, self._rt_label(model, tf), tick, now_ms,
+                          entry_band=band)
+        if item is not None:
+            st["phase"] = "DONE"
+            self._persist(tr, model, st, now_ms)
+        return item
+
+    def _news_near(self, now_ms: int) -> bool:
+        """True inside ±mes_news_minutes of any cached calendar event (R/T hold then)."""
+        win = lir.mes_news_minutes() * 60_000
+        for ev in self._news or []:
+            try:
+                if abs(int(ev.get("ms")) - now_ms) <= win:
+                    return True
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return False
+
+    def _rr_ok(self, tr: ZoneTracker, entry: Decimal) -> bool:
+        """RR to TP1 at the emission price must reach mes_min_rr (R/T only)."""
+        if not tr.tps:
+            return True
+        f = tr.f()
+        risk = f * entry - tr.sl_flipped()
+        reward = f * tr.tps[0] - f * entry
+        if risk <= 0 or reward <= 0:
+            return False
+        return (reward / risk) >= lir.mes_min_rr()
+
+    @staticmethod
+    def _rt_label(model: str, tf: str) -> str:
+        names = {MODEL_R_LABEL: "R — refuzim me bisht", MODEL_T_LABEL: "T — thyerje strukture"}
+        return f"{names[model]} (qiri {tf} i mbyllur)"
+
+    def _rt_chase_text(self, tr: ZoneTracker, model: str, tick: Tick) -> str:
+        word = "BLEJ" if tr.f() > 0 else "SHIT"
+        what = "refuzim me bisht" if model == MODEL_R_LABEL else "thyerje strukture"
+        return "\n".join([
+            f"↩️ Çmimi iku pa ne — Modeli {model} ({what}) {word} {tr.symbol}",
+            self._side_line(tr, tick),
+            f"Zona: {self._zone_line(tr)}",
+            f"Konfirmimi u krye, por çmimi kaloi kufirin anti-ndjekje "
+            f"(+{lir.mes_over_atr()}×ATR mbi qirin) — nuk ndjekim pas.",
+            "Vetëm informacion — prit kthimin ose analizë të re.",
+            f"ID: {tr.setup_id} · v{tr.setup_version}",
+        ])
+
     # -- emission / warnings -----------------------------------------------------------------
     def _live_delivery_enabled(self) -> bool:
         return bool(self.config.mode == "live" and self.config.live_enter_now_enabled)
@@ -1372,9 +1635,13 @@ class ZoneModelRunner:
     def _price_id(self, value: Decimal, tr: ZoneTracker) -> str:
         return fmt_price(value, tr.digits).replace(".", "_")
 
-    def _emit(self, tr: ZoneTracker, model: str, label: str, tick: Tick, now_ms: int) -> dict | None:
+    def _emit(self, tr: ZoneTracker, model: str, label: str, tick: Tick, now_ms: int,
+              entry_band: tuple[Decimal, Decimal] | None = None) -> dict | None:
         """One 🟢 HYR TANI per zone, whoever confirms first. The once-per-zone claim itself is
-        taken by the dispatcher right before transport (no duplicate is ever possible)."""
+        taken by the dispatcher right before transport (no duplicate is ever possible).
+        `entry_band` (raw low, raw high) overrides the dispatch revalidation band for the
+        /mes models R and T, whose confirmation can sit above the registered zone; the
+        ticket text always keeps the registered zone untouched."""
         second = tr.emitted and self._second_shot(tr)
         if tr.emitted and not second:
             return None
@@ -1428,8 +1695,8 @@ class ZoneModelRunner:
             "state": state,
             "attempts": 0,
             "telegram_text": text,
-            "valid_entry_low": zone_low,
-            "valid_entry_high": zone_high,
+            "valid_entry_low": fmt_price(entry_band[0], tr.digits) if entry_band else zone_low,
+            "valid_entry_high": fmt_price(entry_band[1], tr.digits) if entry_band else zone_high,
             "candidate_exec_price": fmt_price(price, tr.digits),
             "quote_side": quote_side,
             "confirmation_ts_ms": now_ms,
