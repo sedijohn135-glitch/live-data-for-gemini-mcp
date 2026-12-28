@@ -191,6 +191,8 @@ Before every `watch_v6` call, call `get_v6_contract_schema` to distinguish thesi
     Do NOT invent `d1_bias`, `h4_sweep_low_*_intact`, `htf_discount_reached`, or other descriptive fact keys unless the live schema explicitly documents them and the engine produces them.
     
     A missing fact becomes UNKNOWN. It is not evidence that the market thesis is bearish or bullish.
+    
+    **State facts are for the PRESENT, never for the future.** `objective_collected`, `objective_hit` and `original_objective_hit` may be required `equals: true` ONLY when the event has ALREADY happened at registration time. If the scenario's own trigger still waits for that collection (e.g. "pastrimi i 46842.65" before the entry sweep), the fact is False NOW and an `ALL_OF` prerequisite on it fails instantly and permanently → NEEDS_REANALYSIS at registration (observed live: BTCUSD-V6-20261228-0555-LONG-B). Encode that future clearing ONLY in `collection_requirements` (`required_sweep_levels`, `sweep_sequence`) / `trap_context`, and simply OMIT the fact from `relevant_htf_conditions`.
 
 5.  Build `relevant_htf_conditions` from the supplied thesis and scenario:
     
@@ -204,6 +206,7 @@ Before every `watch_v6` call, call `get_v6_contract_schema` to distinguish thesi
 7.  Before submission, self-check:
     
       - Future sweep appears only in `collection_requirements`/trap fields, not `relevant_htf_conditions`.
+      - No `objective_collected` / `objective_hit` / `original_objective_hit` prerequisite unless that event has ALREADY happened at registration time.
       - `htf_available` is absent from both `relevant_htf_conditions` and `thesis_invalidation_conditions`.
       - No unsupported descriptive fact keys are present.
       - Every comparator matches the actual fact type.
