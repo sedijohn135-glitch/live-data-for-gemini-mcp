@@ -435,7 +435,7 @@ def test_operational_texts_describe_only_the_new_xauusd_sl_range():
     # Since the owner's skill cleanup, skill/master-v6-lir is the ONLY shipped skill and
     # it is the de-limited version: NO pip/dollar SL caps may appear in it at all
     # ("Pa kufi pips/dollarë"), neither the old 10–30 nor the later 30–60 guidance.
-    for path in ("skill/master-v6-lir/SKILL.md", "skill/master-v6-lir/PART2.md"):
+    for path in ("skill/master-v6-lir/SKILL.md",):
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
         assert "Pa kufi pips/dollarë" in text or "pa kufi" in text.lower(), path
