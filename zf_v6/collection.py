@@ -10,7 +10,9 @@ Resolves Module 03 vs Module 05 circularity explicitly (C14):
 
 Collection Grading (Module 03.B & C09 conflict guard):
   A: 3/3 + HTF aligned
-  B: 3/3 + no HTF alignment (blocked if C09 requires HTF alignment for B!)
+  B: 3/3 + no HTF alignment (blocked if C09 requires HTF alignment for B —
+     EXCEPT in /lir and /mes, where the removed HTF checks never come back
+     through the contract's conflict map: Grade B is authorized there)
   C: 2/3 (BLOCKED — insufficient)
   D: <=1/3 (BLOCKED — invalid)
 """
@@ -698,7 +700,17 @@ def evaluate_collection(
         authorized = True
         reason = "Collection Grade A (3/3 ordered + HTF aligned)"
     elif grade == "B":
-        if c09_res == "ALLOW_CONFLICTED_HTF_WITH_GRADE_B":
+        lir_on = False
+        try:  # /lir and /mes: direction/HTF checks are removed — C09 must not reintroduce
+            from .mode_store import lir_active  # them through the contract's conflict map
+            lir_on = lir_active()
+        except Exception:
+            lir_on = False
+        if lir_on:
+            overall = "PASS"
+            authorized = True
+            reason = "Collection Grade B (3/3 ordered; LIR: HTF alignment requirement removed)"
+        elif c09_res == "ALLOW_CONFLICTED_HTF_WITH_GRADE_B":
             overall = "PASS"
             authorized = True
             reason = "Collection Grade B (3/3 ordered; HTF non-aligned explicitly allowed via C09)"

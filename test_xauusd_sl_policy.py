@@ -432,9 +432,13 @@ def test_spread_still_uses_contract_maximum_and_preserves_reward_dollars():
 
 
 def test_operational_texts_describe_only_the_new_xauusd_sl_range():
-    for path in ("skill/master-v6/SKILL.md", "skill/master-v6/PART2.md"):
+    # Since the owner's skill cleanup, skill/master-v6-lir is the ONLY shipped skill and
+    # it is the de-limited version: NO pip/dollar SL caps may appear in it at all
+    # ("Pa kufi pips/dollarë"), neither the old 10–30 nor the later 30–60 guidance.
+    for path in ("skill/master-v6-lir/SKILL.md", "skill/master-v6-lir/PART2.md"):
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
-        assert "30–60 pips ($3–$6)" in text, path
+        assert "Pa kufi pips/dollarë" in text or "pa kufi" in text.lower(), path
+        assert "30–60 pips ($3–$6)" not in text, path
         assert "10–30 pips" not in text, path
         assert "pip sipas brokerit" not in text, path
