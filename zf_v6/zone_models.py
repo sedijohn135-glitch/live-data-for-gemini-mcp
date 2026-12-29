@@ -1681,6 +1681,9 @@ class ZoneModelRunner:
         far = tr.zone_low if f > 0 else tr.zone_high
         extra.append(f"📐 DD normale: sweep i buzës së largët {fmt_price(far, tr.digits)} "
                      f"është i pritshëm — plani prishet vetëm te SL {fmt_price(tr.sl, tr.digits)}")
+        # The entry ticket always names its registration, so an old "forgotten" zone can be
+        # traced back to the exact analysis that created it (same line the 🟡/🧱 alerts carry).
+        extra.append(f"ID: {tr.setup_id} · v{tr.setup_version}")
         text = text + "\n" + "\n".join(extra)
         prefix = (f"{AB_OUTBOX_PREFIX}{tr.zone_key}:R2:{model}" if second
                   else f"{AB_OUTBOX_PREFIX}{tr.zone_key}:{model}")
