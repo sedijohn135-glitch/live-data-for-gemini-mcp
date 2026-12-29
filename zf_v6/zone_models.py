@@ -195,6 +195,12 @@ class ZoneTracker:
         self.sl = _d(lv["structural_sl"])
         self.tps = [_d(lv[k]) for k in ("tp1", "tp2", "tp3") if lv.get(k) is not None]
         self.invalidation = _d(lv["invalidation_level"])
+        # Extra registration details for the full-setup block of the 🟢 ticket (legacy rows
+        # may lack them — every field is optional and simply omitted from the text).
+        self.projected_entry = _d(lv["projected_entry"]) if lv.get("projected_entry") is not None else None
+        _pda = contract.get("pda_context") or {}
+        self.pda_type = _pda.get("pda_type")
+        self.pda_rank = _pda.get("pda_rank")
         ident = contract["identity"]
         self.created_ms = int(ident["created_at_ms"])
         self.valid_until_ms = ident.get("valid_until_ms")
@@ -1681,8 +1687,19 @@ class ZoneModelRunner:
         far = tr.zone_low if f > 0 else tr.zone_high
         extra.append(f"📐 DD normale: sweep i buzës së largët {fmt_price(far, tr.digits)} "
                      f"është i pritshëm — plani prishet vetëm te SL {fmt_price(tr.sl, tr.digits)}")
-        # The entry ticket always names its registration, so an old "forgotten" zone can be
-        # traced back to the exact analysis that created it (same line the 🟡/🧱 alerts carry).
+        # The entry ticket carries the FULL registered setup, so an old "forgotten" zone needs
+        # no digging through Gemini chats: registration time, projected entry, invalidation,
+        # PDA + rank, model — then the ID line the 🟡/🧱 alerts also carry.
+        setup_bits: list[str] = []
+        if tr.projected_entry is not None:
+            setup_bits.append(f"hyrja e projektuar {fmt_price(tr.projected_entry, tr.digits)}")
+        setup_bits.append(f"invalid {fmt_price(tr.invalidation, tr.digits)}")
+        if tr.pda_type:
+            setup_bits.append(f"PDA {tr.pda_type}" + (f" · rangu {tr.pda_rank}" if tr.pda_rank else ""))
+        if tr.old_model_label and not tr.old_model_label.startswith("#?"):
+            setup_bits.append(f"modeli {tr.old_model_label}")
+        extra.append(f"📋 Setupi i regjistruar më {lir.tirana_stamp(tr.created_ms)}: "
+                     + " · ".join(setup_bits))
         extra.append(f"ID: {tr.setup_id} · v{tr.setup_version}")
         text = text + "\n" + "\n".join(extra)
         prefix = (f"{AB_OUTBOX_PREFIX}{tr.zone_key}:R2:{model}" if second

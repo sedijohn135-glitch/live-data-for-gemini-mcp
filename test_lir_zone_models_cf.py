@@ -845,3 +845,19 @@ def test_cf_depth_wall_touch_pings_once_even_after_zone_death(tmp_path):
     assert "preku 2399.20 (fund M30)" in text and "analizë të re" in text
     assert runner.on_tick("XAUUSD", _tk(2399.10, B + 61 * MIN), {"M1": bars, "M5": kill},
                           B + 61 * MIN, connected=True) == []  # never twice
+
+
+def test_cf_ticket_carries_full_registered_setup_and_id(tmp_path):
+    """The 🟢 ticket names its registration completely: date, projected entry, invalidation,
+    PDA + rank, model and the ID line — so a forgotten zone needs no Gemini-chat digging."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    tr = runner.zones[zk]
+    item = runner._emit(tr, "A", "A — gracka + thyerje", _tk(2400.50, T0 + MIN), T0 + MIN)
+    assert item is not None
+    text = item["telegram_text"]
+    assert "📋 Setupi i regjistruar më " in text
+    assert "invalid " in text
+    assert f"ID: {tr.setup_id} · v{tr.setup_version}" in text
+    if tr.projected_entry is not None:
+        assert "hyrja e projektuar " in text
