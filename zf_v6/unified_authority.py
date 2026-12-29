@@ -746,7 +746,11 @@ class UnifiedV6Pipeline:
                 blocking.append(f"{key}={status}: {detail}")
 
         valid_until_ms = ident.get("valid_until_ms")
-        expired = valid_until_ms is not None and now_ms > valid_until_ms
+        past_due = valid_until_ms is not None and now_ms > valid_until_ms
+        # /lir & /mes: setups never time out. A zone dies ONLY by invalidation, SL/TP,
+        # NEEDS_REANALYSIS or supersession by the user's next analysis of the same symbol.
+        # /vjeter keeps the strict valid_until expiry exactly as before.
+        expired = past_due and not lir_active()
         sess = shared["session"]
         inv_res = shared["invalidation"]
         ilos_res = shared["ilos"]
@@ -763,7 +767,9 @@ class UnifiedV6Pipeline:
              PASS if model_res.get("support_status") == "IMPLEMENTED" else UNSUPPORTED,
              f"model #{model_res['model_id']} {model_res['model_name']} ({model_res.get('support_status', 'UNKNOWN')})")
         gate("U03_SETUP_NOT_EXPIRED", FAIL if expired else PASS,
-             f"expired at {ident['valid_until']}" if expired else "within valid_until")
+             f"expired at {ident['valid_until']}" if expired
+             else ("LIR: pa skadencë — zona jeton deri në zëvendësim ose invalidim" if past_due
+                   else "within valid_until"))
         gate("U04_BROKER_CONNECTED", PASS if connected else FAIL, "connected" if connected else "disconnected")
         gate("U05_FEED_AND_DATA_HEALTH", PASS if shared["feed_reliable"] else FAIL,
              "feed reliable" if shared["feed_reliable"] else ", ".join(shared["feed_issues"]))

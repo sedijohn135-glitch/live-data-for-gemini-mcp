@@ -233,16 +233,16 @@ If nothing qualifies: "NUK KA ZONË REALE" plus one reason. Never loosen rules t
 
 **5. Arrival.** Macro or Silver Bullet windows do not prove price will reach a zone. A full-body impulsive M5/M15 candle that pierces the zone with no slowing or rejection means no entry. A touch is never confirmation.
 
-**6. Invalidation is permanent.** If an M5 or M15 candle closes beyond the invalid level before the trigger, the zone is dead; a later return does not revive it. The full trigger must also print before `valid_until`, before TP1 is reached and before the projected SL is crossed. A missed signal is never chased.
+**6. Invalidation is permanent.** If an M5 or M15 candle closes beyond the invalid level before the trigger, the zone is dead; a later return does not revive it. The full trigger must print before TP1 is reached and before the projected SL is crossed. There is no time expiry: a zone lives until the user's next analysis supersedes it or invalidation kills it. A missed signal is never chased.
 
 ## 7. NO TRADE always carries scenarios
 
 The NO TRADE decision blocks only the immediate entry. Spread, a missing trigger or incomplete collection do not remove the scenarios.
 
 - 🅰️ = thesis side. 🅱️ = opposite side. One LONG and one SHORT, each a prepared Zero Float entry at a zone price has not reached, or whose trigger has not printed.
-- Each has: Real Zone, PDA and timeframe, rank, model, full trigger (M5 sweep → displacement + FVG → M1/M5 MSS → IFVG or not needed), projected entry, SL, TP1–TP3, RR, `valid_until` (default: next 17:00 New York, sooner if structure requires), re-analysis condition, invalidation candle and level.
+- Each has: Real Zone, PDA and timeframe, rank, model, full trigger (M5 sweep → displacement + FVG → M1/M5 MSS → IFVG or not needed), projected entry, SL, TP1–TP3, RR, `valid_until` (a schema formality only: set it to analysis time + 7 days; the service does NOT expire setups — a setup ends only by invalidation, SL/TP, or the user's next analysis superseding it), re-analysis condition, invalidation candle and level.
 - A projected SL uses the mapped structural invalidation, since the sweep has not happened. If the real sweep exceeds it, the scenario is void.
-- A side that already reached TP1, crossed its SL or invalidation, or expired is not presented as fresh.
+- A side that already reached TP1 or crossed its SL or invalidation is not presented as fresh.
 
 **⚡ Tactical (optional, third):** only when neither Real Zone has been touched AND price is mid-range, far from both. Use, on the thesis side, the best STRONG untouched anchor near price that was rejected as inducement. Same fields and full trigger, rank "3 (TAKTIK)", with the IDM warning. It never replaces or weakens 🅰️ or 🅱️. No strong anchor → omit it silently.
 
@@ -276,7 +276,7 @@ Applies to Format A (the Zero Float card, 11.2) and to every valid NO TRADE scen
 - `identity.strategy_version="MULTISNIPER07_v6.0"`, `identity.contract_version="6.1"`.
 - Unique setup ID per scenario, `setup_version=1`.
 - `scenario_priority`: A = 1, B = 2, Tactical = 3.
-- `created_at` and `valid_until`: ISO-8601 with New York offset. All scenarios of one analysis share the SAME `created_at`; a new analysis uses a later one. Never extend `valid_until` silently.
+- `created_at` and `valid_until`: ISO-8601 with New York offset. All scenarios of one analysis share the SAME `created_at`; a new analysis uses a later one. `valid_until` = analysis time + 7 days (formal only: the service does not expire setups; supersession and invalidation end them).
 - Zone, entry, SL, TPs, invalidation and trigger are identical to the card.
 
 ### 9.3 ILOS facts and future events
@@ -350,7 +350,7 @@ Separate what was observed from what is inferred. Never show candle tables, JSON
 - ✅ TP3: **[x]** · RR 1:[x]
 - ⏳ Prit: sweep **[x]** → shtytje → MSS [→ IFVG **[x]**]
 - ⛔ Prishet: mbyllje M5/M15 nën **[x]**
-- ⌛ Vlen deri: **[data, ora]**
+- ⌛ Vlen: deri në analizën e re ose invalidim
 - 🔁 Rianalizo nëse: [kushti]
 - 📌 [PDA + TF] · Rangu [1/2] · Modeli [n]
 
@@ -399,7 +399,7 @@ Separate what was observed from what is inferred. Never show candle tables, JSON
 - ✅ TP2: **[x]** · RR 1:[x]
 - ✅ TP3: **[x]** · RR 1:[x]
 - ⛔ Prishet: [mbyllja dhe niveli]
-- ⌛ Vlen deri: **[data, ora]**
+- ⌛ Vlen: deri në analizën e re ose invalidim
 - 🏅 Nota [A/B] · Rangu [1/2] · Modeli [n]
 
 ### 🪤 Kurthi dhe mbledhja
@@ -416,7 +416,7 @@ Separate what was observed from what is inferred. Never show candle tables, JSON
 ⚠️ Kjo s'është ende urdhër hyrjeje. Hyr vetëm me **REAL CONFIRMATION — ENTER NOW**.
 
 ### 11.3 Status report (`v6 status`)
-Call `get_v6_status`, and `get_confirmation_status` when useful. Report in a few Albanian lines per watch: symbol, side, zone, state, expiry, and whether a confirmation exists. No new analysis. If a confirmation is late or the price has passed: "⏭️ HYRJA U HUMB — MOS E NDIQ".
+Call `get_v6_status`, and `get_confirmation_status` when useful. Report in a few Albanian lines per watch: symbol, side, zone, state, and whether a confirmation exists. No new analysis. If a confirmation is late or the price has passed: "⏭️ HYRJA U HUMB — MOS E NDIQ".
 
 ### 11.4 Optional lot size
 Only if the user states a money risk (for example `v6 xau risk 20$`): lot = risk ÷ (SL distance × contract size), rounded DOWN to the broker's lot step. Take the contract size from the connector or the user; if unknown, use 100 oz for XAUUSD and tell him to verify it in MT5, and give no lot for other symbols. If even the minimum lot exceeds the risk, say so. Add one line under SL: "📦 Lot: **[x]**".

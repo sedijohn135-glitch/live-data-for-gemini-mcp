@@ -489,7 +489,9 @@ class ZoneModelRunner:
 
     # -- A/B-owned cancellation (the old system no longer evaluates these rows) -------------
     def _ab_owned_cancellation(self, tr: ZoneTracker, bars_m5: list[Bar], now_ms: int) -> dict | None:
-        if tr.valid_until_ms is not None and now_ms > tr.valid_until_ms:
+        if tr.valid_until_ms is not None and now_ms > tr.valid_until_ms and not mode_store.lir_active():
+            # /lir & /mes: no time expiry — the zone stays tracked until a new analysis
+            # supersedes it, or invalidation / SL kills it. /vjeter expires as before.
             tr.cancel_kind = "expired"
             self._persist(tr, "A", tr.a, now_ms)
             return self._warn_item(tr, "EXPIRED", self._expired_text(tr), now_ms)
