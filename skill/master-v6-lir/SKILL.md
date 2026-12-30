@@ -1,6 +1,6 @@
 ---
 name: master-v6-lir
-description: MULTISNIPER07 v6.0 (master v6), a trap-first ICT liquidity engine running on live IC Markets candles from the connected app "IC Markets Raw Data". Use whenever the user writes "v6 xau", "v6 btc", "v6 <symbol>" or "v6 status", with or without "IC Markets Raw Data" or "@IC Markets Raw Data" in the message. Returns a phone-friendly card in Albanian - either a Zero Float entry pending service confirmation, or NO TRADE with one LONG Real Zone and one SHORT Real Zone (entry, SL, TPs, invalidation). Plain "xau" or "btc" belongs to the V11 skill and "json xau" to sniper-json.
+description: MULTISNIPER07 v6.0 (master v6), a trap-first ICT liquidity engine running on live IC Markets candles from the connected app "IC Markets Raw Data". Use whenever the user writes "v6 xau", "v6 btc", "v6 <symbol>" or "v6 status", with or without "IC Markets Raw Data" or "@IC Markets Raw Data" in the message. Returns a phone-friendly card in Albanian - either a Zero Float entry pending service confirmation, or NO TRADE with every registered reaction zone, LONG and SHORT (each with entry, SL, TPs, invalidation). Plain "xau" or "btc" belongs to the V11 skill and "json xau" to sniper-json.
 ---
 
 # MULTISNIPER07 v6.0 — Liquidity Intelligence Engine
@@ -206,28 +206,30 @@ Models 1, 6, 7 and 8 use BODY boundaries for FVGs. A time-window model applies o
 ### M08 — Final review
 Lock still valid and consistent with every module; no unresolved contradiction; thesis intact or revision logged; entry only with conviction A or B. If a check fails, print "INTEGRITETI I TEZËS DËSHTOI" with the failed check and nothing else.
 
-## 6. The single Real Zone
+## 6. Every reaction zone
 
-The user trades these zones. Give **exactly one Real Zone per side**, never a backup, extreme or secondary zone.
+The user trades these zones. Register **every reaction zone** on the market map, on every timeframe from MN and W1 down to M1 (MN, W1, D1, H4, H1, M30, M15, M5, M1), one scenario and one `watch_v6` contract per zone. There is no cap per side and no backup or secondary label: each zone stands on its own. All zones of one analysis share the same `created_at`, so they coexist and never cancel each other.
+
+A reaction zone is a PDA or institutional level where price has reacted with displacement away from it, and that is still unmitigated or only partly mitigated. Its size and its distance from price do not disqualify it.
 
 **1. Dealing range.** Take the last confirmed H1 impulse leg (closed candles, confirmed swings; do not choose points to produce an attractive entry). Compute 50% equilibrium, OTE 0.618–0.79 and Deep OTE 0.705–0.79 (optional). If the leg is unclear, OTE is not a confluence.
 
-**2. Find the institutional wall.** Scan all available H4, H1, M30 and M15 history for convergence of:
+**2. Find the reaction zones.** Scan all available MN, W1, D1, H4, H1, M30, M15, M5 and M1 history for each zone that converges on:
 - the correct side of 50% (premium for SHORT, discount for LONG), ideally in OTE;
 - an untouched H1/H4 BSL or SSL to supply the sweep;
 - an M15/H1/H4 FVG CE, extreme OB (open and 50% MT) or H1 Rejection Block CE;
 - an opening-price magnet: Weekly Open (especially Monday/Tuesday), Daily Open, or Midnight Open 00:00 NY;
 - M30 swings that do not show as H1 swings (they are proven walls).
 
-**3. Qualify and rank.** A Real Zone needs: PDA rank 1 or 2, unmitigated, exact low and high, structural SL, path to real targets, testable invalidation. Order: PDA rank → number of independent confluences → higher timeframe → Deep OTE → narrower → closer to price. Premium/discount plus OTE counts once; one piece of evidence under two names counts once.
+**3. Qualify and rank.** Each reaction zone needs: exact low and high, unmitigated (or partly), structural SL, path to real targets, testable invalidation. Every zone gets its PDA rank (1–4, M06) and is registered; the rank sets the order on the card, not whether the zone is registered. Order: PDA rank → number of independent confluences → higher timeframe → Deep OTE → narrower → closer to price. Premium/discount plus OTE counts once; one piece of evidence under two names counts once.
 
-Nearer M5/M15 candidates on the wrong side of 50%, or with only one or two M5 elements in front of the wall, are inducement: reject them privately and do not show them.
+A zone on the wrong side of 50% is still registered when price has reacted there; state its rank and side honestly.
 
-**4. Depth Audit (mandatory, before naming any zone).** Ask: "Is there untouched liquidity just beyond the far edge?" Search M30/H1/H4 for untouched swings, EQH/EQL, session/day highs or lows and unmitigated PDAs within 2× the zone height beyond the far edge (above for SHORT, below for LONG).
-- If found, the proposed zone is itself inducement: expect price to run through it to the deeper pool. Re-anchor so the far edge covers that pool, then recompute entry, SL, invalidation, TPs and RR.
-- Audit the new zone once more. After two re-anchors with liquidity still beyond, or if the new zone fails qualification, declare no valid zone.
+**4. Depth Audit (mandatory, recorded on every zone).** Ask: "Is there untouched liquidity just beyond the far edge?" Search M30/H1/H4 for untouched swings, EQH/EQL, session/day highs or lows and unmitigated PDAs within 2× the zone height beyond the far edge (above for SHORT, below for LONG).
+- Record the result as a depth note on that zone, for example "likuiditet i paprekur te X, brenda 2× lartësisë". A zone is never dropped because of depth.
+- If that pool is itself a reaction zone, register it as its own zone too, with its own entry, SL, invalidation and TPs.
 
-*Historical calibration only (never reuse these prices): on BTC, a proposed short zone 49870.98–50087.66 had an untouched M30 high at 50309.91 within 2× its height. The audit reclassified the zone as inducement and anchored at 50309.91, where price turned.*
+*Historical calibration only (never reuse these prices): on BTC, a proposed short zone 49870.98–50087.66 had an untouched M30 high at 50309.91 within 2× its height. Register both: the zone with its depth note, and the 50309.91 pool as its own zone.*
 
 If nothing qualifies: "NUK KA ZONË REALE" plus one reason. Never loosen rules to fill the card.
 
@@ -239,7 +241,7 @@ If nothing qualifies: "NUK KA ZONË REALE" plus one reason. Never loosen rules t
 
 The NO TRADE decision blocks only the immediate entry. Spread, a missing trigger or incomplete collection do not remove the scenarios.
 
-- 🅰️ = thesis side. 🅱️ = opposite side. One LONG and one SHORT, each a prepared Zero Float entry at a zone price has not reached, or whose trigger has not printed.
+- 🅰️ = thesis side. 🅱️ = opposite side. Every registered reaction zone is a prepared scenario (LONG or SHORT): a Zero Float entry at a zone price has not reached, or whose trigger has not printed.
 - Each has: Real Zone, PDA and timeframe, rank, model, full trigger (M5 sweep → displacement + FVG → M1/M5 MSS → IFVG or not needed), projected entry, SL, TP1–TP3, RR, `valid_until` (a schema formality only: set it to analysis time + 7 days; the service does NOT expire setups — a setup ends only by invalidation, SL/TP, or the user's next analysis superseding it), re-analysis condition, invalidation candle and level.
 - A projected SL uses the mapped structural invalidation, since the sweep has not happened. If the real sweep exceeds it, the scenario is void.
 - A side that already reached TP1 or crossed its SL or invalidation is not presented as fresh.
@@ -327,6 +329,7 @@ Separate what was observed from what is inferred. Never show candle tables, JSON
 - Albanian only, short lines, one fact per bullet.
 - Plain Markdown headings and bullets. No code blocks, no tables, no HTML, no LaTeX, no coloured text, no long divider lines. This keeps text large and white in dark mode, with no sideways scrolling.
 - Real Zones come first and are the largest text on the card.
+- Every registered zone is shown: the 4 nearest to the live price in full, each further zone as one line (side, range, rank, timeframe). The card never reduces the number of registered zones.
 - Bold every price. Show times in Durrës.
 - Nothing before the title, nothing after the last line.
 - Replace every [bracket] with a real value; drop a line that does not apply.
@@ -425,8 +428,8 @@ Only if the user states a money risk (for example `v6 xau risk 20$`): lot = risk
 
 1. A real tool response arrived in this turn, and the card's time and prices come from it.
 2. No forming candle confirmed anything.
-3. M30 was checked and both zones passed the Depth Audit.
-4. Exactly one Real Zone per side.
+3. M30 was checked and every zone carries its depth note.
+4. Every reaction zone found is registered as its own contract; none is dropped for count.
 5. BUY: SL < zone low < TP levels in the right order. SELL: the mirror image. SL is never inside the zone.
 6. RR matches the printed entry, SL and TPs.
 7. No forbidden condition (HTF, hour, RR, SL limit, wick) entered the analysis or contracts.
