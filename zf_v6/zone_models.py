@@ -471,6 +471,9 @@ class ZoneModelRunner:
                     item = self._manage_open(tr, tick, now_ms)
                     if item is not None:
                         out.append(item)
+                item = self._manage_prev_open(tr, tick, now_ms)
+                if item is not None:
+                    out.append(item)
                 if (tr.a.get("mg") or {}).get("done") and not self._second_shot(tr):
                     continue  # SL hit and no re-arm available: the zone is finished
             if atr is None:
@@ -1676,7 +1679,13 @@ class ZoneModelRunner:
         obs = self._obstacles(tr, price)
         extra: list[str] = []
         if second:
-            extra.append("🔄 Tiketa 2/2 — zona u ri-armua pas mbylljes së ciklit të parë.")
+            open_mg = tr.a.get("mg") or {}  # trade 1 is read BEFORE the 2/2 replaces it
+            if ((tr.a.get("rearm") or {}).get("why") == "PUSHBACK"
+                    and not (open_mg.get("done") or open_mg.get("be_done"))):
+                extra.append("🔄 Tiketa 2/2 — pengesa e parë ktheu çmimin në zonë dhe u "
+                             "rikonfirmua; pozicioni i parë mbetet i hapur (SL i tij s'u prek).")
+            else:
+                extra.append("🔄 Tiketa 2/2 — zona u ri-armua pas mbylljes së ciklit të parë.")
         if obs:
             extra.append("🧱 Pengesa në rrugë: "
                          + " · ".join(f"{fmt_price(px, tr.digits)} ({why})" for px, why in obs))
@@ -1732,6 +1741,12 @@ class ZoneModelRunner:
             tr.emitted = True
             if not second:
                 tr.emitted_by = model  # ticket 2 keeps the FIRST winner's attribution
+            old_mg = tr.a.get("mg") or {}
+            if second and old_mg and not (old_mg.get("done") or old_mg.get("be_done")):
+                # a PUSHBACK re-arm: trade 1 is still open — it keeps its own SL/TP alerts
+                rearm_prev = dict(tr.a.get("rearm") or {})
+                rearm_prev["prev_mg"] = old_mg
+                tr.a["rearm"] = rearm_prev
             tr.a["mg"] = {  # post-ticket trade management (decide-yourself alerts)
                 "entry": str(item["candidate_exec_price"]), "started": False,
                 "last_check_ms": 0, "mfe": "0", "best": None, "turn_armed": False,
@@ -1781,6 +1796,24 @@ class ZoneModelRunner:
             f"ID: {tr.setup_id} · v{tr.setup_version}",
         ])
         return self._warn_item(tr, f"LATECONF-{model}", text, now_ms)
+
+    def _manage_prev_open(self, tr: ZoneTracker, tick: Tick, now_ms: int) -> dict | None:
+        """Trade 1 of a PUSHBACK re-arm, still open while trade 2 runs: the same management
+        as ever, on its own state (its alert ids stay plain, trade 2's carry the T2 prefix)."""
+        rearm = tr.a.get("rearm") or {}
+        prev = rearm.get("prev_mg")
+        if not prev or prev.get("done"):
+            return None
+        cur = tr.a.get("mg")
+        tr.a["mg"] = prev
+        try:
+            item = self._manage_open(tr, tick, now_ms)
+        finally:
+            rearm = dict(tr.a.get("rearm") or {})
+            rearm["prev_mg"] = tr.a["mg"]
+            tr.a["rearm"] = rearm
+            tr.a["mg"] = cur
+        return item
 
     def _manage_open(self, tr: ZoneTracker, tick: Tick, now_ms: int) -> dict | None:
         """Post-ticket management alerts for the delivered 🟢 (decide-yourself notes — the
@@ -1899,25 +1932,38 @@ class ZoneModelRunner:
         return bool(rearm.get("armed")) and not rearm.get("used")
 
     def _rearm_step(self, tr: ZoneTracker, tick: Tick, now_ms: int) -> dict | None:
-        """One re-arm per zone: when the first trade's cycle is over (⚠️ SL or 💰 back at
-        the entry) and the price has fully LEFT the zone, the six machines restart from
-        zero and may send ONE more 🟢 (ticket 2/2) on a brand-new full confirmation —
-        the evening re-test of a morning zone stops being invisible. 🔄 announces it."""
+        """One re-arm per zone. Two ways in, one ticket 2/2 out:
+        - CYCLE: the first trade's cycle is over (⚠️ SL or 💰 back at the entry) and the price
+          has fully LEFT the zone → the six machines restart and 🔄 announces it.
+        - PUSHBACK: the first trade is still alive, but the price went beyond the zone and
+          came back INTO it (the first obstacle turned it). The machines restart silently at
+          the return, so the retest's own full confirmation can send 2/2 before any stop-hunt;
+          the 🔄 announcement waits for the cycle end (no extra noise mid-trade)."""
         if not lir.mg_rearm_enabled():
             return None
         mg = tr.a.get("mg") or {}
-        if not (mg.get("done") or mg.get("be_done")):
-            return None  # the first trade's cycle is still running
+        cycle_over = bool(mg.get("done") or mg.get("be_done"))
+        left_zone = tick.bid > tr.zone_high or tick.ask < tr.zone_low
         rearm = tr.a.get("rearm")
         if rearm is None:
             rearm = {"armed": False, "used": False}
             tr.a["rearm"] = rearm
             self._persist(tr, "A", tr.a, now_ms)
-        if rearm.get("used") or rearm.get("armed"):
+        if rearm.get("used"):
             return None
-        if not (tick.bid > tr.zone_high or tick.ask < tr.zone_low):
+        if rearm.get("armed"):  # armed earlier (pushback): announce once, at the cycle end
+            if cycle_over and left_zone and not rearm.get("announced"):
+                rearm["announced"] = True
+                self._persist(tr, "A", tr.a, now_ms)
+                return self._warn_item(tr, "REARM", self._rearm_text(tr), now_ms)
+            return None
+        pushback = (not cycle_over) and self._pushback_back_in_zone(tr, mg, tick)
+        if not (cycle_over or pushback):
+            return None  # the first trade's cycle is still running
+        if cycle_over and not left_zone:
             return None  # the price must first leave the zone entirely
         rearm["armed"] = True
+        rearm["why"] = "PUSHBACK" if pushback else "CYCLE"
         keep = {k: tr.a.get(k) for k in ("mg", "rearm", "sweeps") if tr.a.get(k) is not None}
         tr.a = {**ZoneTracker._default_a(), **keep}
         tr.b = ZoneTracker._default_b()
@@ -1926,8 +1972,23 @@ class ZoneModelRunner:
         tr.e = ZoneTracker._default_e()
         tr.f_m = ZoneTracker._default_f_m()
         self._persist_states(tr, now_ms)
-        log.info("lir zone %s re-armed for its second ticket", tr.zone_key)
+        log.info("lir zone %s re-armed for its second ticket (%s)", tr.zone_key, rearm["why"])
+        if pushback:
+            return None  # silent: the trade is alive; 2/2 itself is the news if confirmation comes
+        rearm["announced"] = True
+        self._persist(tr, "A", tr.a, now_ms)
         return self._warn_item(tr, "REARM", self._rearm_text(tr), now_ms)
+
+    @staticmethod
+    def _pushback_back_in_zone(tr: ZoneTracker, mg: dict, tick: Tick) -> bool:
+        """The open trade's price went beyond the zone on the favorable side and has now come
+        back INTO the zone — before any stop-hunt beyond the far edge."""
+        if not mg.get("started") or not mg.get("best"):
+            return False
+        best = _d(mg["best"])
+        if tr.f() > 0:  # long: the run went above the zone, now back at/below its top
+            return best > tr.zone_high and tick.bid <= tr.zone_high
+        return best < tr.zone_low and tick.ask >= tr.zone_low  # short: mirror image
 
     def _track_sweeps(self, tr: ZoneTracker, tick: Tick, now_ms: int) -> None:
         """Zone-wide sweep episodes beyond the far edge (flipped space): each episode's
