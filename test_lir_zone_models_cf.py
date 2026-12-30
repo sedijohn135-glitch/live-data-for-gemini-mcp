@@ -861,3 +861,50 @@ def test_cf_ticket_carries_full_registered_setup_and_id(tmp_path):
     assert f"ID: {tr.setup_id} · v{tr.setup_version}" in text
     if tr.projected_entry is not None:
         assert "hyrja e projektuar " in text
+
+
+def test_cf_pushback_into_zone_rearms_silently_and_reconfirms_with_trade1_alive(tmp_path):
+    """The BTC case: the first obstacle turns the open trade back INTO the zone (SL untouched).
+    The machines restart silently at the return; the stop-hunt then the retest's own full
+    confirmation sends ONE 2/2 ticket, while trade 1 keeps its SL/TP alerts (plain ids) and
+    trade 2 gets the T2 ids. The 🔄 announcement waits for the cycle end, never mid-trade."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    assert len(_feed(runner, bars, seq)) == 1  # ticket 1 (C), Ask 2400.70
+    db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
+    # the run stays BELOW half-way to TP1 (2406.35), like the BTC case: no BE exit yet
+    rows = _feed(runner, bars, [(B + 70000, 2404.00),   # the obstacle run above the zone
+                                (B + 74000, 2400.95)])  # pushed back INTO the zone (above entry)
+    assert not [r for r in rows if r["outbox_id"].endswith(":REARM")]  # silent mid-trade
+    tr = runner.zones[zk]
+    assert tr.a["rearm"]["armed"] is True and tr.a["rearm"]["why"] == "PUSHBACK"
+    assert tr.a["mg"]["done"] is False and tr.a["mg"]["be_done"] is False  # trade 1 alive
+    # the stop-hunt beyond the far edge (SL 2396.00 NOT touched), then the retest confirms
+    OFF = 100000
+    _warmup(runner, bars, B + OFF - 2000)
+    seq2 = [(B + OFF, 2400.80), (B + OFF + 3000, 2400.30), (B + OFF + 5000, 2399.90),
+            (B + OFF + 7000, 2399.50), (B + OFF + 9000, 2399.70), (B + OFF + 10000, 2399.95),
+            (B + OFF + 11000, 2400.25), (B + OFF + 12000, 2400.35), (B + OFF + 13000, 2400.30),
+            (B + OFF + 14000, 2400.45), (B + OFF + 15500, 2400.50)]
+    tickets = [r for r in _feed(runner, bars, seq2) if r["candidate_exec_price"]]
+    assert len(tickets) == 1  # exactly ONE second ticket
+    t2 = tickets[0]
+    assert t2["outbox_id"] == f"ABX:{zk}:R2:C"
+    assert "pengesa e parë ktheu çmimin në zonë" in t2["telegram_text"]  # trade 1 alive
+    assert tr.a["rearm"]["used"] is True
+    prev = tr.a["rearm"]["prev_mg"]
+    assert prev["oid"] == f"ABX:{zk}:C" and prev["done"] is False  # trade 1 kept
+    assert tr.a["mg"]["oid"] == f"ABX:{zk}:R2:C"  # trade 2 is the live one
+
+    db.update_outbox_state(f"ABX:{zk}:R2:C", "SENT", B + OFF + 18000,
+                           dispatch_ts_ms=B + OFF + 18000)
+    rows3 = _feed(runner, bars, [(B + OFF + 70000, 2395.90)])  # both SLs hit: 2 alerts, ids apart
+    kinds3 = sorted(r["outbox_id"].rsplit(":", 1)[-1] for r in rows3
+                    if "LATECONF" not in r["outbox_id"])
+    assert kinds3 == ["SLHIT", "T2SLHIT"]
