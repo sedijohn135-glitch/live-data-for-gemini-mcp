@@ -270,7 +270,10 @@ async def test_2_shadow_incomplete_and_parallel_comparison():
             cache.warm_from_bars("BTCUSD", bars, T_ACTIVE)
             cache.set_news([], T_ACTIVE)
             tick = Tick.from_raw("BTCUSD", "47034.00", "47036.00", T_ACTIVE, T_ACTIVE, 1, event_id="SH1")
-            await main._zf_evaluate_symbol("BTCUSD", T_ACTIVE, tick=tick, allow_dispatch=True)
+            # Replay clock: this evaluates 2026-12-16 data, so the wall clock is pinned to the replay
+            # time (otherwise the live backlog check would correctly see a 15-day evaluation lag).
+            with mock.patch.object(main, "now_ms", return_value=T_ACTIVE):
+                await main._zf_evaluate_symbol("BTCUSD", T_ACTIVE, tick=tick, allow_dispatch=True)
             assert sent_tg == [], "The unified shadow evaluation must never emit live Telegram alerts!"
             assert db.list_post_signals("BTCUSD") == [], "UNIFIED_SHADOW must stay isolated from zf_post_signal!"
             comp_rows = [r for r in db.list_shadow_comparisons("BTCUSD") if r["contract_completeness"] == "COMPLETE_V61"]
@@ -348,7 +351,7 @@ async def test_3_entry_precision_batch_leakage_and_10500_ticks():
             orig_eval = main._zf_evaluate_symbol
             async def _spy_eval(
                 sym, now_ts, tick=None, allow_dispatch=True,
-                partner_bars=None, ingest_tick=True,
+                partner_bars=None, ingest_tick=True, run_ab=True,
             ):
                 cur_m1 = cache.bars_by_tf(sym, now_ts).get("M1") or []
                 seen_bars_at_eval.append((tick.event_id if tick else "BAR", cur_m1[-1].open_ms if cur_m1 else None))
@@ -357,6 +360,7 @@ async def test_3_entry_precision_batch_leakage_and_10500_ticks():
                     allow_dispatch=allow_dispatch,
                     partner_bars=partner_bars,
                     ingest_tick=ingest_tick,
+                    run_ab=run_ab,
                 )
             main._zf_evaluate_symbol = _spy_eval
             try:
@@ -630,7 +634,10 @@ async def test_7_shadow_same_setup_correlation():
             cache.warm_from_bars("BTCUSD", bars, T_ACTIVE)
             cache.set_news([], T_ACTIVE)
             tick = Tick.from_raw("BTCUSD", "47034.00", "47036.00", T_ACTIVE, T_ACTIVE, 1, event_id="CORR1")
-            await main._zf_evaluate_symbol("BTCUSD", T_ACTIVE, tick=tick, allow_dispatch=True)
+            # Replay clock: this evaluates 2026-12-16 data, so the wall clock is pinned to the replay
+            # time (otherwise the live backlog check would correctly see a 15-day evaluation lag).
+            with mock.patch.object(main, "now_ms", return_value=T_ACTIVE):
+                await main._zf_evaluate_symbol("BTCUSD", T_ACTIVE, tick=tick, allow_dispatch=True)
 
             sh_rows = db.list_shadow_comparisons("BTCUSD")
             assert len(sh_rows) == 1

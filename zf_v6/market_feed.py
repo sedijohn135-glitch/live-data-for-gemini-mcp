@@ -338,12 +338,21 @@ def check_data_health(
     max_clock_skew_ms: int = 5_000,
     required_tfs: tuple[str, ...] = ("M1", "M5"),
     spec: SymbolSpec | None = None,
+    wall_now_ms: int | None = None,
 ) -> DataHealthReport:
-    """Verify broker feed reliability. Any issue sets reliable=False (entry blocked)."""
+    """Verify broker feed reliability. Any issue sets reliable=False (entry blocked).
+
+    `wall_now_ms` (live path only) is the real wall clock. `now_ms` is the evaluation clock,
+    which lags behind the wall clock while queued ticks are being processed; a backlog must
+    fail closed here instead of judging tick age against the lagging clock."""
     issues: list[str] = []
     metadata_notes: list[str] = []
     if not connected:
         issues.append("FEED_DISCONNECTED")
+    if wall_now_ms is not None:
+        eval_lag_ms = int(wall_now_ms) - int(now_ms)
+        if eval_lag_ms > max_tick_age_ms:
+            issues.append(f"EVAL_BEHIND_WALL_CLOCK({eval_lag_ms}ms>{max_tick_age_ms}ms)")
     tick_age = None
     spread = None
     if tick is None:

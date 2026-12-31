@@ -36,7 +36,7 @@ def test_batch_does_not_wait_for_dispatch_and_ingests_once():
     ]
 
     async def fake_eval(symbol, now, tick=None, *, allow_dispatch=True,
-                        partner_bars=None, ingest_tick=True):
+                        partner_bars=None, ingest_tick=True, run_ab=True):
         calls.append({
             "symbol": symbol,
             "tick": tick,

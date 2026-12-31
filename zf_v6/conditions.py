@@ -16,6 +16,8 @@ PENDING, UNKNOWN, UNSUPPORTED, CONFLICT_UNRESOLVED are NEVER PASS.
 """
 from dataclasses import dataclass
 
+from .fact_registry import check_fact_key
+
 PASS = "PASS"
 FAIL = "FAIL"
 PENDING = "PENDING"
@@ -47,8 +49,13 @@ class EvalResult:
         return {"status": self.status, "timestamp_ms": self.timestamp_ms, "detail": self.detail}
 
 
-def validate_condition(node, path: str = "root", depth: int = 0, _counter: list[int] | None = None) -> None:
-    """Strictly validate a structured logical condition AST. Rejects strings/free-text."""
+def validate_condition(node, path: str = "root", depth: int = 0, _counter: list[int] | None = None,
+                       *, slot: str | None = None) -> None:
+    """Strictly validate a structured logical condition AST. Rejects strings/free-text.
+
+    `slot` (contract field name, e.g. "pda_validity_conditions"): when given, every FACT.key must
+    be a canonical fact valid in that slot (zf_v6/fact_registry.py). No aliases, no fallbacks.
+    """
     if _counter is None:
         _counter = [0]
     _counter[0] += 1
@@ -66,6 +73,11 @@ def validate_condition(node, path: str = "root", depth: int = 0, _counter: list[
         for k in node:
             if k not in ("op", "key", "equals", "in", "min", "max", "description"):
                 raise ValueError(f"{path}: unsupported FACT key {k!r}")
+        if slot is not None:
+            try:
+                check_fact_key(key, slot)
+            except ValueError as exc:
+                raise ValueError(f"{path}.key: {exc}") from exc
         if "in" in node and (not isinstance(node["in"], list) or not node["in"]):
             raise ValueError(f"{path}.in: must be a non-empty list")
         return
@@ -78,18 +90,18 @@ def validate_condition(node, path: str = "root", depth: int = 0, _counter: list[
             if isinstance(w, bool) or not isinstance(w, int) or w <= 0:
                 raise ValueError(f"{path}.max_window_ms: must be a positive integer")
         for idx, child in enumerate(children):
-            validate_condition(child, f"{path}.conditions[{idx}]", depth + 1, _counter)
+            validate_condition(child, f"{path}.conditions[{idx}]", depth + 1, _counter, slot=slot)
         return
     if op == "IF_THEN":
         if "if" not in node or "then" not in node:
             raise ValueError(f"{path}: IF_THEN requires both 'if' and 'then'")
-        validate_condition(node["if"], f"{path}.if", depth + 1, _counter)
-        validate_condition(node["then"], f"{path}.then", depth + 1, _counter)
+        validate_condition(node["if"], f"{path}.if", depth + 1, _counter, slot=slot)
+        validate_condition(node["then"], f"{path}.then", depth + 1, _counter, slot=slot)
         return
     if op == "NOT":
         if "condition" not in node:
             raise ValueError(f"{path}: NOT requires 'condition'")
-        validate_condition(node["condition"], f"{path}.condition", depth + 1, _counter)
+        validate_condition(node["condition"], f"{path}.condition", depth + 1, _counter, slot=slot)
         return
     raise ValueError(f"{path}.op: unsupported operator {op!r}; allowed: {COMPOSITE_OPS + ATOMIC_OPS}")
 

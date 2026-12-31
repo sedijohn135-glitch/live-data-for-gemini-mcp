@@ -514,6 +514,7 @@ def build_shared_facts(
     spread_baseline: float | None = None,
     partner_bars: dict[str, list[Bar]] | None = None,
     external_facts: dict | None = None,
+    wall_now_ms: int | None = None,
 ) -> dict:
     """Build ONE authoritative SharedMarketFacts dictionary for the entire pipeline."""
     ident = contract["identity"]
@@ -546,6 +547,7 @@ def build_shared_facts(
         max_clock_skew_ms=max_clock_skew_ms,
         required_tfs=req_tfs,
         spec=spec,
+        wall_now_ms=wall_now_ms,
     )
     extra_health_issues: list[str] = []
     if queue_fault:

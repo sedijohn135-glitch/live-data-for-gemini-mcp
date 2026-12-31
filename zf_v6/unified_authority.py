@@ -49,7 +49,7 @@ from .emission_authority import (
     validate_consolidated_provenance,
 )
 from . import lifecycle_notify as ln
-from .lir import lir_contract_defaults, lir_filter_agent_blocks
+from .lir import lir_contract_defaults, lir_filter_agent_blocks, lir_rr_gate
 from .market_feed import Bar, Tick, executable_quote
 from .mode_store import lir_active
 from .shared_facts import build_shared_facts
@@ -634,6 +634,7 @@ class UnifiedV6Pipeline:
         external_facts: dict | None = None,
         persist: bool = True,
         for_dispatch_revalidation: bool = False,
+        wall_now_ms: int | None = None,
     ) -> UnifiedOutcome:
         row = self.db.get_setup(setup_id, setup_version)
         if row is None:
@@ -718,6 +719,7 @@ class UnifiedV6Pipeline:
             max_clock_skew_ms=self.config.max_clock_skew_ms,
             queue_fault=queue_fault,
             reconnect_uncertain=reconnect_uncertain,
+            wall_now_ms=wall_now_ms,
             news_events=news_events,
             spread_baseline=spread_baseline,
             partner_bars=partner_bars,
@@ -846,11 +848,9 @@ class UnifiedV6Pipeline:
              f"stuck={agent_res['supervisor_stuck']}, qc={agent_res['reconciled']['qc']['effective_status']}")
         if lir_on:
             # /lir: RR minimums and SL limits are removed — only the spread stays (point 3).
-            if tick is not None and not risk_res.get("spread_ok", False):
-                gate("U21_SL_AND_LIVE_RR", FAIL,
-                     f"LIR: spread {risk_res.get('spread')} exceeds contract maximum")
-            else:
-                gate("U21_SL_AND_LIVE_RR", PASS, "LIR: RR/SL limits removed; spread within maximum")
+            # Same function the riskReward agent uses (lir_rr_gate), so they always agree.
+            st_rr, det_rr = lir_rr_gate(risk_res, tick)
+            gate("U21_SL_AND_LIVE_RR", st_rr, det_rr)
         else:
             gate("U21_SL_AND_LIVE_RR", risk_res["status"], risk_res["reason"])
 

@@ -33,7 +33,9 @@ from core import aggregate, bucket
 from old import flip
 
 from . import POLICY_VERSION
+from .lir import lir_rr_gate
 from .market_feed import Bar
+from .mode_store import lir_active
 from .policy import AGENT_OWNERSHIP_MATRIX
 
 # Explicit policy disposition for all 9 forensic flags (Phase 5B.5)
@@ -376,8 +378,11 @@ def run_unified_agents(
         elif key == "riskReward":
             pol_cls = "CANONICAL_SHARED_REPLACEMENT"
             canon_st = shared["risk"]["status"]
-            eff_st = canon_st
             canon_ev = [shared["risk"]["reason"]]
+            if lir_active():  # /lir: RR/SL limits removed; the same gate as U21 decides
+                canon_st, lir_detail = lir_rr_gate(shared["risk"], tick)
+                canon_ev = [lir_detail]
+            eff_st = canon_st
             override_reason = "Canonical exact Decimal zf_v6/risk.py authoritative; raw flags retained."
             blocking_effect = "HARD_GATE_VIA_U21"
         elif key == "invalidation":
