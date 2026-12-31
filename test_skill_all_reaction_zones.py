@@ -23,6 +23,19 @@ def test_one_real_zone_per_side_cap_is_restored():
     assert "There is no cap per side" not in text
 
 
+def test_no_remaining_register_every_zone_wording():
+    text = _text()
+    for phrase in (
+        "none is dropped for count",
+        "is registered as its own contract",
+        "is registered; the rank sets the order",
+        "register it as its own zone too",
+        "Register both:",
+        "never reduces the number of registered zones",
+    ):
+        assert phrase not in text, phrase
+
+
 def test_zones_are_scanned_on_every_timeframe_but_only_the_strongest_is_kept():
     text = _text()
     assert "MN, W1, D1, H4, H1, M30, M15, M5, M1" in text

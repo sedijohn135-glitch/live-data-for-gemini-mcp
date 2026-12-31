@@ -221,15 +221,15 @@ A reaction zone is a PDA or institutional level where price has reacted with dis
 - an opening-price magnet: Weekly Open (especially Monday/Tuesday), Daily Open, or Midnight Open 00:00 NY;
 - M30 swings that do not show as H1 swings (they are proven walls).
 
-**3. Qualify and rank.** Each reaction zone needs: exact low and high, unmitigated (or partly), structural SL, path to real targets, testable invalidation. Every zone gets its PDA rank (1–4, M06) and is registered; the rank sets the order on the card, not whether the zone is registered. Order: PDA rank → number of independent confluences → higher timeframe → Deep OTE → narrower → closer to price. Premium/discount plus OTE counts once; one piece of evidence under two names counts once.
+**3. Qualify and rank.** Each reaction zone needs: exact low and high, unmitigated (or partly), structural SL, path to real targets, testable invalidation. Every zone gets its PDA rank (1–4, M06). Only the strongest zone per side is registered (see §6 rule: one 🅰️ and at most one 🅱️); the rank decides which zone is strongest, and the other zones are listed on the card only, never registered. Order: PDA rank → number of independent confluences → higher timeframe → Deep OTE → narrower → closer to price. Premium/discount plus OTE counts once; one piece of evidence under two names counts once.
 
 A zone on the wrong side of 50% is still registered when price has reacted there; state its rank and side honestly.
 
 **4. Depth Audit (mandatory, recorded on every zone).** Ask: "Is there untouched liquidity just beyond the far edge?" Search M30/H1/H4 for untouched swings, EQH/EQL, session/day highs or lows and unmitigated PDAs within 2× the zone height beyond the far edge (above for SHORT, below for LONG).
 - Record the result as a depth note on that zone, for example "likuiditet i paprekur te X, brenda 2× lartësisë". A zone is never dropped because of depth.
-- If that pool is itself a reaction zone, register it as its own zone too, with its own entry, SL, invalidation and TPs.
+- If that pool is itself a reaction zone, it competes for the side slot like any other zone (keep the strongest per side); it is not registered in addition.
 
-*Historical calibration only (never reuse these prices): on BTC, a proposed short zone 49870.98–50087.66 had an untouched M30 high at 50309.91 within 2× its height. Register both: the zone with its depth note, and the 50309.91 pool as its own zone.*
+*Historical calibration only (never reuse these prices): on BTC, a proposed short zone 49870.98–50087.66 had an untouched M30 high at 50309.91 within 2× its height. Keep the stronger of the two for its side, with the depth note recorded on it.*
 
 If nothing qualifies: "NUK KA ZONË REALE" plus one reason. Never loosen rules to fill the card.
 
@@ -329,7 +329,7 @@ Separate what was observed from what is inferred. Never show candle tables, JSON
 - Albanian only, short lines, one fact per bullet.
 - Plain Markdown headings and bullets. No code blocks, no tables, no HTML, no LaTeX, no coloured text, no long divider lines. This keeps text large and white in dark mode, with no sideways scrolling.
 - Real Zones come first and are the largest text on the card.
-- Every registered zone is shown: the 4 nearest to the live price in full, each further zone as one line (side, range, rank, timeframe). The card never reduces the number of registered zones.
+- The registered Real Zones (at most one 🅰️ and one 🅱️) are shown in full. Other reaction zones may appear as one line each (side, range, rank, timeframe), marked as not registered.
 - Bold every price. Show times in Durrës.
 - Nothing before the title, nothing after the last line.
 - Replace every [bracket] with a real value; drop a line that does not apply.
@@ -429,7 +429,7 @@ Only if the user states a money risk (for example `v6 xau risk 20$`): lot = risk
 1. A real tool response arrived in this turn, and the card's time and prices come from it.
 2. No forming candle confirmed anything.
 3. M30 was checked and every zone carries its depth note.
-4. Every reaction zone found is registered as its own contract; none is dropped for count.
+4. Register only the Real Zones: at most one 🅰️ and one 🅱️ (the strongest per side). The other reaction zones are not registered and are shown as one line on the card.
 5. BUY: SL < zone low < TP levels in the right order. SELL: the mirror image. SL is never inside the zone.
 6. RR matches the printed entry, SL and TPs.
 7. No forbidden condition (HTF, hour, RR, SL limit, wick) entered the analysis or contracts.
