@@ -208,7 +208,7 @@ Lock still valid and consistent with every module; no unresolved contradiction; 
 
 ## 6. Every reaction zone
 
-The user trades these zones. Register **every reaction zone** on the market map, on every timeframe from MN and W1 down to M1 (MN, W1, D1, H4, H1, M30, M15, M5, M1), one scenario and one `watch_v6` contract per zone. There is no cap per side and no backup or secondary label: each zone stands on its own. All zones of one analysis share the same `created_at`, so they coexist and never cancel each other.
+The user trades these zones. Register **one Real Zone per side**: one for 🅰️ (thesis side) and at most one for 🅱️ (opposite side), each with one scenario and one `watch_v6` contract. Scan the reaction zones on every timeframe from MN and W1 down to M1 (MN, W1, D1, H4, H1, M30, M15, M5, M1). On each side keep only the strongest one: the best rank (rank 1 is best, see the rank definitions) and, on equal rank, the higher timeframe. Do not register the other zones; they may be named in the analysis text only. No secondary or backup label. The real zones of one analysis share the same `created_at`, so they coexist and never cancel each other.
 
 A reaction zone is a PDA or institutional level where price has reacted with displacement away from it, and that is still unmitigated or only partly mitigated. Its size and its distance from price do not disqualify it.
 
@@ -241,7 +241,7 @@ If nothing qualifies: "NUK KA ZONË REALE" plus one reason. Never loosen rules t
 
 The NO TRADE decision blocks only the immediate entry. Spread, a missing trigger or incomplete collection do not remove the scenarios.
 
-- 🅰️ = thesis side. 🅱️ = opposite side. Every registered reaction zone is a prepared scenario (LONG or SHORT): a Zero Float entry at a zone price has not reached, or whose trigger has not printed.
+- 🅰️ = thesis side. 🅱️ = opposite side. Every registered Real Zone (at most one per side) is a prepared scenario (LONG or SHORT): a Zero Float entry at a zone price has not reached, or whose trigger has not printed.
 - Each has: Real Zone, PDA and timeframe, rank, model, full trigger (M5 sweep → displacement + FVG → M1/M5 MSS → IFVG or not needed), projected entry, SL, TP1–TP3, RR, `valid_until` (a schema formality only: set it to analysis time + 7 days; the service does NOT expire setups — a setup ends only by invalidation, SL/TP, or the user's next analysis superseding it), re-analysis condition, invalidation candle and level.
 - A projected SL uses the mapped structural invalidation, since the sweep has not happened. If the real sweep exceeds it, the scenario is void.
 - A side that already reached TP1 or crossed its SL or invalidation is not presented as fresh.
