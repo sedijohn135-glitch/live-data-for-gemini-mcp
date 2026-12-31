@@ -57,7 +57,7 @@ from zf_v6.emission_authority import UNIFIED_AUTHORITY
 from zf_v6.event_stream import EventMarketCache, LatencyTracker, OrderedEventQueue
 from zf_v6.market_feed import Bar as ZFBar, Tick as ZFTick
 from zf_v6.models import list_model_registry as zf_model_registry
-from zf_v6.outbox import OutboxDispatcher
+from zf_v6.outbox import OutboxDispatcher, find_stuck_dispatch_rows
 from zf_v6.policy import export_policy_matrix as zf_policy_matrix
 from zf_v6 import storage_cleanup as zf_storage_cleanup
 from zf_v6 import lir as zf_lir
@@ -2084,6 +2084,27 @@ async def zf_v6_dispatch_worker():
         _ZF_RUNTIME["dispatch_wakeup"] = None
 
 
+def _zf_report_stuck_outbox_rows(db) -> None:
+    """Startup audit, read-only: rows left in DISPATCH_REVALIDATING / IN_FLIGHT are never re-sent.
+
+    IN_FLIGHT may already have been accepted by Telegram, so they are only reported for a manual check.
+    """
+    try:
+        # Threshold 0 at startup: this process has no dispatch in flight yet, so every claimed row
+        # is an orphan from an earlier run, including one claimed seconds before a fast restart.
+        rows = find_stuck_dispatch_rows(db, now_ms(), threshold_ms=0)
+    except Exception:
+        log.exception("zf_outbox stuck-row audit failed")
+        return
+    for r in rows:
+        log.warning(
+            "zf_outbox MANUAL CHECK: outbox_id=%s state=%s attempts=%s setup_id=%s symbol=%s updated_at_ms=%s (not retried automatically)",
+            r["outbox_id"], r["state"], r["attempts"], r["setup_id"], r["symbol"], r["updated_at_ms"],
+        )
+    if rows:
+        log.warning("zf_outbox: %d stuck row(s) need a manual check", len(rows))
+
+
 async def zf_v6_event_loop():
     """Ordered event-driven Unified V6 loop:
     1. Replays every event strictly chronologically (`cache` updated at each event's own step —
@@ -2095,6 +2116,7 @@ async def zf_v6_event_loop():
     if zf_err or _db is None or _eng is None:
         log.critical("zf_v6_event_loop disabled due to SQLite init/migration error: %s", zf_err)
         return
+    _zf_report_stuck_outbox_rows(_db)
     q: OrderedEventQueue = _ZF_RUNTIME["queue"]
     ev = asyncio.Event()
     _ZF_RUNTIME["wakeup"] = ev

@@ -396,7 +396,10 @@ def test_final_inspector_failure_and_revalidation_exception_send_zero(monkeypatc
             revalidate_dispatch_fn=raising_revalidation,
         )
         result = asyncio.run(awaitable)
-        assert sent == [] and result[0]["state"] == "FAILED_EXPIRED", (failure, result)
+        # A business refusal (inspector) stays FAILED_EXPIRED. An exception raised by revalidation
+        # is a pre-network internal failure and is recorded as DISPATCH_ABORTED. Both send zero.
+        expected_state = "DISPATCH_ABORTED" if failure == "exception" else "FAILED_EXPIRED"
+        assert sent == [] and result[0]["state"] == expected_state, (failure, result)
         assert _counts(db) == (1, 1, 1)
         db.close()
         # Restore explicitly without undoing the autouse live-policy fixture.
@@ -754,7 +757,7 @@ def test_migration_007_is_additive_and_old_rows_fail_closed(tmp_path, monkeypatc
     db.close()
     monkeypatch.setattr(db_module, "MIGRATIONS_DIR", real_dir)
     upgraded = ZFDatabase(path)
-    assert upgraded.migrate() == [7, 8, 9, 10, 11] and upgraded.schema_version() == 11
+    assert upgraded.migrate() == [7, 8, 9, 10, 11, 12] and upgraded.schema_version() == 12
     after_schema = {row["name"]: row["sql"] for row in upgraded.conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
     assert all(after_schema.get(name) == sql for name, sql in before_schema.items())

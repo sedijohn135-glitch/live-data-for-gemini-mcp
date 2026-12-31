@@ -273,7 +273,7 @@ def test_model_a_buy_braking_plus_break_emits_once(tmp_path):
 
 def test_cf_migrations_009_010_widen_ab_state_and_emission_sources(tmp_path):
     db = _db(tmp_path)
-    assert db.schema_version() == 11
+    assert db.schema_version() == 12
     db.conn.execute("DROP TABLE zf_ab_state")  # simulate the pre-009 shape (CHECK A,B only)
     db.conn.execute(
         "CREATE TABLE zf_ab_state (zone_key TEXT NOT NULL, model TEXT NOT NULL "
