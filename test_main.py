@@ -589,7 +589,7 @@ async def check_http():
             main.confirmation.config.settings.cache_clear()
             try:
                 diagnostic = (await client.call_tool("get_confirmation_status", {})).content[0].text
-                assert "Confirmation enabled: False" in diagnostic and "Active setups registered: 0" in diagnostic
+                assert "Confirmation enabled: False" in diagnostic and "MULTISNIPER07 v6.0 active setups: 0" in diagnostic, diagnostic
                 assert "CONFIRMATION_SYSTEM_ENABLED=true" in diagnostic and "Telegram credentials configured:" in diagnostic
             finally:
                 if old_confirmation_flag is None:

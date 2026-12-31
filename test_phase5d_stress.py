@@ -298,6 +298,10 @@ async def run_phase5d():
         t3 = Tick.from_raw("BTCUSD", "46890.00", "46900.00", now0 + 150, now0 + 150, 3)  # strictly outside BODY FVG!
         for tk in (t1, t2, t3):
             cache.ingest_tick(tk)
+        # Replay timeline: the wall clock is 2026-12-31, the ticks are 2026-12-16. Pin main.now_ms so
+        # the U05 wall-clock lag check (#2) measures the replay lag, not the calendar gap.
+        _orig_now_ms = app_main.now_ms
+        app_main.now_ms = lambda: t3.received_ms + 10
         await app_main._zf_evaluate_symbol("BTCUSD", t1.received_ms, tick=t1, allow_dispatch=False)
         await app_main._zf_evaluate_symbol("BTCUSD", t2.received_ms, tick=t2, allow_dispatch=False)
         await app_main._zf_evaluate_symbol("BTCUSD", t3.received_ms, tick=t3, allow_dispatch=False)
@@ -307,6 +311,7 @@ async def run_phase5d():
             now_ms_fn=lambda: t3.received_ms + 10,
             on_abort_fn=lambda it, rsn, ts: pipe.rearm_after_aborted_dispatch(it["setup_id"], it["setup_version"], rsn, ts),
         )
+        app_main.now_ms = _orig_now_ms
         assert not sent_msgs and res_race and res_race[0]["dispatch_state"] == "DISPATCH_ABORTED", res_race
         assert db.get_setup("BTC-ORIG-A-SHORT", 1)["engine_status"] == "CONFIRMED_AWAITING_ENTRY"
         regressions["R7_main_py_batch_race_and_rearm"] = "PASS"
@@ -315,6 +320,7 @@ async def run_phase5d():
         send_mode["mode"] = "timeout"
         t4 = Tick.from_raw("BTCUSD", "47036.00", "47046.00", now0 + 250, now0 + 250, 4)
         cache.ingest_tick(t4)
+        app_main.now_ms = lambda: t4.received_ms + 10  # same replay-clock pin as R7
         await app_main._zf_evaluate_symbol("BTCUSD", t4.received_ms, tick=t4, allow_dispatch=False)
         res_amb = await outbox.dispatch_pending(
             send_fn=fake_tg, latest_tick_fn=cache.latest_tick,
@@ -329,6 +335,7 @@ async def run_phase5d():
             now_ms_fn=lambda: t4.received_ms + 20,
         )
         assert not res_amb2 and not sent_msgs
+        app_main.now_ms = _orig_now_ms
         regressions["R8_ambiguous_delivery_no_blind_retry"] = "PASS"
 
         # R9: SQLite disk restart recovery preserves exact state & blocks duplicates!
