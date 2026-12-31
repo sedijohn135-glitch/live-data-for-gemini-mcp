@@ -647,7 +647,6 @@ class UnifiedV6Pipeline:
         external_facts: dict | None = None,
         persist: bool = True,
         for_dispatch_revalidation: bool = False,
-        wall_now_ms: int | None = None,
     ) -> UnifiedOutcome:
         row = self.db.get_setup(setup_id, setup_version)
         if row is None:
@@ -732,7 +731,6 @@ class UnifiedV6Pipeline:
             max_clock_skew_ms=self.config.max_clock_skew_ms,
             queue_fault=queue_fault,
             reconnect_uncertain=reconnect_uncertain,
-            wall_now_ms=wall_now_ms,
             news_events=news_events,
             spread_baseline=spread_baseline,
             partner_bars=partner_bars,

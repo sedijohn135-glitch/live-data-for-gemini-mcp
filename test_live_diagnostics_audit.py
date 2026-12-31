@@ -15,7 +15,7 @@ from zf_v6 import agent_bridge, eval_diag
 from zf_v6.agent_bridge import run_unified_agents
 from zf_v6.contract import parse_and_validate_contract
 from zf_v6.lir import lir_rr_gate
-from zf_v6.market_feed import Tick, check_data_health
+from zf_v6.market_feed import Tick
 from zf_v6.shared_facts import build_shared_facts
 
 T_ACTIVE = T_START + 14 * 60_000
@@ -82,25 +82,6 @@ def test_confirmation_status_reports_disconnect_and_zero_v6_setups(monkeypatch):
 # ---------------------------------------------------------------- #2 wall-clock feed lag
 def _tick(ts: int) -> Tick:
     return Tick.from_raw("BTCUSD", "47034.00", "47036.00", ts, ts, 1, event_id="WC1")
-
-
-def test_u05_fails_when_evaluation_clock_lags_wall_clock():
-    eval_now = T_ACTIVE
-    tick = _tick(eval_now)
-    lagging = check_data_health("BTCUSD", True, tick, {}, eval_now, required_tfs=(),
-                                max_tick_age_ms=30_000, wall_now_ms=eval_now + 110_000)
-    assert lagging.reliable is False
-    assert any(i.startswith("EVAL_BEHIND_WALL_CLOCK(110000ms>30000ms)") for i in lagging.issues)
-
-    fresh = check_data_health("BTCUSD", True, tick, {}, eval_now, required_tfs=(),
-                              max_tick_age_ms=30_000, wall_now_ms=eval_now + 5_000)
-    assert not any(i.startswith("EVAL_BEHIND_WALL_CLOCK") for i in fresh.issues)
-
-
-def test_wall_clock_check_is_off_without_wall_clock():
-    # Replay / unit callers pass no wall clock: their historical clock must not be judged.
-    report = check_data_health("BTCUSD", True, _tick(T_ACTIVE), {}, T_ACTIVE, required_tfs=())
-    assert not any(i.startswith("EVAL_BEHIND_WALL_CLOCK") for i in report.issues)
 
 
 # ---------------------------------------------------------------- #3 last_eval bid/ask
@@ -356,72 +337,9 @@ def test_active_macros_rejected_in_final_gates_with_replacement_hint():
     assert "active_macros" in msg and "active_macro_any" in msg
 
 
-# ---------------------------------------------------------------- #7 option A + U22 diagnostics
+# ---------------------------------------------------------------- U22 diagnostics
 from zf_v6 import unified_authority as ua
 from zf_v6.conditions import EvalResult
-
-
-@pytest.fixture
-def clean_missed_throttle():
-    main._ZF_MISSED_LAST_EVAL.clear()
-    yield
-    main._ZF_MISSED_LAST_EVAL.clear()
-
-
-def _outcome_with_u23(status: str, detail: str):
-    return SimpleNamespace(gate_matrix={"U23_MODEL_TRIGGER_AND_PRICE": {"status": status, "detail": detail}})
-
-
-def test_u23_marker_only_for_missed_entry_fail(clean_missed_throttle):
-    assert main._zf_u23_missed_entry(_outcome_with_u23("FAIL", "MISSED_ENTRY: price ran beyond TP1 (never chase)"))
-    assert not main._zf_u23_missed_entry(_outcome_with_u23("PENDING", "Model #1 awaiting sweep"))
-    assert not main._zf_u23_missed_entry(_outcome_with_u23("FAIL", "wrong direction"))
-    assert not main._zf_u23_missed_entry(SimpleNamespace(gate_matrix={}))
-
-
-def test_missed_entry_throttle_skips_only_within_interval(clean_missed_throttle):
-    key = ("BTCUSD_V6_X_L2", 1)
-    t0 = 1_000_000
-    assert main._zf_skip_missed_entry(key, t0, force=False) is False  # never evaluated: run
-    main._zf_note_missed_entry(key, _outcome_with_u23("FAIL", "MISSED_ENTRY: beyond TP1"), t0)
-    assert main._zf_skip_missed_entry(key, t0 + 1_000, force=False) is True   # inside interval: skip
-    assert main._zf_skip_missed_entry(key, t0 + main.MISSED_ENTRY_EVAL_INTERVAL_MS, force=False) is False
-    assert main._zf_skip_missed_entry(key, t0 + 1_000, force=True) is False   # bar close / non-tick: never skip
-    assert main._zf_skip_missed_entry(key, t0 - 5_000, force=False) is False  # clock went backwards: never skip
-
-
-def test_throttle_is_lifted_as_soon_as_u23_is_no_longer_missed(clean_missed_throttle):
-    key = ("XAUUSD_V6_X_S2", 1)
-    main._zf_note_missed_entry(key, _outcome_with_u23("FAIL", "MISSED_ENTRY: beyond TP1"), 0)
-    assert main._zf_skip_missed_entry(key, 1_000, force=False) is True
-    # price came back: U23 is PENDING again -> the setup is evaluated on every tick, no delay
-    main._zf_note_missed_entry(key, _outcome_with_u23("PENDING", "Model #1 awaiting sweep"), 1_000)
-    assert key not in main._ZF_MISSED_LAST_EVAL
-    assert main._zf_skip_missed_entry(key, 1_100, force=False) is False
-
-
-def test_batch_forces_evaluation_on_bar_close_but_not_on_ticks(monkeypatch):
-    calls = []
-    cache = _FakeCache()
-
-    async def fake_eval(symbol, now, tick=None, *, allow_dispatch=True, ingest_tick=True,
-                        run_ab=True, force_eval=False, **kw):
-        calls.append(("eval", symbol, force_eval))
-
-    monkeypatch.setitem(main._ZF_RUNTIME, "cache", cache)
-    monkeypatch.setattr(main, "_zf_evaluate_symbol", fake_eval)
-    monkeypatch.setattr(main, "_lir_ab_tick", lambda *a, **k: None)
-    monkeypatch.setattr(main, "_zf_notify_dispatch", lambda: None)
-    events = [
-        _ev("TICK", "BTCUSD", _mk_tick("BTCUSD", 1), ts=1),
-        _ev("BAR_CLOSE", "BTCUSD", bar=SimpleNamespace(tf="M1"), ts=2),
-        _ev("TICK", "BTCUSD", _mk_tick("BTCUSD", 3), ts=3),
-        _ev("DISCONNECT", "BTCUSD", ts=4),
-        _ev("TICK", "BTCUSD", _mk_tick("BTCUSD", 5), ts=5),
-    ]
-    asyncio.run(main._zf_process_event_batch(events, 0))
-    # pre-bar flush (forced), bar close (forced), disconnect flush (forced), final tick flush (throttle-eligible)
-    assert [c[2] for c in calls] == [True, True, True, False]
 
 
 def test_u22_detail_names_failing_subgate_and_reason_and_keeps_pass_terse():

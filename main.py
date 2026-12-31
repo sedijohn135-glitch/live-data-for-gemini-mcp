@@ -1622,37 +1622,6 @@ async def _zf_warm_symbol_cache(symbol: str, bid: float, now: int) -> None:
     q.mark_resynced(symbol)
 
 
-# #7 (approved option A): a setup that stays WATCHING only because price already ran beyond TP1
-# (U23 MISSED_ENTRY, "never chase") is re-evaluated at most once per interval on TICKS. Closed-bar
-# and non-tick events always evaluate (force). Throttling only SKIPS an evaluation; a skipped setup
-# is never marked PASS, and a setup whose U23 is no longer MISSED_ENTRY is evaluated every tick again.
-MISSED_ENTRY_EVAL_INTERVAL_MS = 5_000
-_ZF_MISSED_LAST_EVAL: dict[tuple[str, int], int] = {}
-
-
-def _zf_u23_missed_entry(outcome) -> bool:
-    gate = (getattr(outcome, "gate_matrix", None) or {}).get("U23_MODEL_TRIGGER_AND_PRICE") or {}
-    return gate.get("status") == "FAIL" and "MISSED_ENTRY" in str(gate.get("detail", ""))
-
-
-def _zf_skip_missed_entry(key: tuple[str, int], now: int, *, force: bool) -> bool:
-    if force:
-        return False
-    last = _ZF_MISSED_LAST_EVAL.get(key)
-    if last is None:
-        return False
-    elapsed = now - last
-    # A negative elapsed time (clock went backwards, e.g. replay) is never throttled.
-    return 0 <= elapsed < MISSED_ENTRY_EVAL_INTERVAL_MS
-
-
-def _zf_note_missed_entry(key: tuple[str, int], outcome, now: int) -> None:
-    if _zf_u23_missed_entry(outcome):
-        _ZF_MISSED_LAST_EVAL[key] = now
-    else:
-        _ZF_MISSED_LAST_EVAL.pop(key, None)
-
-
 async def _zf_evaluate_symbol(
     symbol: str,
     now: int,
@@ -1662,7 +1631,6 @@ async def _zf_evaluate_symbol(
     ingest_tick: bool = True,
     partner_bars: dict[str, list[ZFBar]] | None = None,
     run_ab: bool = True,
-    force_eval: bool = False,
 ) -> None:
     """Hot-path evaluation using strictly the warmed EventMarketCache (ZERO history() calls inside tick path!).
     When `allow_dispatch=False` (inside batch drain), candidate outbox rows are staged WITHOUT sending until
@@ -1720,20 +1688,16 @@ async def _zf_evaluate_symbol(
     p_bars = partner_bars if partner_bars is not None else cache.get_partner_bars()
 
     for row in active:
-        key = (row["setup_id"], row["setup_version"])
-        if _zf_skip_missed_entry(key, now, force=force_eval):
-            continue
         out = engine.evaluate(
             row["setup_id"], row["setup_version"],
             tick=tick, raw_bars_by_tf=bars_by_tf,
             connected=ct.ready.is_set(), now_ms=now,
-            queue_fault=fault, reconnect_uncertain=reconn, wall_now_ms=now_ms(),
+            queue_fault=fault, reconnect_uncertain=reconn,
             news_events=news_ev, spread_baseline=sp_base,
             partner_bars=p_bars,
             daily_losses_today=ps.user_confirmed_daily_losses(now),
             persist=True,
         )
-        _zf_note_missed_entry(key, out, now)
         # Phase 5B.4: NEVER call record_signal_emitted / SIGNAL_SENT here before delivery ACK!
         if out.should_enqueue_outbox and out.outbox_item and engine.config.operating_mode != "UNIFIED_SHADOW":
             init_st = "SUPPRESSED_PAPER" if engine.config.mode != "live" or not engine.config.live_enter_now_enabled else "OUTBOX_PENDING"
@@ -1890,7 +1854,6 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
             raw_bars_by_tf=cache.bars_by_tf(sym, ts_now),
             connected=ct.ready.is_set(),
             now_ms=ts_now,
-            wall_now_ms=now_ms(),
             queue_fault=q.fault_for(sym),
             reconnect_uncertain=q.is_reconnect_uncertain(sym),
             news_events=cache.get_news(),
@@ -1996,14 +1959,13 @@ async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
     cache: EventMarketCache = _ZF_RUNTIME["cache"]
     pending: dict[str, tuple[ZFTick, int]] = {}  # symbol -> (latest tick, its receive ts)
 
-    async def _flush(symbol: str, *, force: bool = False) -> None:
+    async def _flush(symbol: str) -> None:
         item = pending.pop(symbol, None)
         if item is None:
             return
         tick, ts = item
         await _zf_evaluate_symbol(
             symbol, ts, tick=tick, allow_dispatch=False, ingest_tick=False, run_ab=False,
-            force_eval=force,
         )
 
     for item in events:
@@ -2013,7 +1975,7 @@ async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
                 _lir_ab_tick(item.symbol, item.tick, item.receive_ts_ms)  # every tick, in order
                 pending[item.symbol] = (item.tick, item.receive_ts_ms)
             elif item.kind == "BAR_CLOSE" and item.bar is not None:
-                await _flush(item.symbol, force=True)  # never coalesce across a closed candle
+                await _flush(item.symbol)  # never coalesce across a closed candle
                 cache.ingest_closed_bar(item.symbol, item.bar)
                 # Evaluate with the latest tick available at this replay step.
                 # Never fetch a newer external quote for a historical bar event.
@@ -2023,12 +1985,11 @@ async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
                     tick=cache.latest_tick(item.symbol),
                     allow_dispatch=False,
                     ingest_tick=False,
-                    force_eval=True,
                 )
             else:
                 # DISCONNECT / RECONNECT / OVERFLOW: never coalesced, flush everything first.
                 for sym in list(pending):
-                    await _flush(sym, force=True)
+                    await _flush(sym)
         except Exception as e:
             log.warning("zf_v6 event error %s: %s", item.symbol, e)
     for sym in list(pending):
