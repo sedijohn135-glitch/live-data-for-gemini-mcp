@@ -477,6 +477,19 @@ def should_record_agent_policy_shadow(
     return (now_ms - last_ts) >= heartbeat_ms
 
 
+def _u22_detail(m_ast, r_ast, md_ast, fb_ast, fb_st: str) -> str:
+    """U22 gate detail: each contract AST sub-gate status, plus its reason when it is not PASS
+    (e.g. "missing fact 'x'"). Diagnostic text only; never changes a status."""
+    parts = []
+    for name, res, st in (("macro", m_ast, m_ast.status), ("reeval", r_ast, r_ast.status),
+                          ("mand", md_ast, md_ast.status), ("forb", fb_ast, fb_st)):
+        item = f"{name}={st}"
+        if st not in (PASS, NOT_APPLICABLE) and getattr(res, "detail", None):
+            item += f" ({res.detail})"
+        parts.append(item)
+    return ", ".join(parts)
+
+
 @dataclass
 class UnifiedOutcome:
     setup_id: str
@@ -878,7 +891,7 @@ class UnifiedV6Pipeline:
         ast_ok = all(s in (PASS, NOT_APPLICABLE) for s in ast_statuses)
         gate("U22_CONTRACT_AST_GATES",
              CONFLICT_UNRESOLVED if CONFLICT_UNRESOLVED in ast_statuses else (PASS if ast_ok else (FAIL if FAIL in ast_statuses else PENDING)),
-             f"macro={m_ast.status}, reeval={r_ast.status}, mand={md_ast.status}, forb={fb_st}")
+             _u22_detail(m_ast, r_ast, md_ast, fb_ast, fb_st))
 
         gate("U23_MODEL_TRIGGER_AND_PRICE", model_res["status"], model_res["reason"])
 
