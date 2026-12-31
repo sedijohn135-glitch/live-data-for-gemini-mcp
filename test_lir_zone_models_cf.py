@@ -557,9 +557,15 @@ if __name__ == "__main__":
     sys.exit(subprocess.call([sys.executable, "-m", "pytest", __file__, "-q"] + sys.argv[1:]))
 
 
+def _obs_rev_bar(close):
+    """A closed M1 candle (closes 3 minutes after T0) whose body closes at `close`."""
+    return _bar("M1", MINUTE + 120_000, close + 0.3, close + 0.9, close - 0.3, close)
+
+
 def test_cf_obstacles_on_the_profit_path_ticket_line_and_alerts(tmp_path):
-    """The bot maps the turn-back levels of the profit path (M5 swings + the unfilled
-    FVG imbalance) into the 🟢 ticket with WHY tags, and alerts once at each one."""
+    """The 🟢 ticket maps the turn-back levels (M5 swings + the unfilled FVG) with WHY tags.
+    Touching an obstacle is SILENT; the alert comes only when the next closed M1 candle
+    closes back on the entry side of it (a real reversal): 🧱 with 'mbyll all tani'."""
     db = _db(tmp_path)
     runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
     bars = _atr_bars(2402.60, 2401.40)
@@ -567,10 +573,10 @@ def test_cf_obstacles_on_the_profit_path_ticket_line_and_alerts(tmp_path):
     m5 = [_bar("M5", T0 - (len(highs) - k) * 5 * MIN, h - 0.8, h, h - 1.0, h - 0.5)
           for k, h in enumerate(highs)]  # swings at 2405.00 and 2409.00 (entry→TP1 2412.00)
 
-    def feed5(seq):
+    def feed5(seq, m1):
         out = []
         for ts, bid in seq:
-            out += runner.on_tick("XAUUSD", _tk(bid, ts), {"M1": bars, "M5": m5}, ts,
+            out += runner.on_tick("XAUUSD", _tk(bid, ts), {"M1": m1, "M5": m5}, ts,
                                   connected=True)
         return out
 
@@ -579,7 +585,7 @@ def test_cf_obstacles_on_the_profit_path_ticket_line_and_alerts(tmp_path):
     seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
            (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
            (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
-    emitted = feed5(seq)
+    emitted = feed5(seq, bars)
     assert len(emitted) == 1
     # the 2409→2404→2403 drop leaves an UNFILLED bearish M5 gap: its near edge 2403.00 is
     # the first turn-back level; the 2405→2403→2402 gap was traversed later and is NOT listed
@@ -590,18 +596,54 @@ def test_cf_obstacles_on_the_profit_path_ticket_line_and_alerts(tmp_path):
                                                Decimal("2409.0")]
     assert mg["obs_kind"] == ["FVG", "majë", "majë"]
     db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
-    rows = feed5([(B + 70000, 2405.00),   # reaches the FVG edge AND the first swing...
-                  (B + 72000, 2405.00),   # ...one alert per tick: OBS1 then OBS2
-                  (B + 74000, 2409.05),   # the third obstacle (before the half-way alert)
-                  (B + 76000, 2409.00),   # the half-way alert follows on the next tick
-                  (B + 78000, 2409.10)])  # a new best only: no repeats
+    m1 = bars + [_obs_rev_bar(2402.50)]  # closes back under 2403 and 2405 (a real reversal)
+    # the touch itself is silent: no closed M1 candle has closed since the touch yet
+    assert not [r for r in feed5([(B + 70000, 2405.00), (B + 72000, 2405.00)], m1)
+                if ":OBS" in r["outbox_id"]]  # touches: no obstacle alert
+    rows = feed5([(B + 181000, 2402.60),   # the reversal candle is closed: OBS1 then OBS2
+                  (B + 183000, 2402.60)], m1)
     kinds = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
-    assert kinds == ["OBS1HIT", "OBS2HIT", "OBS3HIT", "MIDHIT"]
+    assert kinds == ["OBS1HIT", "OBS2HIT"]
     obs1 = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":OBS1HIT"))
     assert "🧱 Pengesë në 2403.00 (FVG e pambushur — imbalancë ku çmimi shpesh kthehet)" in obs1
-    assert "mbyll disa dhe vendos SL në breakeven" in obs1
+    assert "kthim i vërtetë" in obs1 and "mbyll all tani" in obs1
+    assert "vendos SL në breakeven" not in obs1
     obs2 = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":OBS2HIT"))
     assert "🧱 Pengesë në 2405.00 (majë swing — pengesë strukturore)" in obs2
+
+
+def test_cf_obstacle_passed_through_stays_silent_and_open(tmp_path):
+    """Price touches the obstacle and goes THROUGH it (the first closed M1 candle closes
+    beyond it): nothing is sent, the trade stays open, and a later return never alerts."""
+    db = _db(tmp_path)
+    runner, zk = _zone(db, zone_low="2400.00", zone_high="2401.00")
+    bars = _atr_bars(2402.60, 2401.40)
+    highs = [2402.0, 2403.0, 2405.0, 2403.0, 2402.0, 2403.0, 2409.0, 2404.0, 2403.0]
+    m5 = [_bar("M5", T0 - (len(highs) - k) * 5 * MIN, h - 0.8, h, h - 1.0, h - 0.5)
+          for k, h in enumerate(highs)]
+
+    def feed5(seq, m1):
+        out = []
+        for ts, bid in seq:
+            out += runner.on_tick("XAUUSD", _tk(bid, ts), {"M1": m1, "M5": m5}, ts,
+                                  connected=True)
+        return out
+
+    B = T0 + MIN
+    _warmup(runner, bars, B - 2000)
+    seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
+           (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
+           (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
+    assert len(feed5(seq, bars)) == 1
+    db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
+    passed = _bar("M1", MINUTE + 120_000, 2404.0, 2406.8, 2403.8, 2406.5)  # body beyond 2405
+    m1 = bars + [passed]
+    rows = feed5([(B + 70000, 2405.00), (B + 181000, 2406.40), (B + 183000, 2406.50),
+                  (B + 240000, 2402.60), (B + 300000, 2402.50)], m1)  # goes through, later returns
+    assert not [r for r in rows if ":OBS" in r["outbox_id"]]  # no obstacle alert at all
+    mg = runner.zones[zk].a["mg"]
+    assert set(mg["obs_pass"]) == {"OBS1HIT", "OBS2HIT"}  # both passed, closed for good
+    assert not mg.get("obs_hit")
 
 
 def test_cf_obstacles_equal_levels_cluster_and_filled_fvg_dropped(tmp_path):
@@ -614,10 +656,10 @@ def test_cf_obstacles_equal_levels_cluster_and_filled_fvg_dropped(tmp_path):
     m5 = [_bar("M5", T0 - (len(highs) - k) * 5 * MIN, h - 0.8, h, h - 1.0, h - 0.5)
           for k, h in enumerate(highs)]
 
-    def feed5(seq):
+    def feed5(seq, m1):
         out = []
         for ts, bid in seq:
-            out += runner.on_tick("XAUUSD", _tk(bid, ts), {"M1": bars, "M5": m5}, ts,
+            out += runner.on_tick("XAUUSD", _tk(bid, ts), {"M1": m1, "M5": m5}, ts,
                                   connected=True)
         return out
 
@@ -626,12 +668,15 @@ def test_cf_obstacles_equal_levels_cluster_and_filled_fvg_dropped(tmp_path):
     seq = [(B, 2400.80), (B + 3000, 2400.30), (B + 5000, 2399.90), (B + 7000, 2399.50),
            (B + 9000, 2399.70), (B + 10000, 2399.95), (B + 11000, 2400.25), (B + 12000, 2400.35),
            (B + 13000, 2400.30), (B + 14000, 2400.45), (B + 15500, 2400.50)]
-    emitted = feed5(seq)
+    emitted = feed5(seq, bars)
     assert len(emitted) == 1
     # the 2405.0/2405.1 pair is ONE EQ stop cluster; the filled 2401.50 gap is absent
     assert "🧱 Pengesa në rrugë: 2401.00 (FVG) · 2405.10 (EQ)" in emitted[0]["telegram_text"]
     db.update_outbox_state(f"ABX:{zk}:C", "SENT", B + 18000, dispatch_ts_ms=B + 18000)
-    rows = feed5([(B + 70000, 2401.00), (B + 72000, 2405.10)])
+    m1 = bars + [_obs_rev_bar(2400.60)]  # closes back under 2401.00 (a real reversal)
+    assert not [r for r in feed5([(B + 70000, 2401.00), (B + 72000, 2405.10)], m1)
+                if ":OBS" in r["outbox_id"]]  # touches: no obstacle alert
+    rows = feed5([(B + 181000, 2400.60), (B + 183000, 2400.60)], m1)
     kinds = [r["outbox_id"].rsplit(":", 1)[-1] for r in rows if "LATECONF" not in r["outbox_id"]]
     assert kinds == ["OBS1HIT", "OBS2HIT"]
     obs2 = next(r["telegram_text"] for r in rows if r["outbox_id"].endswith(":OBS2HIT"))

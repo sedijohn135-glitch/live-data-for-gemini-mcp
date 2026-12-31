@@ -331,6 +331,7 @@ class ZoneModelRunner:
         self._cf_env: dict[str, dict] = {}                    # envelope: last p, ts, spreads
         self._cf_quotes: dict[str, dict] = {}                 # quote changes per closed M1 candle
         self._bars_m5: dict[str, list[Bar]] = {}              # latest closed M5 bars (obstacle map)
+        self._bars_m1: dict[str, list[Bar]] = {}              # latest closed M1 bars (obstacle verdict)
         self._news: list = []                                 # calendar events for the /mes guard
 
     # -- persistence -----------------------------------------------------------------------
@@ -443,6 +444,7 @@ class ZoneModelRunner:
         bars_m1 = closed_only(bars_by_tf.get("M1") or [], now_ms)
         bars_m5 = closed_only(bars_by_tf.get("M5") or [], now_ms)
         self._bars_m5[str(symbol).upper()] = bars_m5
+        self._bars_m1[str(symbol).upper()] = bars_m1
         atr = self._atr14(bars_m1, now_ms)
         for zk, tr in list(self.zones.items()):
             # emitted zones keep being evaluated: every OTHER model that completes its
@@ -1868,14 +1870,26 @@ class ZoneModelRunner:
                 return self._warn_item(tr, kind, self._mg_tp_text(tr, i, tp, tick), now_ms)
         for i, o in enumerate(mg.get("obs") or [], 1):
             kind = f"{pre}OBS{i}HIT"
-            if kind in (mg.get("obs_hit") or []):
+            if kind in (mg.get("obs_hit") or []) or kind in (mg.get("obs_pass") or []):
                 continue
-            if f * exit_px >= f * _d(o):  # a structural obstacle on the profit path reached
-                mg.setdefault("obs_hit", []).append(kind)
+            touched = mg.setdefault("obs_touch", {})
+            if kind not in touched:
+                if f * exit_px < f * _d(o):  # not reached yet
+                    continue
+                touched[kind] = now_ms  # reached: silent, the next closed M1 candle decides
                 self._persist(tr, "A", tr.a, now_ms)
-                kinds_l = mg.get("obs_kind") or []
-                why = kinds_l[i - 1] if i - 1 < len(kinds_l) else ""
-                return self._warn_item(tr, kind, self._mg_obs_text(tr, _d(o), why, tick), now_ms)
+            verdict = self._obs_verdict(tr, _d(o), f, int(touched[kind]))
+            if verdict is None:
+                continue  # no M1 candle has closed since the touch yet
+            if verdict == "PASSED":  # price went through the obstacle: silent, never revisited
+                mg.setdefault("obs_pass", []).append(kind)
+                self._persist(tr, "A", tr.a, now_ms)
+                continue
+            mg.setdefault("obs_hit", []).append(kind)
+            self._persist(tr, "A", tr.a, now_ms)
+            kinds_l = mg.get("obs_kind") or []
+            why = kinds_l[i - 1] if i - 1 < len(kinds_l) else ""
+            return self._warn_item(tr, kind, self._mg_obs_text(tr, _d(o), why, tick), now_ms)
         if tr.tps and not mg.get("mid_done") and fav >= self._mg_be_min(tr, entry):
             mg["mid_done"] = True  # the half-way obstacle: the classic scale-out point
             self._persist(tr, "A", tr.a, now_ms)
@@ -2233,6 +2247,17 @@ class ZoneModelRunner:
             self._mg_footer(tr),
         ])
 
+    def _obs_verdict(self, tr: ZoneTracker, o, f: int, touch_ms: int) -> str | None:
+        """The FIRST closed M1 candle that closes after the obstacle touch decides, so the
+        verdict comes within one minute of the touch (never after a long retrace):
+        REVERSAL = its body closes back on the entry side of the obstacle (against the trade);
+        PASSED = its body closes beyond the obstacle (price went through). None = no candle yet."""
+        bars = sorted((b for b in (self._bars_m1.get(str(tr.symbol).upper()) or [])
+                       if b.close_ms > touch_ms), key=lambda b: b.open_ms)
+        if not bars:
+            return None
+        return "REVERSAL" if f * _d(bars[0].close) < f * o else "PASSED"
+
     def _mg_obs_text(self, tr: ZoneTracker, o, why: str, tick: Tick) -> str:
         reason = {
             "FVG": "FVG e pambushur — imbalancë ku çmimi shpesh kthehet",
@@ -2241,8 +2266,8 @@ class ZoneModelRunner:
             "fund": "fund swing — pengesë strukturore",
         }.get(why, "pengesë strukturore")
         return "\n".join([
-            f"🧱 Pengesë në {fmt_price(o, tr.digits)} ({reason}) — çmimi e arriti — "
-            "vendos vetë: mbyll disa dhe vendos SL në breakeven",
+            f"🧱 Pengesë në {fmt_price(o, tr.digits)} ({reason}) — kthim i vërtetë (M1 mbyllur "
+            "kundër trade-it) — mbyll all tani",
             self._side_line(tr, tick),
             f"SL: {fmt_price(tr.sl, tr.digits)} · Zona: {self._zone_line(tr)}",
             self._mg_footer(tr),
