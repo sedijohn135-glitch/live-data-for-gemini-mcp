@@ -339,7 +339,9 @@ def check_data_health(
     required_tfs: tuple[str, ...] = ("M1", "M5"),
     spec: SymbolSpec | None = None,
 ) -> DataHealthReport:
-    """Verify broker feed reliability. Any issue sets reliable=False (entry blocked)."""
+    """Verify broker feed reliability. Any issue sets reliable=False (entry blocked).
+
+    """
     issues: list[str] = []
     metadata_notes: list[str] = []
     if not connected:

@@ -650,6 +650,15 @@ _VACUOUS_PASS = {"op": "FACT", "key": "thesis_matches_side"}
 _THESIS_NOT_INVALIDATED = {"op": "FACT", "key": "never_triggered"}
 
 
+def lir_rr_gate(risk_res: dict, tick) -> tuple[str, str]:
+    """/lir RR/SL gate (U21_SL_AND_LIVE_RR): RR minimums and SL limits are removed, only the
+    spread stays. ONE source for the U21 gate AND the riskReward agent, so the two cannot
+    disagree (the agent used to report the raw canonical RR/SL FAIL while U21 passed)."""
+    if tick is not None and not risk_res.get("spread_ok", False):
+        return "FAIL", f"LIR: spread {risk_res.get('spread')} exceeds contract maximum"
+    return "PASS", "LIR: RR/SL limits removed; spread within maximum"
+
+
 def lir_contract_defaults(raw: dict | str) -> dict | str:
     """/lir contract acceptance (point 6): fill in defaults for the REMOVED check fields so a
     contract that omits HTF / RR / shadow-delta / conviction fields (or has no spread limit of

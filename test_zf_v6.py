@@ -307,6 +307,16 @@ def run_eval(contract: dict, bars_by_tf: dict, bid="1999.45", ask="1999.65",
     return out, engine, db
 
 
+def run_eval_legacy(contract: dict, bars_by_tf: dict, **kw):
+    """Models a setup stored BEFORE the canonical fact-key rule (live-diagnostics audit #4).
+
+    Registration skips ONLY the fact-slot key check; evaluation stays fully active. The
+    fail-closed behaviour under test is unchanged: an UNKNOWN fact never passes a gate."""
+    with mock.patch("zf_v6.conditions.check_fact_key", lambda *a, **k: None):
+        return run_eval(contract, bars_by_tf, **kw)
+
+
+
 def test_no_execution_code_in_zf_v6():
     forbidden = ("ProtoOA", "NewOrder", "order_send", "MetaTrader5", "ClosePosition", "AmendPosition", "PlaceOrder")
     for p in Path("zf_v6").rglob("*.py"):
@@ -748,7 +758,7 @@ def _awaiting_collection_contract(setup_id: str) -> dict:
 
 
 def test_regression_A_transient_ilos_pending_stays_watching_and_active():
-    out, engine, db = run_eval(_transient_pending_contract("XAU-PENDING-A"), make_clean_short_bars(),
+    out, engine, db = run_eval_legacy(_transient_pending_contract("XAU-PENDING-A"), make_clean_short_bars(),
                               external_facts=PENDING_COLLECTION_FACTS)
     assert out.evidence["ilos"]["status"] == PENDING
     assert out.evidence["ilos"]["needs_reanalysis"] is False
@@ -773,7 +783,7 @@ def test_regression_A_transient_ilos_pending_stays_watching_and_active():
 
 def test_regression_B_transient_setup_stays_reevaluable_after_first_no_trade():
     bars = make_clean_short_bars()
-    out1, engine, db = run_eval(_transient_pending_contract("XAU-PENDING-B"), bars,
+    out1, engine, db = run_eval_legacy(_transient_pending_contract("XAU-PENDING-B"), bars,
                                 external_facts=PENDING_COLLECTION_FACTS)
     assert out1.engine_status == "WATCHING" and not out1.setup_valid
     assert out1.blocking_reasons  # first evaluation is a NO TRADE
@@ -791,7 +801,7 @@ def test_regression_B_transient_setup_stays_reevaluable_after_first_no_trade():
 
 def test_regression_C_ilos_pending_is_not_pass_and_creates_no_enter_now():
     # Even with live_enter_now armed, PENDING must not become PASS/alignment or emit.
-    out, engine, db = run_eval(_transient_pending_contract("XAU-PENDING-C"), make_clean_short_bars(),
+    out, engine, db = run_eval_legacy(_transient_pending_contract("XAU-PENDING-C"), make_clean_short_bars(),
                               live_mode=True, live_flag=True, external_facts=PENDING_COLLECTION_FACTS)
     assert out.evidence["ilos"]["status"] == PENDING
     assert out.evidence["pda"]["status"] == PENDING  # NOT PASS / NOT confirmed alignment
@@ -859,7 +869,7 @@ def _unknown_fact_contract(setup_id: str) -> dict:
 
 
 def test_regression_F1_ilos_unknown_missing_fact_stays_watching_and_active():
-    out, engine, db = run_eval(_unknown_fact_contract("XAU-UNKNOWN-F1"), make_clean_short_bars())
+    out, engine, db = run_eval_legacy(_unknown_fact_contract("XAU-UNKNOWN-F1"), make_clean_short_bars())
     assert out.evidence["ilos"]["status"] == UNKNOWN
     assert out.evidence["ilos"]["needs_reanalysis"] is False
     assert "missing fact 'd1_bias'" in out.evidence["ilos"]["reason"]
@@ -876,7 +886,7 @@ def test_regression_F1_ilos_unknown_missing_fact_stays_watching_and_active():
 
 def test_regression_F2_ilos_unknown_setup_stays_reevaluable():
     bars = make_clean_short_bars()
-    out1, engine, db = run_eval(_unknown_fact_contract("XAU-UNKNOWN-F2"), bars)
+    out1, engine, db = run_eval_legacy(_unknown_fact_contract("XAU-UNKNOWN-F2"), bars)
     assert out1.engine_status == "WATCHING" and not out1.setup_valid
     assert out1.blocking_reasons  # first evaluation is a NO TRADE
     # Second evaluation on the same engine/db must still process the SAME setup.
@@ -890,7 +900,7 @@ def test_regression_F2_ilos_unknown_setup_stays_reevaluable():
 
 def test_regression_F3_ilos_unknown_is_not_pass_and_no_enter_now():
     # Even with live_enter_now armed, UNKNOWN must never count as PASS/alignment or emit.
-    out, engine, db = run_eval(_unknown_fact_contract("XAU-UNKNOWN-F3"), make_clean_short_bars(),
+    out, engine, db = run_eval_legacy(_unknown_fact_contract("XAU-UNKNOWN-F3"), make_clean_short_bars(),
                               live_mode=True, live_flag=True)
     assert out.evidence["ilos"]["status"] == UNKNOWN
     assert out.evidence["pda"]["status"] == PENDING  # NOT PASS / NOT confirmed alignment

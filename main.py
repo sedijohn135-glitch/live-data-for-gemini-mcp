@@ -1630,6 +1630,7 @@ async def _zf_evaluate_symbol(
     allow_dispatch: bool = True,
     ingest_tick: bool = True,
     partner_bars: dict[str, list[ZFBar]] | None = None,
+    run_ab: bool = True,
 ) -> None:
     """Hot-path evaluation using strictly the warmed EventMarketCache (ZERO history() calls inside tick path!).
     When `allow_dispatch=False` (inside batch drain), candidate outbox rows are staged WITHOUT sending until
@@ -1652,7 +1653,8 @@ async def _zf_evaluate_symbol(
     if not active:
         # /lir: A/B keep following zones the old system stopped evaluating (NEEDS_REANALYSIS,
         # MISSED_ENTRY) even when NO active setup remains for this symbol.
-        _lir_ab_tick(symbol, tick, now)
+        if run_ab:
+            _lir_ab_tick(symbol, tick, now)
         return
     if tick is None:
         meta = ct.latest_tick_meta(symbol)
@@ -1731,7 +1733,8 @@ async def _zf_evaluate_symbol(
     # /lir: the independent zone models A/B run on EVERY price, outside the old gate chain.
     # They keep following zones the old system refuses (NEEDS_REANALYSIS / MISSED_ENTRY) and
     # are suppressed entirely in /vjeter. Alerting only — the bot never opens orders.
-    _lir_ab_tick(symbol, tick, now, bars_by_tf)
+    if run_ab:
+        _lir_ab_tick(symbol, tick, now, bars_by_tf)
 
     if allow_dispatch:
         _zf_notify_dispatch()
@@ -1945,21 +1948,34 @@ async def _zf_dispatch_outbox(now_hint: int | None = None) -> list[dict]:
 async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
     """Apply each event once in chronological order, then notify dispatch.
 
+    Coalescing (queue-lag fix): every TICK is ingested into the cache and given to the
+    zone models A/B IN ORDER (their sweep / extreme tracking stays per tick). The v6 engine
+    (33 gates) is evaluated ONCE per symbol per batch, on that symbol's latest tick, instead
+    of once per tick. A BAR_CLOSE, DISCONNECT, RECONNECT or OVERFLOW event is never coalesced:
+    the pending engine evaluation is flushed before it is applied.
+
     Transport/dispatch must never block the ordered market queue.
     """
     cache: EventMarketCache = _ZF_RUNTIME["cache"]
+    pending: dict[str, tuple[ZFTick, int]] = {}  # symbol -> (latest tick, its receive ts)
+
+    async def _flush(symbol: str) -> None:
+        item = pending.pop(symbol, None)
+        if item is None:
+            return
+        tick, ts = item
+        await _zf_evaluate_symbol(
+            symbol, ts, tick=tick, allow_dispatch=False, ingest_tick=False, run_ab=False,
+        )
+
     for item in events:
         try:
             if item.kind == "TICK" and item.tick is not None:
                 cache.ingest_tick(item.tick)
-                await _zf_evaluate_symbol(
-                    item.symbol,
-                    item.receive_ts_ms,
-                    tick=item.tick,
-                    allow_dispatch=False,
-                    ingest_tick=False,
-                )
+                _lir_ab_tick(item.symbol, item.tick, item.receive_ts_ms)  # every tick, in order
+                pending[item.symbol] = (item.tick, item.receive_ts_ms)
             elif item.kind == "BAR_CLOSE" and item.bar is not None:
+                await _flush(item.symbol)  # never coalesce across a closed candle
                 cache.ingest_closed_bar(item.symbol, item.bar)
                 # Evaluate with the latest tick available at this replay step.
                 # Never fetch a newer external quote for a historical bar event.
@@ -1970,8 +1986,17 @@ async def _zf_process_event_batch(events: list, now: int) -> list[dict]:
                     allow_dispatch=False,
                     ingest_tick=False,
                 )
+            else:
+                # DISCONNECT / RECONNECT / OVERFLOW: never coalesced, flush everything first.
+                for sym in list(pending):
+                    await _flush(sym)
         except Exception as e:
             log.warning("zf_v6 event error %s: %s", item.symbol, e)
+    for sym in list(pending):
+        try:
+            await _flush(sym)
+        except Exception as e:
+            log.warning("zf_v6 event error %s: %s", sym, e)
     _zf_notify_dispatch()
     return []
 
@@ -2642,7 +2667,7 @@ async def _run_v6_status() -> str:
     zf_summary = engine.status_summary()
     box = v6.ensure_state(state)
     legacy = "\n".join(v6.summary(s, w) for s, w in box["watches"].items()) or "No legacy_v0 scenarios watched."
-    extra = confirmation.status_text(state)
+    extra = "legacy_v0 confirmation section (the v6.0 setups are listed above):\n" + confirmation.status_text(state)
     return (
         f"MULTISNIPER07 v6.0 Zero Float Engine (mode={zf_summary['mode']}, "
         f"live_enter_now={zf_summary['live_enter_now_enabled']}, schema_v={zf_summary['db_schema_version']}):\n"
@@ -2669,10 +2694,19 @@ async def _run_v6_contract_schema() -> str:
 
 
 async def _run_confirmation_status() -> str:
-    """Read-only diagnostics: whether live confirmations can run, their Telegram readiness and tracked setup count."""
+    """Read-only diagnostics: whether live confirmations can run, their Telegram readiness and
+    the active setup counts. v6.0 setups (watch_v6 / SQLite) and the legacy_v0 confirmation
+    records are counted SEPARATELY so the v6.0 count is never hidden behind a legacy-only one."""
     cfg = confirmation.settings()
     box = confirmation.ensure_state(state)
-    active = sum(r["state"] not in confirmation.state.TERMINAL for r in box["records"].values())
+    legacy_active = sum(r["state"] not in confirmation.state.TERMINAL for r in box["records"].values())
+    db, _ = _get_zf()
+    v6_rows = db.list_setups(active_only=True)
+    v6_active = len(v6_rows)
+    v6_by_status: dict[str, int] = {}
+    for r in v6_rows:
+        key = str(r.get("engine_status") or "UNKNOWN")
+        v6_by_status[key] = v6_by_status.get(key, 0) + 1
     feed_ready = ct.ready.is_set()
     telegram_ready = bool(env("TELEGRAM_BOT_TOKEN") and env("TELEGRAM_CHAT_ID"))
     if not cfg.enabled:
@@ -2683,16 +2717,18 @@ async def _run_confirmation_status() -> str:
         next_step = "configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
     elif not feed_ready:
         next_step = "restore the cTrader connection; confirmations require live market data"
-    elif not active:
+    elif not (v6_active or legacy_active):
         next_step = "ask Gemini to call watch_v6 or watch_v13 with a valid setup"
     else:
         next_step = "setups are being evaluated; check the status tool for verdicts"
+    by_status = ", ".join(f"{k}={v}" for k, v in sorted(v6_by_status.items())) or "none"
     return "\n".join([
         f"Confirmation enabled: {cfg.enabled}",
         f"Mode: {cfg.mode} (live sends Telegram; simulation only logs)",
-        f"cTrader market feed connected: {feed_ready}",
+        f"cTrader market feed connected: {feed_ready} (live connection flag, same one v6.0 evaluates with)",
         f"Telegram credentials configured: {telegram_ready}",
-        f"Active setups registered: {active}",
+        f"MULTISNIPER07 v6.0 active setups: {v6_active} ({by_status})",
+        f"legacy_v0 confirmation records active: {legacy_active}",
         f"Next step: {next_step}",
         confirmation.status_text(state),
     ])

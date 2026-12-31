@@ -49,7 +49,7 @@ from .emission_authority import (
     validate_consolidated_provenance,
 )
 from . import lifecycle_notify as ln
-from .lir import lir_contract_defaults, lir_filter_agent_blocks
+from .lir import lir_contract_defaults, lir_filter_agent_blocks, lir_rr_gate
 from .market_feed import Bar, Tick, executable_quote
 from .mode_store import lir_active
 from .shared_facts import build_shared_facts
@@ -477,6 +477,19 @@ def should_record_agent_policy_shadow(
     return (now_ms - last_ts) >= heartbeat_ms
 
 
+def _u22_detail(m_ast, r_ast, md_ast, fb_ast, fb_st: str) -> str:
+    """U22 gate detail: each contract AST sub-gate status, plus its reason when it is not PASS
+    (e.g. "missing fact 'x'"). Diagnostic text only; never changes a status."""
+    parts = []
+    for name, res, st in (("macro", m_ast, m_ast.status), ("reeval", r_ast, r_ast.status),
+                          ("mand", md_ast, md_ast.status), ("forb", fb_ast, fb_st)):
+        item = f"{name}={st}"
+        if st not in (PASS, NOT_APPLICABLE) and getattr(res, "detail", None):
+            item += f" ({res.detail})"
+        parts.append(item)
+    return ", ".join(parts)
+
+
 @dataclass
 class UnifiedOutcome:
     setup_id: str
@@ -846,11 +859,9 @@ class UnifiedV6Pipeline:
              f"stuck={agent_res['supervisor_stuck']}, qc={agent_res['reconciled']['qc']['effective_status']}")
         if lir_on:
             # /lir: RR minimums and SL limits are removed — only the spread stays (point 3).
-            if tick is not None and not risk_res.get("spread_ok", False):
-                gate("U21_SL_AND_LIVE_RR", FAIL,
-                     f"LIR: spread {risk_res.get('spread')} exceeds contract maximum")
-            else:
-                gate("U21_SL_AND_LIVE_RR", PASS, "LIR: RR/SL limits removed; spread within maximum")
+            # Same function the riskReward agent uses (lir_rr_gate), so they always agree.
+            st_rr, det_rr = lir_rr_gate(risk_res, tick)
+            gate("U21_SL_AND_LIVE_RR", st_rr, det_rr)
         else:
             gate("U21_SL_AND_LIVE_RR", risk_res["status"], risk_res["reason"])
 
@@ -878,7 +889,7 @@ class UnifiedV6Pipeline:
         ast_ok = all(s in (PASS, NOT_APPLICABLE) for s in ast_statuses)
         gate("U22_CONTRACT_AST_GATES",
              CONFLICT_UNRESOLVED if CONFLICT_UNRESOLVED in ast_statuses else (PASS if ast_ok else (FAIL if FAIL in ast_statuses else PENDING)),
-             f"macro={m_ast.status}, reeval={r_ast.status}, mand={md_ast.status}, forb={fb_st}")
+             _u22_detail(m_ast, r_ast, md_ast, fb_ast, fb_st))
 
         gate("U23_MODEL_TRIGGER_AND_PRICE", model_res["status"], model_res["reason"])
 

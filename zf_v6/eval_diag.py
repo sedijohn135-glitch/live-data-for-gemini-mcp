@@ -57,7 +57,17 @@ def _repeat_ms() -> int:
         return 5000
 
 
-def _build_snapshot(outcome, config, now_ms, wall_ms: int, count: int) -> dict:
+def _tick_price(value):
+    """Exact quote as a JSON number (None when absent); Decimal is kept exact via str()."""
+    if value is None:
+        return None
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_snapshot(outcome, config, now_ms, wall_ms: int, count: int, tick=None) -> dict:
     gates = dict(getattr(outcome, "gate_matrix", None) or {})
     gate_status: dict[str, str] = {}
     counts = {"pass": 0, "pending": 0, "fail": 0, "na": 0}
@@ -93,6 +103,12 @@ def _build_snapshot(outcome, config, now_ms, wall_ms: int, count: int) -> dict:
     ev = getattr(outcome, "evidence", None) or {}
     trap = ev.get("trap") if isinstance(ev.get("trap"), dict) else {}
     quote = ev.get("quote") if isinstance(ev.get("quote"), dict) else {}
+    # The quote this evaluation pass actually used (the tick passed into evaluate). The
+    # evidence dict has no "quote" key, so reading it always returned null.
+    if tick is not None:
+        bid_v, ask_v = _tick_price(getattr(tick, "bid", None)), _tick_price(getattr(tick, "ask", None))
+    else:
+        bid_v, ask_v = quote.get("bid"), quote.get("ask")
     return {
         "source": "live_eval",
         "ts_ms": int(wall_ms),
@@ -121,8 +137,8 @@ def _build_snapshot(outcome, config, now_ms, wall_ms: int, count: int) -> dict:
         "missing_required": [_clip(x, 200) for x in (summary.get("missing_required") or [])][:8],
         "supervisor_stuck": summary.get("supervisor_stuck") or None,
         "trap_phase": trap.get("phase"),
-        "bid": quote.get("bid"),
-        "ask": quote.get("ask"),
+        "bid": bid_v,
+        "ask": ask_v,
         "config_mode": getattr(config, "mode", None),
         "live_enter_now_enabled": getattr(config, "live_enter_now_enabled", None),
     }
@@ -220,7 +236,7 @@ def _fallback_db_snapshot(db, setup_id: str, version: int) -> dict | None:
     }
 
 
-def record_evaluation(pipeline, outcome, now_ms=None) -> None:
+def record_evaluation(pipeline, outcome, now_ms=None, tick=None) -> None:
     """Store the latest snapshot and emit the (coalesced) log line. Never raises."""
     try:
         setup_id = str(getattr(outcome, "setup_id", "?"))
@@ -232,7 +248,8 @@ def record_evaluation(pipeline, outcome, now_ms=None) -> None:
         with _LOCK:
             prev = _LATEST.get(key)
             count = (prev["eval_count"] + 1) if prev and prev.get("eval_count") is not None else 1
-            snap = _build_snapshot(outcome, getattr(pipeline, "config", None), now_ms, wall_ms, count)
+            snap = _build_snapshot(outcome, getattr(pipeline, "config", None), now_ms, wall_ms, count,
+                                   tick=tick)
             _LATEST[key] = snap
             if len(_LATEST) > _MAX_SETUPS:
                 oldest = sorted(_LATEST, key=lambda k: _LATEST[k]["ts_ms"])[: len(_LATEST) - _MAX_SETUPS]
@@ -275,7 +292,7 @@ def _wrap_evaluate(cls) -> None:
     @functools.wraps(orig)
     def evaluate(self, *args, **kwargs):
         outcome = orig(self, *args, **kwargs)
-        record_evaluation(self, outcome, kwargs.get("now_ms"))
+        record_evaluation(self, outcome, kwargs.get("now_ms"), tick=kwargs.get("tick"))
         return outcome
 
     evaluate._v6_eval_diag = True

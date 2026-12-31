@@ -23,6 +23,7 @@ from typing import Any
 
 from . import CONTRACT_VERSION, DEPRECATED_CONTRACT_VERSIONS, LEGACY_CONTRACT_VERSION, STRATEGY_VERSION
 from .conditions import validate_condition
+from .fact_registry import FACT_CATALOG, SLOT_KEYS
 from .conflicts import STRATEGY_CONFLICTS
 from .decimal_utils import SymbolSpec, fmt_price, validate_tick_price
 from .models import ENTRY_MODEL_REGISTRY
@@ -148,13 +149,13 @@ def _opt_condition(obj: dict, key: str, path: str) -> dict | None:
     val = obj.get(key)
     if val is None:
         return None
-    validate_condition(val, f"{path}.{key}")
+    validate_condition(val, f"{path}.{key}", slot=key)
     return val
 
 
 def _req_condition(obj: dict, key: str, path: str) -> dict:
     val = _req(obj, key, path)
-    validate_condition(val, f"{path}.{key}")
+    validate_condition(val, f"{path}.{key}", slot=key)
     return val
 
 
@@ -1021,7 +1022,18 @@ def export_json_schema() -> dict:
                 "required": ["op"],
                 "properties": {
                     "op": {"enum": ["FACT", "ALL_OF", "ANY_OF", "SEQUENCE", "IF_THEN", "NOT"]},
-                    "key": {"type": "string"},
+                    "key": {
+                        "type": "string",
+                        "enum": sorted(FACT_CATALOG),
+                        "description": (
+                            "Canonical fact key only (closed enum; no aliases; a key is valid only in the slot "
+                            "listed in x-slot_fact_keys). Boolean facts: equals:true means true_means, "
+                            "equals:false means false_means (see x-fact_catalog). UNKNOWN never satisfies "
+                            "either polarity."
+                        ),
+                        "x-fact_catalog": FACT_CATALOG,
+                        "x-slot_fact_keys": {slot: list(keys) for slot, keys in SLOT_KEYS.items()},
+                    },
                     "equals": {},
                     "in": {"type": "array"},
                     "min": {"type": "number"},
