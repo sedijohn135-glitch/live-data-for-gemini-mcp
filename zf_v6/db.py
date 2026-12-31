@@ -454,6 +454,20 @@ class ZFDatabase:
         rows = self.conn.execute(f"SELECT * FROM zf_outbox {where} ORDER BY created_at_ms", params).fetchall()
         return [dict(r) for r in rows]
 
+    def list_stuck_outbox(self, states: tuple[str, ...], updated_before_ms: int) -> list[dict]:
+        """Read-only: claimed rows not updated since ``updated_before_ms``. No telegram_text is loaded."""
+        marks = ",".join("?" for _ in states)
+        rows = self.conn.execute(
+            f"""
+            SELECT outbox_id, setup_id, symbol, state, attempts, updated_at_ms
+            FROM zf_outbox
+            WHERE state IN ({marks}) AND updated_at_ms <= ?
+            ORDER BY updated_at_ms
+            """,
+            (*states, updated_before_ms),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def update_outbox_state(self, outbox_id: str, state: str, now_ms: int, *,
                             attempts: int | None = None, dispatch_ts_ms: int | None = None,
                             last_error: str | None = None) -> None:
@@ -470,6 +484,23 @@ class ZFDatabase:
             params.append(last_error)
         params.append(outbox_id)
         self.conn.execute(f"UPDATE zf_outbox SET {', '.join(fields)} WHERE outbox_id = ?", params)
+
+    def claim_outbox(self, outbox_id: str, now_ms: int, new_state: str = "DISPATCH_REVALIDATING") -> bool:
+        """Atomic claim: moves a row to new_state only while it is still dispatchable.
+
+        The state precondition is part of the UPDATE itself, so two workers reading the same row
+        cannot both succeed: exactly one UPDATE sees the dispatchable state and reports rowcount 1.
+        """
+        cur = self.conn.execute(
+            """
+            UPDATE zf_outbox
+            SET state = ?, updated_at_ms = ?
+            WHERE outbox_id = ?
+              AND state IN ('PENDING', 'OUTBOX_PENDING')
+            """,
+            (new_state, now_ms, outbox_id),
+        )
+        return cur.rowcount == 1
 
     def log_event_stream(self, row: dict[str, Any]) -> bool:
         cur = self.conn.execute(
