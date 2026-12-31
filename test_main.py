@@ -27,9 +27,6 @@ async def fake_telegram(text):
     return True
 
 
-main.telegram = fake_telegram
-
-
 class FakeCT:
     live, account, error = True, {"traderLogin": 7}, None
     ids = {"XAUUSD": 1, "BTCUSD": 2}
@@ -783,6 +780,7 @@ async def check_v11_alarms():
 
 
 if __name__ == "__main__":
+    main.telegram = fake_telegram  # script mode only: never at import time (pytest imports this file)
     check_pure()
     check_levels()
     check_env_file()
