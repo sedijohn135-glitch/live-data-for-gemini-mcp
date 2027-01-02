@@ -137,14 +137,27 @@ def run(ctx):
                        + (f"; against: {', '.join(con)}" if con else "") + f"; {len(fin['failedGates'])} ENTER NOW "
                        "check(s) not met."]
         missing = fin["failedGates"][:4] or fin["mainReasons"][:2] or ["confirmation still building"]
+        top = (r.get("riskReward") or {}).get("maxEntry")
+        if top is not None:
+            word = "Ask jo mbi" if st["direction"] == "BUY" else "Bid jo nën"
+            plan.append(f"Kufiri i hyrjes (min 1.2R te TP1): {word} {f(top)}")
         body = head + plan + ["", "Reason:", *reasons[:2], "", "Conflicts / Missing confirmation:"] \
             + [f"• {x}" for x in missing]
     elif dec == "INVALIDATED":
         body = head + ["", "Invalidation reason:", *reasons]
     else:
         body = head + ["", "Reason:", *reasons]
+    status = STATUS[dec]
+    if fin.get("entryA"):
+        status = "HYRJE A (TEST) · VETËM MANUALE NË MT5"
+        entry = ctx["ask"] if st["direction"] == "BUY" else ctx["bid"]
+        top = r["riskReward"]["maxEntry"]
+        body = ["🅰️ HYRJE A — E HERSHME (sweep + reclaim) · TEST", ""] + head[2:] + plan[:2] \
+            + [f"Çmimi i hyrjes: {f(entry)}",
+               f"Mos hyr {'mbi' if st['direction'] == 'BUY' else 'nën'} {f(top)}", "",
+               "Nuk janë kërkuar: MSS, M15/M5, momentum, score dhe kuorumi. Rreziku është më i lartë se te hyrja B."]
     mode = follow_mode(dec, r.get("invalidation", {}).get("invalidationType"), st["setupId"],
                        bool(r.get("zoneTouch", {}).get("touched")))
     text = "\n".join(body + (["", FOLLOW[mode].format(id=st["setupId"])] if mode else [])
-                     + ["", f"Final status: {STATUS[dec]}"])
+                     + ["", f"Final status: {status}"])
     return report(SPEC, "PASS", 100, 100, summary=f"{dec} message", recommendation="NO_OPINION", text=text)

@@ -69,6 +69,7 @@ If uncertain return WAIT; weak, AVOID; clearly invalid, INVALIDATED; price moved
             "agentSummary": "{agent: text}", "manualActionText": "str", "telegramPriority": "HIGH | MEDIUM | LOW",
             "shouldNotifyTelegram": "bool (set by the dedup rules)", "gatesPassed": "bool", "failedGates": "[str]",
             "failedKeys": "[str]: the failed gates' keys (GATE_KEYS)",
+            "entryA": "bool: the early sweep entry holds now (its own message, not ENTER NOW)",
             "entryMode": "A (a free way in) | B (the pull-back consumed and resumed) | -",
             "board": "{agent: SUPPORT | AGAINST | NEUTRAL}: every agent's stance, for the ledger"},
     recommendations=("SUPPORT_ENTRY", "WAIT", "AVOID", "INVALIDATE"),
@@ -121,6 +122,54 @@ def controlled_pullback(g, m1, m5):
     peak = max(b[2] for b in m1[-6:])
     a5 = atr(m5) if len(m5) >= 10 else 0.0
     return (not up(last)) and last[4] > g.near and peak - last[4] >= max(0.25 * a5, 0.1 * g.risk)
+
+
+def sweep_reversal(r, setup):
+    """A sweep setup whose own proofs are all in (sweep + reclaim, MSS, displacement, M1 with it). At such a turn M15
+    and M5 still point the old way, so the LTF alignment veto would only pass once the entry is gone."""
+    return bool((setup or {}).get("requiredSweep") is not None
+                and (r.get("liquidity", {}).get("facts") or {}).get("requiredSweepConfirmed")
+                and (r.get("marketStructure", {}).get("facts") or {}).get("chochConfirmed")
+                and "displacement" in (r.get("priceAction", {}).get("signals") or [])
+                and (r.get("ltf", {}).get("timeframes") or {}).get("M1") == "WITH")
+
+
+# Entry A has its own short list: only these ENTER NOW gates can stop it. No quorum, score, MSS, M15/M5 or momentum.
+EARLY_GATES = {"quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredIfvg", "falseProof",
+               "adverseHTF", "coolDown", "alreadySent"}
+
+
+def early_entry(r, setup, keys, ask, bid):
+    """Entry A: a sweep setup just after its reclaim, while the price still gives the minimum RR to TP1."""
+    top = (r.get("riskReward") or {}).get("maxEntry")
+    buy = (setup or {}).get("direction") == "BUY"
+    price = ask if buy else bid
+    signals = set((r.get("priceAction") or {}).get("signals") or ())
+    return bool(setup.get("requiredSweep") is not None and top is not None and price is not None
+                and not EARLY_GATES & set(keys)
+                and (price <= top if buy else price >= top)
+                and (r.get("invalidation") or {}).get("status") == "PASS"
+                and "reclaim" in signals and signals & {"rejection", "displacement"}
+                and (r.get("ltf", {}).get("timeframes") or {}).get("M1") in ("WITH", "MIXED"))
+
+
+# The ENTER NOW gates each setup type (sent by the analysis) must pass; every other gate only advises. A setup
+# without a type keeps all of them. A gate missing here cannot stop that type.
+_COMMON = {"quality", "hardBlock", "zoneTouch", "entryWindow", "requiredSweep", "requiredMss", "requiredIfvg",
+           "priceAction", "riskReward", "liveRR", "falseProof", "majorRisks", "coolDown", "alreadySent",
+           "liveAcceptance"}
+PROFILES = {"sweep": _COMMON | {"liquidity", "adverseHTF"},                   # reversal after a liquidity grab
+            "retest": _COMMON | {"structure", "momentum", "h4Trend", "htfObstacle"}}  # continuation with the trend
+
+
+def by_type(found, setup, cons):
+    """(the gates that block, the ones that only advise) for this setup's type."""
+    need = PROFILES.get((setup or {}).get("setupType") or "")
+    if need is None:
+        return found, []
+    if set(cons.get("majorRisks") or ()) <= {"LTF_ALL_AGAINST"}:  # timing alignment only: advice for a typed setup
+        need = need - {"majorRisks"}
+    return [x for x in found if x[0] in need], [x for x in found if x[0] not in need]
 
 
 def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, geo=None, m1=(), m5=(), daily=0):
@@ -211,7 +260,7 @@ def gates(r, qc, cons, mem, cfg, conf, score, staff=None, setup=None, now=None, 
         (mss_ok, "setup requires closed M1/M5 MSS plus a displacement candle; both are not confirmed"),
         (ifvg_ok, "setup's opposing FVG has not been body-closed beyond its required IFVG boundary"),
         (pa["status"] == "PASS", f"price action not confirmed ({pa['status']} {pa['score']}: {pa['summary']})"),
-        (r.get("ltf", {}).get("status") != "FAIL",
+        (r.get("ltf", {}).get("status") != "FAIL" or sweep_reversal(r, setup),
          f"LTF alignment failed ({r.get('ltf', {}).get('summary', 'not available')})"),
         (ms["structureBias"] != "AGAINST_SETUP" and ms["status"] not in ("FAIL", "BLOCK"),
          f"market structure against the setup ({ms['summary']})"),
@@ -303,6 +352,8 @@ def run(ctx):
                   ctx["m5"], ctx.get("daily") or 0)
     if cfg.live_acceptance and not live_acceptance(setup, ctx["geo"], ctx["bid"], ctx["ask"], ctx["m5"]):
         found.append(("liveAcceptance", "waiting for live acceptance beyond entry and a safe risk margin"))
+    found, advice = by_type(found, setup, cons)
+    ctx_advice = [t for _, t in advice]
     failed, keys = [t for _, t in found], [k for k, _ in found]
     if not failed:
         closed = [b[0] for b in ctx["m1"] if b[0] + MIN <= now]
@@ -321,7 +372,7 @@ def run(ctx):
             board = [r[k]["evidenceFor"][0] for k in BOARD if k in r and stance(r[k]) == "SUPPORT"
                      and r[k]["evidenceFor"]][:2]
             return decide(ctx, "ENTER NOW", score, conf, [r[k]["evidenceFor"][0] for k in supporters
-                                                          if r[k]["evidenceFor"]][:4] + board, passed=True)
+                                                          if r[k]["evidenceFor"]][:4] + board, passed=True, advice=ctx_advice)
         return decide(ctx, "WAIT", score, conf, ["confirmations must hold " + str(cfg.hold_ms // 1000) + " s"
                                                + (" and a new closed M1 candle" if cfg.require_new_m1 else "")
                                                + " before ENTER NOW"],
@@ -339,10 +390,12 @@ def run(ctx):
         decision = "AVOID"
     else:
         decision = "WAIT"
-    return decide(ctx, decision, score, conf, failed[:3], failed=failed, keys=keys)
+    early = (cfg.entry_a and decision == "WAIT"
+             and early_entry(r, setup, keys, ctx["ask"], ctx["bid"]))
+    return decide(ctx, decision, score, conf, failed[:3], failed=failed, keys=keys, early=early)
 
 
-def decide(ctx, decision, score, conf, reasons, passed=False, failed=(), keys=()):
+def decide(ctx, decision, score, conf, reasons, passed=False, failed=(), keys=(), early=False, advice=()):
     r, st, g, cons = ctx["reports"], ctx["setup"], ctx["geo"], ctx["consensus"]
     d, rk = st["digits"], r["riskReward"]
     status, rec, priority = LOOK[decision]
@@ -357,6 +410,7 @@ def decide(ctx, decision, score, conf, reasons, passed=False, failed=(), keys=()
         notes += [x for k in BOARD if k in r for x in r[k]["evidenceAgainst"][:1]][:2]
         seen_flags = [f for k in ("news", "spread", "session") for f in r.get(k, {}).get("riskFlags", ())]
         notes += [CHECK[f] for f in dict.fromkeys(seen_flags) if f in CHECK]
+        notes += [f"Kundër (vetëm këshillë për këtë lloj setup-i): {x}" for x in advice[:5]]
     else:
         notes += [SEVERE[f] for f in cons["majorRisks"] if f in SEVERE][:2]
     notes.append("Rule-based multi-agent check, not a guarantee: the decision and the order are yours.")
@@ -378,7 +432,7 @@ def decide(ctx, decision, score, conf, reasons, passed=False, failed=(), keys=()
                   agentSummary={k: f"{x['status']} {x['score']} — {x['summary']}" for k, x in r.items()},
                   manualActionText=action, telegramPriority=priority, shouldNotifyTelegram=False, gatesPassed=passed,
                   failedGates=list(failed), failedKeys=list(keys), board={k: stance(x) for k, x in r.items()},
-                  entryMode=mode if decision == "ENTER NOW" else "-")
+                  entryMode=mode if decision == "ENTER NOW" else "-", entryA=bool(early))
 
 
 def cancelled(setup, reason):
@@ -388,4 +442,4 @@ def cancelled(setup, reason):
                   recommendation="AVOID", finalDecision="CANCELLED", finalScore=0, finalConfidence=100,
                   mainReasons=[reason], riskNotes=["Do not enter this setup."], agentSummary={},
                   manualActionText="Do not enter: the setup was cancelled.", telegramPriority="LOW",
-                  shouldNotifyTelegram=False, gatesPassed=False, failedGates=[], failedKeys=[], board={}, entryMode="-")
+                  shouldNotifyTelegram=False, gatesPassed=False, failedGates=[], failedKeys=[], board={}, entryMode="-", entryA=False)
