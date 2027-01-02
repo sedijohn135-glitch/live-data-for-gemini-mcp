@@ -122,6 +122,8 @@ def notify(rec, fin, to, first_touch, now, cfg):
     COOLDOWN after the last message and stay under CAP."""
     if to in TERMINAL:
         return to != "CANCELLED" or rec["sent"] > 0
+    if fin.get("entryA") and not rec.get("entryA"):
+        return True  # entry A goes at once, one time per setup
     if first_touch:
         if rec.get("quietTouch"):  # a stop-hunt setup: the ⚡ message already said it, the dedup starts from here
             rec.update(lastKey=key_of(fin, cfg), lastSent=now)
@@ -137,6 +139,15 @@ def notify(rec, fin, to, first_touch, now, cfg):
         rec["pending"] = [key, now]
         return False
     return now - rec["pending"][1] >= DEBOUNCE and now - rec["lastSent"] >= COOLDOWN and rec["sent"] < CAP
+
+
+def in_time(rec, ev):
+    """The price still gives a worthwhile entry (the Risk Agent's maxEntry)."""
+    rk = ev["reports"].get("riskReward") or {}
+    price, top = rk.get("entryPrice"), rk.get("maxEntry")
+    if price is None or top is None:
+        return False
+    return price <= top if rec["setup"]["direction"] == "BUY" else price >= top
 
 
 def apply(box, rec, ev, now, cfg):
@@ -172,9 +183,15 @@ def apply(box, rec, ev, now, cfg):
         rec["gateSince"], rec["gateBar"], rec["gateLast"] = None, None, None
     rec.update(decision=fin["finalDecision"], score=fin["finalScore"], confidence=fin["finalConfidence"])
     if rec["touch"] is not None and fin["finalDecision"] in ("ENTER NOW", "WAIT", "AVOID"):
-        rec["board"] = fin["board"]  # the stances the agents are paid on once the market answers
-        rec["why"] = supervisor.snapshot(ev, rec)  # the Përgjegjësi's notes, for a post-mortem
+        # The agents are judged on the last moment an entry still made sense, not on what they said once price ran.
+        good = fin["finalDecision"] == "ENTER NOW" or in_time(rec, ev)
+        if good or not rec.get("whyInTime"):
+            rec["board"] = fin["board"]  # the stances the agents are paid on once the market answers
+            rec["why"] = supervisor.snapshot(ev, rec)  # the Përgjegjësi's notes, for a post-mortem
+            rec["whyInTime"] = good
     fin["shouldNotifyTelegram"] = notify(rec, fin, to, first_touch, now, cfg)
+    if fin.get("entryA") and not rec.get("entryA"):
+        rec["entryA"] = {"t": now, "px": ev["reports"]["riskReward"]["entryPrice"]}  # kept apart from entry B
     if to == "CONFIRMED_ENTRY":
         rec["enterSent"] = True
         made(box, "enter", now)

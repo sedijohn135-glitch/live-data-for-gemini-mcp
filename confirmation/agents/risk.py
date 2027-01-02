@@ -25,8 +25,11 @@ Ask, so the spread is counted on both risk and reward.""",
     output={"rrEstimate": "{tp1, last}", "entryQuality": "GOOD | FAIR | POOR", "lateEntryRisk": "LOW | MEDIUM | "
             "HIGH | EXTREME", "lateOnClose": "the same from the last closed M1", "distanceR": "float",
             "riskPoints": "float", "entryPrice": "Ask (BUY) / Bid (SELL)",
-            "chaseLimit": "price beyond which not to enter"},
+            "chaseLimit": "price beyond which not to enter",
+            "maxEntry": "worst price that still gives MIN_TP1_R to TP1 (BUY: highest Ask; SELL: lowest Bid)"},
 )
+
+MIN_TP1_R = 1.2  # shown in the messages only, it is not a gate
 
 
 def late(r):
@@ -37,13 +40,13 @@ def run(ctx):
     t, g, bid, ask = ctx["touch"], ctx["geo"], ctx["bid"], ctx["ask"]
     if not t["touched"]:
         return not_applicable(SPEC, "zone not touched yet", rrEstimate=None, entryQuality=None, lateEntryRisk=None,
-                              lateOnClose=None, distanceR=None, riskPoints=None, entryPrice=None, chaseLimit=None)
+                              lateOnClose=None, distanceR=None, riskPoints=None, entryPrice=None, chaseLimit=None, maxEntry=None)
     d, m1, m5 = ctx["setup"]["digits"], ctx["m1"], ctx["m5"]
     if bid is None:
         return report(SPEC, "CAUTION", 50, 30, needs_more_data=True, recommendation="WAIT", summary="no live quote",
                       evidence_against=["no live Bid: RR cannot be measured"], rrEstimate=None, entryQuality=None,
                       lateEntryRisk=None, lateOnClose=None, distanceR=None, riskPoints=None, entryPrice=None,
-                      chaseLimit=None)
+                      chaseLimit=None, maxEntry=None)
     spread = ask - bid if ask else 0.0
     p = g.px(bid)
     risk = p - g.sl + spread
@@ -53,8 +56,10 @@ def run(ctx):
                       evidence_against=[f"price {fmt(bid, d)} is at or beyond the SL {fmt(g.px(g.sl), d)}"],
                       summary="no trade: price at the SL", rrEstimate=None, entryQuality="POOR", lateEntryRisk=None,
                       lateOnClose=None, distanceR=None, riskPoints=round(risk, d), entryPrice=g.px(entry),
-                      chaseLimit=None)
+                      chaseLimit=None, maxEntry=None)
     rr = [(tp - p - spread) / risk for tp in g.tps]
+    top = (g.tps[0] + MIN_TP1_R * g.sl) / (1 + MIN_TP1_R) if g.tps else None  # BUY terms, the price paid
+    max_entry = None if top is None else round(g.px(top) + (0.0 if g.s > 0 else spread), d)
     dist = max(0.0, p - g.near) / g.risk
     dist_close = max(0.0, m1[-1][4] - g.near) / g.risk if m1 else dist
     score, ev_for, ev_against, flags = 100, [], [], []
@@ -109,8 +114,8 @@ def run(ctx):
                else "FAIR" if lv in ("LOW", "MEDIUM") and rr and rr[-1] >= 1.5 else "POOR")
     return report(SPEC, status, score, 95 if ask else 80, evidence_for=ev_for, evidence_against=ev_against,
                   flags=flags, needs_more_data=not ask,
-                  summary=f"{quality.lower()} entry, {lv.lower()} late risk" + (f", RR 1:{rr[-1]:.1f}" if rr else ""),
+                  summary=f"{quality.lower()} entry, {lv.lower()} late risk" + (f", RR to TP{len(rr)} 1:{rr[-1]:.1f}, TP1 1:{rr[0]:.2f}" if rr else ""),
                   recommendation={"PASS": "SUPPORT_ENTRY", "CAUTION": "WAIT"}[status] if status != "FAIL" else "AVOID",
                   rrEstimate={"tp1": round(rr[0], 2), "last": round(rr[-1], 2)} if rr else None, entryQuality=quality,
                   lateEntryRisk=lv, lateOnClose=late(dist_close), distanceR=round(dist, 2), riskPoints=round(risk, d),
-                  entryPrice=g.px(entry), chaseLimit=round(g.px(entry + CHASE_R * risk), d))
+                  entryPrice=g.px(entry), chaseLimit=round(g.px(entry + CHASE_R * risk), d), maxEntry=max_entry)

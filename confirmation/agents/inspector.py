@@ -2,6 +2,7 @@
 and its Telegram message) against the raw live quote and the agents' own reports before it is boxed and sent; a
 defect sends it back to the Final Decision Agent for repair (WAIT with the reasons)."""
 from ..contract import CORE, MIN, NEVER, SEVERE, Spec, fmt, geo, report
+from .final import PROFILES, sweep_reversal
 
 SPEC = Spec(
     name="FinalInspectorAgent", key="inspector",
@@ -55,15 +56,17 @@ def run(ctx):
                            "consumed and the second leg closed)")
         if not (fin["finalScore"] > 0 and fin["mainReasons"] and fin["riskNotes"]):
             defects.append("ENTER NOW without a score, reasons and risk notes")
+        need = PROFILES.get(st.get("setupType") or "")  # a typed setup is checked only on its own gates
+        uses = lambda key: need is None or key in need  # noqa: E731
         blocks = [k for k, x in r.items() if x["hardBlock"] and k != "intake"]
         severe = sorted({f for x in r.values() if x["status"] != "NOT_APPLICABLE" for f in x["riskFlags"]
-                         if f in SEVERE})
+                         if f in SEVERE and (need is None or f != "LTF_ALL_AGAINST")})
         if blocks or severe:
             defects.append("the decision disagrees with the reports: " + ", ".join(blocks + severe))
         support = [k for k in CORE if r[k]["recommendation"] == "SUPPORT_ENTRY"]
-        if len(support) < cfg.min_core_supporters:
+        if uses("coreSupporters") and len(support) < cfg.min_core_supporters:
             defects.append(f"only {len(support)} core agents support; need {cfg.min_core_supporters}")
-        if r.get("ltf", {}).get("status") == "FAIL":
+        if uses("ltf") and r.get("ltf", {}).get("status") == "FAIL" and not sweep_reversal(r, st):
             defects.append("LTF alignment failed: the specialist timing veto is not satisfied")
         if st.get("notBefore") is not None and ctx["now"] < st["notBefore"]:
             defects.append("the setup's earliest entry time has not arrived")
@@ -79,7 +82,7 @@ def run(ctx):
             defects.append("the setup's opposing FVG has not been body-closed beyond the required IFVG boundary")
         mo = r.get("momentum") or {}
         dist = (r.get("riskReward") or {}).get("distanceR")
-        if (cfg.no_chop_entry and mo.get("momentumBias") == "CHOP"
+        if (uses("reaction") and cfg.no_chop_entry and mo.get("momentumBias") == "CHOP"
                 and not (mo.get("facts") or {}).get("pullback")):
             defects.append("the reaction is chop, not an impulse or a pullback")
         major = ((r.get("falseConfirm") or {}).get("facts") or {}).get("majorProofs") or []
@@ -90,10 +93,10 @@ def run(ctx):
             defects.append(f"an entry at this price gives only {live_last:.2f}R to the last TP "
                            f"(need {cfg.min_live_rr:g}R)")
         inst_w = (r.get("institution") or {}).get("weight")
-        if cfg.min_footprints > 0 and (inst_w is None or inst_w < cfg.min_footprints):
+        if uses("institution") and cfg.min_footprints > 0 and (inst_w is None or inst_w < cfg.min_footprints):
             defects.append(f"no institutional footprint at the level (weight {inst_w} of {cfg.min_footprints})")
         near_ob = (r.get("htf") or {}).get("nearestObstacleR")
-        if cfg.min_obstacle_r > 0 and near_ob is not None and near_ob < cfg.min_obstacle_r:
+        if uses("htfObstacle") and cfg.min_obstacle_r > 0 and near_ob is not None and near_ob < cfg.min_obstacle_r:
             defects.append(f"a HTF obstacle stands only {near_ob:.2f}R before TP1")
         if bid is None:
             defects.append("no live quote to check the entry against")

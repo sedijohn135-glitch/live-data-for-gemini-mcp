@@ -18,6 +18,7 @@ class Config:
     min_core_supporters: int = 2
     max_conflict: str = "MEDIUM"  # LOW | MEDIUM: the most conflict an ENTER NOW tolerates (HIGH never)
     live_acceptance: bool = True
+    entry_a: bool = True          # the early sweep entry, its own message (CONFIRMATION_ENTRY_A=0: off)
     require_new_m1: bool = True
     no_chop_entry: bool = True    # away from the zone the reaction must be an impulse or a controlled pullback, never chop
     no_false_proof: bool = True   # a major false-confirmation proof (the push undone) vetoes ENTER NOW
@@ -115,6 +116,7 @@ def settings():
                   enter_score=enter, wait_score=wait, min_confidence=_int("CONFIRMATION_MIN_CONFIDENCE", 60, 0, 100),
                   min_core_supporters=_int("CONFIRMATION_MIN_CORE_SUPPORTERS", 2, 2, 5),
                   live_acceptance=_bool("CONFIRMATION_LIVE_ACCEPTANCE"),
+                  entry_a=_bool("CONFIRMATION_ENTRY_A"),
                   require_new_m1=_bool("CONFIRMATION_REQUIRE_NEW_M1"),
                   no_chop_entry=_bool("CONFIRMATION_NO_CHOP_ENTRY"),
                   no_false_proof=_bool("CONFIRMATION_NO_FALSE_PROOF"),

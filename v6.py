@@ -58,7 +58,7 @@ def _window_ms(value, slot, label):
 
 
 def scenario(slot, side, zone_low, zone_high, entry, sl, tps, invalidation, name, bid, digits,
-             not_before="", not_after="", require_mss=False, required_sweep=0.0, required_ifvg_level=0.0):
+             not_before="", not_after="", require_mss=False, required_sweep=0.0, required_ifvg_level=0.0, setup_type=""):
     """A checked scenario, or ValueError saying what to correct."""
     side = side.upper()
     if side not in ("LONG", "SHORT"):
@@ -87,11 +87,15 @@ def scenario(slot, side, zone_low, zone_high, entry, sl, tps, invalidation, name
         raise ValueError(f"Scenario {slot}: required_ifvg_level must be a positive price or 0")
     if before_ms is not None and after_ms is not None and before_ms >= after_ms:
         raise ValueError(f"Scenario {slot}: not_after must be later than not_before")
+    if setup_type not in ("", "sweep", "retest"):
+        raise ValueError(f"Scenario {slot}: setup_type must be 'sweep', 'retest' or ''")
+    if setup_type == "sweep" and not required_sweep:
+        raise ValueError(f"Scenario {slot}: a sweep setup needs required_sweep (the level to sweep and reclaim)")
     edge = zone_high if s > 0 else zone_low
     return {"slot": slot, "side": side, "name": (name or "").strip()[:80], "zone": [zone_low, zone_high],
             "entry": entry, "sl": sl, "tps": tps, "inv": inv, "not_before": before_ms, "not_after": after_ms,
             "require_mss": bool(require_mss), "required_sweep": required_sweep or None,
-            "required_ifvg_level": required_ifvg_level or None, "ifvg_confirmed": False,
+            "required_ifvg_level": required_ifvg_level or None, "ifvg_confirmed": False, "setup_type": setup_type,
             "sweep_breached": False, "sweep_confirmed": False, "mss_confirmed": False,
             "confirm_m1": [], "confirm_m5": [],
             "trigger": round(edge + s * MOMENTUM_R * abs(entry - sl), digits),

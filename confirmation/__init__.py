@@ -44,6 +44,7 @@ def from_v6(symbol, watch, sc):
             "takeProfits": list(sc["tps"]), "invalidation": sc["inv"], "momentumTrigger": sc["trigger"],
             "notBefore": sc.get("not_before"), "notAfter": sc.get("not_after"), "requireMss": sc.get("require_mss", False),
             "requiredSweep": sc.get("required_sweep"), "requiredIfvgLevel": sc.get("required_ifvg_level"),
+            "setupType": sc.get("setup_type", ""),
             "timestamp": watch["created"], "timeframe": "H1", "digits": watch["digits"], "name": sc.get("name", "")}
 
 

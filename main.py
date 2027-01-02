@@ -1256,6 +1256,8 @@ async def _run_watch_v6(
     b_require_mss: Annotated[bool, Field(description="Require closed M1/M5 MSS plus a displacement candle before ENTER NOW")]= False,
     b_required_sweep: Annotated[float, Field(ge=0, description="Optional exact liquidity level that must be swept and reclaimed after zone touch; 0 disables")]= 0.0,
     b_required_ifvg_level: Annotated[float, Field(ge=0, description="Optional exact IFVG boundary that must be body-closed beyond after zone touch; 0 disables")]= 0.0,
+    a_setup_type: Annotated[Literal["", "sweep", "retest"], Field(description="How scenario A must be confirmed: 'sweep' = reversal after a liquidity sweep and reclaim (needs a_required_sweep); 'retest' = pull-back continuation with the trend; '' = every check")] = "",
+    b_setup_type: Annotated[Literal["", "sweep", "retest"], Field(description="The same for scenario B")] = "",
 ) -> str:
     """Only for MULTISNIPER07 v6.0 (master-v6), after a NO TRADE with its Scenario A and B (or a Zero Float entry as
     Scenario A). Exact levels from the analysis, Bid prices; the server never changes them and never places orders.
@@ -1272,12 +1274,14 @@ async def _run_watch_v6(
     raw_sc = [("A", dict(side=a_side, zone_low=a_zone_low, zone_high=a_zone_high, entry=a_entry, sl=a_sl,
                          tps=[a_tp1, a_tp2, a_tp3], invalidation=a_invalidation, name=a_name,
                          not_before=a_not_before, not_after=a_not_after, require_mss=a_require_mss,
-                         required_sweep=a_required_sweep, required_ifvg_level=a_required_ifvg_level))]
+                         required_sweep=a_required_sweep, required_ifvg_level=a_required_ifvg_level,
+                         setup_type=a_setup_type))]
     if b_side:
         raw_sc.append(("B", dict(side=b_side, zone_low=b_zone_low, zone_high=b_zone_high, entry=b_entry, sl=b_sl,
                                  tps=[b_tp1, b_tp2, b_tp3], invalidation=b_invalidation, name=b_name,
                                  not_before=b_not_before, not_after=b_not_after, require_mss=b_require_mss,
-                                 required_sweep=b_required_sweep, required_ifvg_level=b_required_ifvg_level)))
+                                 required_sweep=b_required_sweep, required_ifvg_level=b_required_ifvg_level,
+                                 setup_type=b_setup_type)))
     now = now_ms()
     out = v6.register(state, name, digits, bid, raw_sc, now)
     out += confirmation.on_register(state, name, v6.ensure_state(state)["watches"][name], now)
